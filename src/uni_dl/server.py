@@ -47,7 +47,7 @@ def _is_allowed_origin(origin: str) -> bool:
 
 
 def _open_directory(path: str) -> None:
-    p = Path(path)
+    p = Path(path).expanduser().resolve()
     p.mkdir(parents=True, exist_ok=True)
     if sys.platform == "win32":
         os.startfile(str(p))  # type: ignore[attr-defined]
@@ -61,24 +61,26 @@ def _open_directory(path: str) -> None:
 
 def _reveal_in_file_manager(target_path: str, fallback_dir: str = "") -> str:
     """Open the OS file manager and select/highlight the downloaded file when possible."""
-    candidate = Path(target_path) if target_path else None
+    candidate = Path(target_path).expanduser() if target_path else None
     if candidate and candidate.is_file():
+        resolved = candidate.resolve()
         if sys.platform == "win32":
-            # Use explorer.exe /select,<path> so Windows highlights the exact file
-            subprocess.Popen(["explorer.exe", f"/select,{candidate.resolve()}"])
-            return str(candidate)
+            # Pass unquoted /select, followed by quoted path so explorer.exe handles spaces/commas reliably.
+            subprocess.Popen(f'explorer.exe /select,"{resolved}"')
+            return str(resolved)
         if sys.platform == "darwin":
-            subprocess.Popen(["open", "-R", str(candidate.resolve())])
-            return str(candidate)
+            subprocess.Popen(["open", "-R", str(resolved)])
+            return str(resolved)
         if shutil.which("xdg-open"):
-            subprocess.Popen(["xdg-open", str(candidate.resolve().parent)])
-            return str(candidate)
-        raise RuntimeError("未找到 xdg-open，请手动查看：" + str(candidate))
+            subprocess.Popen(["xdg-open", str(resolved.parent)])
+            return str(resolved)
+        raise RuntimeError("未找到 xdg-open，请手动查看：" + str(resolved))
 
-    target_dir = Path(fallback_dir) if fallback_dir else (candidate.parent if candidate else None)
+    target_dir = Path(fallback_dir).expanduser() if fallback_dir else (candidate.parent if candidate else None)
     if target_dir and target_dir.exists():
-        _open_directory(str(target_dir))
-        return str(target_dir)
+        resolved_dir = target_dir.resolve()
+        _open_directory(str(resolved_dir))
+        return str(resolved_dir)
     raise FileNotFoundError("文件或所在目录已不存在（可能已被移动或删除）")
 
 
@@ -415,7 +417,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         if not target:
             return False
         try:
-            resolved = Path(target).resolve()
+            resolved = Path(target).expanduser().resolve()
         except OSError:
             return False
         cfg = self.server.config
@@ -424,7 +426,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             if not r:
                 continue
             try:
-                resolved.relative_to(Path(r).resolve())
+                resolved.relative_to(Path(r).expanduser().resolve())
                 return True
             except ValueError:
                 continue

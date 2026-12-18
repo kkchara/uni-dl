@@ -49,12 +49,22 @@
           任意按钮拖到目标元素上松手，即可自动下载。
         </p>
       </div>
-      <div class="mode-bar">
-        <span class="mode-label">运行模式</span>
-        <div class="seg-group" id="pref-group">
-          <button type="button" class="seg active" data-pref="auto">自动（有本机服务自动加速）</button>
-          <button type="button" class="seg" data-pref="standalone">纯浏览器独立</button>
-          <button type="button" class="seg" data-pref="local">仅本机加速</button>
+      <div class="pref-rows">
+        <div class="mode-bar">
+          <span class="mode-label">运行模式</span>
+          <div class="seg-group" id="pref-group">
+            <button type="button" class="seg active" data-pref="auto">自动（有本机服务自动加速）</button>
+            <button type="button" class="seg" data-pref="standalone">纯浏览器独立</button>
+            <button type="button" class="seg" data-pref="local">仅本机加速</button>
+          </div>
+        </div>
+        <div class="mode-bar">
+          <span class="mode-label">外观主题</span>
+          <div class="seg-group" id="theme-group">
+            <button type="button" class="seg active" data-theme-pref="auto">跟随系统</button>
+            <button type="button" class="seg" data-theme-pref="light">浅色</button>
+            <button type="button" class="seg" data-theme-pref="dark">暗夜</button>
+          </div>
         </div>
       </div>
     </section>

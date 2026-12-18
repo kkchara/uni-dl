@@ -4,7 +4,9 @@ let batchMode = "video";
 let pollTimer = null;
 let dirsInitialized = false;
 let latestTasks = [];
+let currentThemePref = "auto";
 const cancelArmUntil = new Map();
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 function showDirFeedback(text, kind = "ok") {
   const el = $("dir-feedback");
@@ -24,17 +26,43 @@ function sendMsg(msg) {
   });
 }
 
-function applyTheme(pref) {
+function renderThemeIcon(icon, resolved) {
+  if (!icon) return;
+  const shapes =
+    resolved === "dark"
+      ? [
+          ["circle", { cx: "12", cy: "12", r: "4" }],
+          [
+            "path",
+            {
+              d: "M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"
+            }
+          ]
+        ]
+      : [["path", { d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }]];
+  const nodes = shapes.map(([tag, attrs]) => {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+  });
+  icon.replaceChildren(...nodes);
+}
+
+function applyTheme(pref = currentThemePref) {
+  currentThemePref = ["auto", "light", "dark"].includes(pref) ? pref : "auto";
   const sysDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const resolved = pref === "auto" ? (sysDark ? "dark" : "light") : pref;
+  const resolved = currentThemePref === "auto" ? (sysDark ? "dark" : "light") : currentThemePref;
   document.documentElement.dataset.theme = resolved;
-  const icon = $("icon-theme");
-  if (icon) {
-    icon.innerHTML =
-      resolved === "dark"
-        ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/>'
-        : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+  renderThemeIcon($("icon-theme"), resolved);
+  const btn = $("btn-theme");
+  if (btn) {
+    const label = resolved === "dark" ? "切换到浅色模式" : "切换到暗夜模式";
+    btn.title = currentThemePref === "auto" ? `${label}（当前跟随系统）` : label;
+    btn.setAttribute("aria-label", label);
   }
+  document.querySelectorAll("#theme-group .seg").forEach((b) => {
+    b.classList.toggle("active", b.dataset.themePref === currentThemePref);
+  });
 }
 
 function showFeedback(text, kind = "ok") {
@@ -162,15 +190,19 @@ function renderTasks(tasks) {
       card.onclick = handleTwoClickCancel;
     } else if (isDone) {
       card.onclick = async () => {
+        const category = t.mode || (t.audio_only ? "audio" : t.as_gif ? "image" : "video");
         const res = await sendMsg({
           type: "UNIDL_REVEAL_TASK",
           id: t.id,
           source: t.source,
           downloadId: t.downloadId,
+          category,
           filePath: Array.isArray(t.files) ? t.files[0] || "" : ""
         });
         if (!res?.ok) {
           showFeedback(res?.error || "未能打开文件所在位置", "err");
+        } else if (res?.warning) {
+          showFeedback(res.warning, "ok");
         }
       };
     }
@@ -224,6 +256,23 @@ async function refresh(force = false) {
 }
 
 async function init() {
+  try {
+    const stored = await chrome.storage.local.get({ theme: "auto" });
+    applyTheme(stored.theme || "auto");
+  } catch {
+    applyTheme("auto");
+  }
+  if (window.matchMedia) {
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => {
+      if (currentThemePref === "auto") applyTheme("auto");
+    });
+  }
+  chrome.storage?.onChanged?.addListener((changes, area) => {
+    if (area === "local" && changes.theme) {
+      applyTheme(changes.theme.newValue || "auto");
+    }
+  });
+
   const state = await refresh(true);
   if (state?.settings) {
     $("input-endpoint").value = state.settings.endpoint || "http://127.0.0.1:17890";
@@ -258,7 +307,12 @@ async function init() {
     }
     const openBtn = ev.target.closest("button[data-open]");
     if (openBtn) {
-      await sendMsg({ type: "UNIDL_OPEN_DIR", category: openBtn.dataset.open });
+      const res = await sendMsg({ type: "UNIDL_OPEN_DIR", category: openBtn.dataset.open });
+      if (!res?.ok) {
+        showDirFeedback(res?.error || "打开目录失败，请确认目录存在且本机服务已启动", "err");
+      } else if (res?.warning) {
+        showDirFeedback(res.warning, "ok");
+      }
     }
   });
 
@@ -305,13 +359,28 @@ async function init() {
     document.querySelectorAll("#batch-mode-group .seg").forEach((b) => b.classList.toggle("active", b === btn));
   });
 
+  $("theme-group")?.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button[data-theme-pref]");
+    if (!btn) return;
+    const pref = btn.dataset.themePref;
+    applyTheme(pref);
+    await sendMsg({ type: "UNIDL_SAVE_SETTINGS", settings: { theme: pref } });
+  });
+
   $("btn-theme").onclick = async () => {
     const cur = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     applyTheme(cur);
     await sendMsg({ type: "UNIDL_SAVE_SETTINGS", settings: { theme: cur } });
   };
 
-  $("btn-open-dir").onclick = () => sendMsg({ type: "UNIDL_OPEN_DIR" });
+  $("btn-open-dir").onclick = async () => {
+    const res = await sendMsg({ type: "UNIDL_OPEN_DIR" });
+    if (!res?.ok) {
+      showFeedback(res?.error || "打开下载目录失败", "err");
+    } else if (res?.warning) {
+      showFeedback(res.warning, "ok");
+    }
+  };
   $("btn-clear-done").onclick = async () => {
     await sendMsg({ type: "UNIDL_CLEAR_TASKS" });
     refresh(false);

@@ -1528,19 +1528,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       const settings = await getSettings();
       const daemon = await probeLocalDaemon();
-      if (daemon.online && !daemon.needsToken) {
+      const category = msg.category || "";
+      if (settings.modePref !== "standalone" && daemon.online && !daemon.needsToken) {
         const r = await fetch(`${settings.endpoint}/api/open-dir`, {
           method: "POST",
           headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
-          body: JSON.stringify({ category: msg.category || "" })
+          body: JSON.stringify({ category })
         });
-        if (r.ok) {
-          sendResponse({ ok: true });
+        const data = await r.json().catch(() => ({}));
+        if (r.ok && data.ok !== false) {
+          sendResponse({ ok: true, path: data.path || "" });
+          return;
+        }
+        if (category || settings.modePref === "local") {
+          sendResponse({ ok: false, error: data.error || `打开目录失败 (HTTP ${r.status})` });
           return;
         }
       }
-      chrome.downloads.showDefaultFolder();
-      sendResponse({ ok: true });
+      try {
+        chrome.downloads.showDefaultFolder();
+        sendResponse({ ok: true, mode: "browser" });
+      } catch {
+        await chrome.tabs.create({ url: "chrome://downloads/" });
+        sendResponse({ ok: true, fallback: true, warning: "已打开浏览器下载管理页" });
+      }
     })().catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
@@ -1582,19 +1593,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "UNIDL_REVEAL_TASK") {
     (async () => {
-      const { id, source, downloadId, filePath } = msg;
+      const { id, source, downloadId, filePath, category } = msg;
       if (source === "standalone") {
         if (downloadId) {
           try {
-            chrome.downloads.show(downloadId);
-            sendResponse({ ok: true });
-            return;
+            const items = await chrome.downloads.search({ id: downloadId });
+            if (items?.[0]?.exists) {
+              chrome.downloads.show(downloadId);
+              sendResponse({ ok: true });
+              return;
+            }
           } catch {
             // Fall through to default folder
           }
         }
-        chrome.downloads.showDefaultFolder();
-        sendResponse({ ok: true });
+        try {
+          chrome.downloads.showDefaultFolder();
+          sendResponse({
+            ok: true,
+            fallback: Boolean(downloadId),
+            warning: downloadId ? "原文件可能已移动或清理，已打开默认下载目录" : ""
+          });
+        } catch {
+          await chrome.tabs.create({ url: "chrome://downloads/" });
+          sendResponse({ ok: true, fallback: true, warning: "已打开浏览器下载管理页" });
+        }
         return;
       }
 
@@ -1605,6 +1628,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         body: JSON.stringify({ task_id: id || "", path: filePath || "" })
       });
       const data = await resp.json().catch(() => ({}));
+      if (resp.status === 404 && /Unknown endpoint/i.test(data.error || "")) {
+        // Graceful fallback for older local daemons (< v0.4.3) that haven't been restarted yet
+        const r2 = await fetch(`${settings.endpoint}/api/open-dir`, {
+          method: "POST",
+          headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
+          body: JSON.stringify({ category: category || "" })
+        });
+        const d2 = await r2.json().catch(() => ({}));
+        if (r2.ok && d2.ok !== false) {
+          sendResponse({
+            ok: true,
+            fallback: true,
+            path: d2.path || "",
+            warning: "本机 udl 服务版本较旧，已打开下载目录（重启 udl 可高亮具体文件）"
+          });
+          return;
+        }
+      }
       if (!resp.ok || !data.ok) {
         throw new Error(data.error || `无法在文件管理器中打开 (HTTP ${resp.status})`);
       }

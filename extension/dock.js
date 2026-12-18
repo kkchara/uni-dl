@@ -21,6 +21,10 @@
   let toastTimer = null;
   let dockPos = { right: 20, top: 16 };
   let lastState = null;
+  let currentThemePref = "auto";
+  let systemThemeMedia = null;
+  let systemThemeListener = null;
+  let storageChangeListener = null;
   const cancelArmUntil = new Map(); // taskId -> epoch ms until second click cancels
 
   // -------------------------------------------------------------------------
@@ -731,12 +735,25 @@
     :host { all: initial; }
     * { box-sizing: border-box; }
     .root {
+      color-scheme: light;
       --bg: rgba(255, 255, 255, 0.96);
       --bg-sub: #f5f7fb;
       --fg: #111318;
       --fg-sub: #5c667a;
       --border: #dfe4ee;
       --hover: #eef2f8;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.12);
+      --accent-border: rgba(37, 99, 235, 0.42);
+      --accent-btn: #2563eb;
+      --ok: #059669;
+      --ok-soft: rgba(16, 185, 129, 0.14);
+      --ok-border: rgba(5, 150, 105, 0.45);
+      --warn: #d97706;
+      --warn-border: rgba(217, 119, 6, 0.45);
+      --err: #dc2626;
+      --err-soft: rgba(239, 68, 68, 0.12);
+      --err-border: rgba(220, 38, 38, 0.6);
       --shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
       color: var(--fg);
@@ -744,13 +761,26 @@
       -webkit-user-select: none;
     }
     .root[data-theme="dark"] {
-      --bg: rgba(20, 23, 29, 0.96);
-      --bg-sub: #1c212b;
-      --fg: #f3f5f8;
-      --fg-sub: #98a2b3;
-      --border: #2c3342;
-      --hover: #252c39;
-      --shadow: 0 16px 40px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.30);
+      color-scheme: dark;
+      --bg: rgba(17, 20, 27, 0.96);
+      --bg-sub: #1a1f29;
+      --fg: #f3f6fb;
+      --fg-sub: #9aa5b8;
+      --border: #2a3140;
+      --hover: #242b38;
+      --accent: #60a5fa;
+      --accent-soft: rgba(59, 130, 246, 0.2);
+      --accent-border: rgba(96, 165, 250, 0.5);
+      --accent-btn: #2563eb;
+      --ok: #34d399;
+      --ok-soft: rgba(16, 185, 129, 0.2);
+      --ok-border: rgba(52, 211, 153, 0.48);
+      --warn: #fbbf24;
+      --warn-border: rgba(251, 191, 36, 0.5);
+      --err: #f87171;
+      --err-soft: rgba(248, 113, 113, 0.2);
+      --err-border: rgba(248, 113, 113, 0.62);
+      --shadow: 0 16px 40px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.34);
     }
 
     /* Main Floating Pill Bar */
@@ -795,10 +825,10 @@
       width: 7px;
       height: 7px;
       border-radius: 50%;
-      background: #2563eb;
+      background: var(--accent);
       flex-shrink: 0;
     }
-    .mode-dot.boost { background: #10b981; }
+    .mode-dot.boost { background: var(--ok); }
 
     /* Three Draggable Action Pills */
     .pill {
@@ -823,9 +853,9 @@
       transform: translateY(-1px);
     }
     .pill:active { cursor: grabbing; transform: scale(0.97); }
-    .pill[data-mode="video"]:hover { border-color: rgba(37, 99, 235, 0.45); color: #2563eb; }
-    .pill[data-mode="audio"]:hover { border-color: rgba(5, 150, 105, 0.45); color: #059669; }
-    .pill[data-mode="image"]:hover { border-color: rgba(217, 119, 6, 0.45); color: #d97706; }
+    .pill[data-mode="video"]:hover { border-color: var(--accent-border); color: var(--accent); }
+    .pill[data-mode="audio"]:hover { border-color: var(--ok-border); color: var(--ok); }
+    .pill[data-mode="image"]:hover { border-color: var(--warn-border); color: var(--warn); }
     .pill svg { flex-shrink: 0; }
 
     .sep {
@@ -914,7 +944,10 @@
       border-radius: 99px;
       background: var(--bg-sub);
       border: 1px solid var(--border);
+      color: var(--accent);
     }
+    .status-chip.boost { color: var(--ok); }
+    .status-chip.standalone { color: var(--accent); }
     .mini-actions { display: flex; gap: 4px; }
 
     .seg-bar {
@@ -956,7 +989,7 @@
       font: 12px/1.4 inherit;
       outline: none;
     }
-    .batch-box textarea:focus { border-color: #2563eb; }
+    .batch-box textarea:focus { border-color: var(--accent); }
     .batch-row { display: flex; gap: 6px; }
     .btn {
       flex: 1;
@@ -970,11 +1003,11 @@
       cursor: pointer;
     }
     .btn.primary {
-      background: #2563eb;
-      border-color: #2563eb;
+      background: var(--accent-btn);
+      border-color: var(--accent-btn);
       color: #fff;
     }
-    .btn:hover { filter: brightness(0.96); }
+    .btn:hover { filter: brightness(1.06); }
 
     .tasks-head {
       display: flex;
@@ -1000,6 +1033,8 @@
       gap: 6px;
       max-height: 200px;
       overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border) transparent;
     }
     .task-item {
       padding: 7px 9px;
@@ -1016,14 +1051,14 @@
     }
     .task-item.clickable:hover {
       background: var(--hover);
-      border-color: rgba(37, 99, 235, 0.35);
+      border-color: var(--accent-border);
     }
     .task-item.done:hover {
-      border-color: rgba(5, 150, 105, 0.45);
+      border-color: var(--ok-border);
     }
     .task-item.armed {
-      border-color: rgba(220, 38, 38, 0.65);
-      background: rgba(239, 68, 68, 0.08);
+      border-color: var(--err-border);
+      background: var(--err-soft);
     }
     .task-top {
       display: flex;
@@ -1047,10 +1082,10 @@
       border-radius: 99px;
       flex-shrink: 0;
     }
-    .task-st.done { background: rgba(16,185,129,0.14); color: #059669; }
-    .task-st.running, .task-st.queued { background: rgba(37,99,235,0.14); color: #2563eb; }
-    .task-st.failed { background: rgba(239,68,68,0.14); color: #dc2626; }
-    .task-st.armed { background: rgba(239,68,68,0.18); color: #dc2626; }
+    .task-st.done { background: var(--ok-soft); color: var(--ok); }
+    .task-st.running, .task-st.queued { background: var(--accent-soft); color: var(--accent); }
+    .task-st.failed { background: var(--err-soft); color: var(--err); }
+    .task-st.armed { background: var(--err-soft); color: var(--err); }
     .task-st.canceled { background: rgba(148,163,184,0.2); color: var(--fg-sub); }
     .task-sub {
       font-size: 11px;
@@ -1145,9 +1180,9 @@
       transition: opacity 0.18s ease, transform 0.18s ease;
     }
     .toast.show { opacity: 1; transform: translateY(0); pointer-events: auto; }
-    .toast-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex-shrink: 0; background: #10b981; }
-    .toast-dot.err { background: #ef4444; }
-    .toast-dot.busy { background: #2563eb; }
+    .toast-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex-shrink: 0; background: var(--ok); }
+    .toast-dot.err { background: var(--err); }
+    .toast-dot.busy { background: var(--accent); }
     .toast-body { min-width: 0; flex: 1; }
     .toast-title { font-size: 12.5px; font-weight: 600; }
     .toast-sub { font-size: 11.5px; color: var(--fg-sub); margin-top: 2px; word-break: break-word; }
@@ -1156,6 +1191,41 @@
   function detectTheme(pref) {
     if (pref === "dark" || pref === "light") return pref;
     return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+
+  function createThemeIcon(resolved) {
+    if (resolved === "dark") {
+      return svgIcon(
+        "0 0 24 24",
+        14,
+        [
+          ["circle", { cx: 12, cy: 12, r: 4 }],
+          [
+            "path",
+            {
+              d: "M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"
+            }
+          ]
+        ],
+        "1.95"
+      );
+    }
+    return svgIcon("0 0 24 24", 14, [["path", { d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }]], "1.95");
+  }
+
+  function applyTheme(pref = currentThemePref) {
+    currentThemePref = pref || "auto";
+    if (!shadow) return;
+    const resolved = detectTheme(currentThemePref);
+    const root = shadow.getElementById("root");
+    if (root) root.dataset.theme = resolved;
+    const btn = shadow.getElementById("btn-theme");
+    if (btn) {
+      btn.replaceChildren(createThemeIcon(resolved));
+      const label = resolved === "dark" ? "切换到浅色模式" : "切换到暗夜模式";
+      btn.title = currentThemePref === "auto" ? `${label}（当前跟随系统）` : label;
+      btn.setAttribute("aria-label", label);
+    }
   }
 
   function applyDockPosition() {
@@ -1208,8 +1278,7 @@
     if (!shadow || !state?.ok) return;
     lastState = state;
 
-    const root = shadow.getElementById("root");
-    root.dataset.theme = detectTheme(state.settings?.theme || "auto");
+    applyTheme(state.settings?.theme || "auto");
 
     const isBoost = state.engineMode === "boost";
     const dot = shadow.getElementById("mode-dot");
@@ -1227,10 +1296,10 @@
     }
 
     const chip = shadow.getElementById("status-chip");
+    chip.className = `status-chip ${isBoost ? "boost" : "standalone"}`;
     chip.textContent = isBoost
       ? `● 本地加速 v${state.daemon?.version || ""}`
       : `● 独立模式 · 嗅探 ${state.sniffedCount || 0} 流`;
-    chip.style.color = isBoost ? "#059669" : "#2563eb";
 
     // Sync mode preference segments
     const pref = state.settings?.modePref || "auto";
@@ -1297,15 +1366,19 @@
 
       if (isDone) {
         row.onclick = async () => {
+          const category = t.mode || (t.audio_only ? "audio" : t.as_gif ? "image" : "video");
           const resp = await sendMsg({
             type: "UNIDL_REVEAL_TASK",
             id: t.id,
             source: t.source,
             downloadId: t.downloadId,
+            category,
             filePath: Array.isArray(t.files) ? t.files[0] || "" : ""
           });
           if (!resp?.ok) {
-            showToast("无法打开文件", resp?.error || "文件可能已被移动或删除", "err", 3200);
+            showToast("无法打开文件", resp?.error || "文件可能已被移动或删除", "err", 3600);
+          } else if (resp?.warning) {
+            showToast("已打开下载目录", resp.warning, "ok", 3800);
           }
         };
       } else if (isActive) {
@@ -1675,6 +1748,9 @@
             el("span", { text: "泛图片" })
           ]),
           el("span", { className: "sep" }),
+          el("button", { id: "btn-theme", className: "icon-btn", type: "button", title: "切换暗夜模式" }, [
+            createThemeIcon(detectTheme(currentThemePref))
+          ]),
           el("button", { id: "btn-drawer", className: "icon-btn", type: "button", title: "队列、批量粘贴与引擎切换" }, [
             drawerSvg,
             el("span", { id: "active-badge", className: "badge-num" })
@@ -1732,6 +1808,12 @@
 
     shadow.getElementById("btn-close").onclick = () => unmountDock();
 
+    shadow.getElementById("btn-theme").onclick = async () => {
+      const next = detectTheme(currentThemePref) === "dark" ? "light" : "dark";
+      applyTheme(next);
+      await sendMsg({ type: "UNIDL_SAVE_SETTINGS", settings: { theme: next } });
+    };
+
     shadow.getElementById("btn-drawer").onclick = () => {
       drawerOpen = !drawerOpen;
       shadow.getElementById("drawer").classList.toggle("open", drawerOpen);
@@ -1748,7 +1830,14 @@
       };
     });
 
-    shadow.getElementById("btn-open-dir").onclick = () => sendMsg({ type: "UNIDL_OPEN_DIR" });
+    shadow.getElementById("btn-open-dir").onclick = async () => {
+      const res = await sendMsg({ type: "UNIDL_OPEN_DIR" });
+      if (!res?.ok) {
+        showToast("打开文件夹失败", res?.error || "请检查本机服务或下载目录设置", "err", 3600);
+      } else if (res?.warning) {
+        showToast("已打开下载页", res.warning, "ok", 2800);
+      }
+    };
     shadow.getElementById("btn-open-panel").onclick = () => sendMsg({ type: "UNIDL_OPEN_PANEL" });
     shadow.getElementById("btn-clear").onclick = async () => {
       await sendMsg({ type: "UNIDL_CLEAR_TASKS" });
@@ -1777,6 +1866,23 @@
     shadow.getElementById("btn-batch-audio").onclick = () => submitBatch("audio");
 
     isOpen = true;
+    applyTheme(currentThemePref);
+    if (window.matchMedia && !systemThemeListener) {
+      systemThemeMedia = window.matchMedia("(prefers-color-scheme: dark)");
+      systemThemeListener = () => {
+        if (currentThemePref === "auto") applyTheme("auto");
+      };
+      systemThemeMedia.addEventListener?.("change", systemThemeListener);
+    }
+    if (chrome.storage?.onChanged && !storageChangeListener) {
+      storageChangeListener = (changes, area) => {
+        if (area === "local" && changes.theme) {
+          applyTheme(changes.theme.newValue || "auto");
+        }
+      };
+      chrome.storage.onChanged.addListener(storageChangeListener);
+    }
+    chrome.storage?.local?.get({ theme: "auto" }).then((d) => applyTheme(d.theme || "auto")).catch(() => {});
     refreshState(true);
     pollTimer = setInterval(() => {
       if (drawerOpen || (lastState?.activeCount || 0) > 0) refreshState(false);
@@ -1786,6 +1892,15 @@
   function unmountDock() {
     isOpen = false;
     drawerOpen = false;
+    if (systemThemeMedia && systemThemeListener) {
+      systemThemeMedia.removeEventListener?.("change", systemThemeListener);
+      systemThemeMedia = null;
+      systemThemeListener = null;
+    }
+    if (storageChangeListener && chrome.storage?.onChanged) {
+      chrome.storage.onChanged.removeListener(storageChangeListener);
+      storageChangeListener = null;
+    }
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;

@@ -253,3 +253,22 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
         srv.shutdown()
         srv.server_close()
         qm.shutdown(wait=False)
+
+
+def test_reveal_in_file_manager_quotes_windows_select_path(tmp_path: Path, monkeypatch):
+    import sys
+    from uni_dl.server import _reveal_in_file_manager
+
+    target_dir = tmp_path / "测试 文件夹"
+    target_dir.mkdir(parents=True)
+    target_file = target_dir / "demo video.mp4"
+    target_file.write_bytes(b"mp4")
+
+    calls = []
+    monkeypatch.setattr("uni_dl.server.subprocess.Popen", lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    out = _reveal_in_file_manager(str(target_file))
+    resolved = target_file.resolve()
+    assert out == str(resolved)
+    assert calls == [f'explorer.exe /select,"{resolved}"']

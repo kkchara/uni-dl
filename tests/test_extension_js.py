@@ -242,3 +242,29 @@ console.log('GIF89A_OK', bytes.length);
     assert int(streams[0]["width"]) == 48
     assert int(streams[0]["height"]) == 32
     assert int(streams[0]["nb_read_frames"]) == 4
+
+
+def test_dark_mode_and_reveal_fallback_contracts():
+    dock_src = (EXT_DIR / "dock.js").read_text(encoding="utf-8")
+    panel_css = (EXT_DIR / "panel.css").read_text(encoding="utf-8")
+    panel_html = (EXT_DIR / "panel.html").read_text(encoding="utf-8")
+    panel_js = (EXT_DIR / "panel.js").read_text(encoding="utf-8")
+    bg_src = (EXT_DIR / "background.js").read_text(encoding="utf-8")
+
+    # Zero innerHTML assignments/reads in dock.js for Trusted Types CSP safety
+    code_lines = [ln for ln in dock_src.splitlines() if not ln.lstrip().startswith("//")]
+    assert not any(".innerHTML" in ln for ln in code_lines)
+    assert 'id: "btn-theme"' in dock_src
+    assert "chrome.storage?.onChanged" in dock_src
+    assert "color-scheme: dark" in dock_src
+
+    # Panel dark mode parity & zero FOUC system preference fallback
+    assert "@media (prefers-color-scheme: dark)" in panel_css
+    assert "color-scheme: dark" in panel_css
+    assert 'id="theme-group"' in panel_html
+    assert "renderThemeIcon" in panel_js
+    assert "chrome.storage?.onChanged" in panel_js
+
+    # Reveal-file gracefully falls back for older daemons (< v0.4.3) and verifies standalone downloads exist
+    assert "Unknown endpoint" in bg_src
+    assert "chrome.downloads.search({ id: downloadId })" in bg_src
