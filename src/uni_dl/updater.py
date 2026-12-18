@@ -7,7 +7,9 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -69,8 +71,8 @@ def fetch_latest_pypi_version(pkg_name: str, timeout: float = 6.0) -> str:
         return str((data.get("info") or {}).get("version") or "")
 
 
-def fetch_latest_github_release(timeout: float = 6.0) -> tuple[str, str]:
-    """Return (latest_tag, html_url) from GitHub Releases API."""
+def fetch_latest_github_release_info(timeout: float = 6.0) -> dict[str, str]:
+    """Return version, release page URL, and extension zip asset URL from GitHub Releases API."""
     req = urllib.request.Request(
         GITHUB_RELEASE_API,
         headers={
@@ -82,7 +84,154 @@ def fetch_latest_github_release(timeout: float = 6.0) -> tuple[str, str]:
         data = json.loads(resp.read().decode("utf-8"))
         tag = str(data.get("tag_name") or "").lstrip("vV")
         url = str(data.get("html_url") or f"https://github.com/{REPO_SLUG}/releases")
-        return tag, url
+        ext_zip_url = ""
+        for asset in data.get("assets") or []:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "").lower()
+            if name.startswith("uni-dl-extension") and name.endswith(".zip"):
+                ext_zip_url = str(asset.get("browser_download_url") or "")
+                break
+        return {"version": tag, "url": url, "extension_zip_url": ext_zip_url}
+
+
+def fetch_latest_github_release(timeout: float = 6.0) -> tuple[str, str]:
+    """Return (latest_tag, html_url) from GitHub Releases API."""
+    info = fetch_latest_github_release_info(timeout=timeout)
+    return info["version"], info["url"]
+
+
+def find_bundled_extension_dir() -> Path | None:
+    """Return repo extension/ (editable) or wheel-bundled _extension/ if present."""
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 3:
+        repo_ext = here.parents[2] / "extension"
+        if (repo_ext / "manifest.json").is_file():
+            return repo_ext
+    bundled = here.parent / "_extension"
+    if (bundled / "manifest.json").is_file():
+        return bundled
+    return None
+
+
+def read_extension_version(ext_dir: Path | str | None) -> str:
+    if not ext_dir:
+        return ""
+    manifest = Path(ext_dir) / "manifest.json"
+    if not manifest.is_file():
+        return ""
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        return str(data.get("version") or "").strip() if isinstance(data, dict) else ""
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
+def is_unidl_extension_dir(path: Path) -> bool:
+    manifest = path / "manifest.json"
+    if not manifest.is_file():
+        return False
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    return isinstance(data, dict) and "uni-dl" in str(data.get("name") or "").lower()
+
+
+def _is_dir_effectively_empty(path: Path) -> bool:
+    return not path.exists() or not any(path.iterdir())
+
+
+def _should_skip_ext_rel(rel: Path) -> bool:
+    skip_parts = {".git", "__pycache__"}
+    if any(p in skip_parts for p in rel.parts):
+        return True
+    name = rel.name
+    return name in {".DS_Store", "Thumbs.db"} or name.endswith(".tmp")
+
+
+def sync_extension_files(src_dir: Path, dest_dir: Path) -> int:
+    """Safely mirror validated uni-dl extension files from src_dir to dest_dir."""
+    src = src_dir.expanduser().resolve()
+    dest = dest_dir.expanduser().resolve()
+    if not is_unidl_extension_dir(src):
+        raise ValueError(f"源目录不是有效的 uni-dl 扩展目录：{src}")
+    if src == dest:
+        return 0
+    if dest.exists() and not _is_dir_effectively_empty(dest) and not is_unidl_extension_dir(dest):
+        raise ValueError(f"目标目录已存在且不是 uni-dl 扩展目录，为避免误覆盖已中止：{dest}")
+
+    dest.mkdir(parents=True, exist_ok=True)
+    kept_rels: set[Path] = set()
+    copied = 0
+    for item in sorted(src.rglob("*")):
+        if not item.is_file():
+            continue
+        rel = item.relative_to(src)
+        if _should_skip_ext_rel(rel):
+            continue
+        kept_rels.add(rel)
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, target)
+        copied += 1
+
+    # Remove stale files left over from older versions (skip dotfiles / hidden dirs)
+    for existing in sorted(dest.rglob("*"), reverse=True):
+        rel = existing.relative_to(dest)
+        if _should_skip_ext_rel(rel):
+            continue
+        if existing.is_file() and rel not in kept_rels:
+            existing.unlink(missing_ok=True)
+        elif existing.is_dir():
+            try:
+                if not any(existing.iterdir()):
+                    existing.rmdir()
+            except OSError:
+                pass
+    return copied
+
+
+def extract_extension_zip_safely(zip_path: Path, dest_dir: Path) -> tuple[str, int]:
+    """Extract a uni-dl extension zip safely (blocking Zip Slip) and sync into dest_dir."""
+    with tempfile.TemporaryDirectory(prefix="unidl-ext-") as tmp:
+        stage = Path(tmp).resolve()
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                rel = Path(member.filename.replace("\\", "/"))
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"压缩包包含不安全路径，已中止解压：{member.filename}")
+                out_path = (stage / rel).resolve()
+                try:
+                    out_path.relative_to(stage)
+                except ValueError as exc:
+                    raise ValueError(f"压缩包路径越界，已中止解压：{member.filename}") from exc
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src_fp, open(out_path, "wb") as dst_fp:
+                    shutil.copyfileobj(src_fp, dst_fp)
+
+        ext_root: Path | None = stage if is_unidl_extension_dir(stage) else None
+        if ext_root is None:
+            for child in sorted(stage.iterdir()):
+                if child.is_dir() and is_unidl_extension_dir(child):
+                    ext_root = child
+                    break
+        if ext_root is None:
+            raise ValueError("压缩包内未找到有效的 uni-dl 扩展 manifest.json")
+        copied = sync_extension_files(ext_root, dest_dir)
+        return read_extension_version(dest_dir), copied
+
+
+def download_extension_zip_to_dir(zip_url: str, dest_dir: Path, timeout: float = 30.0) -> tuple[str, int]:
+    """Download the latest release extension zip and safely sync into dest_dir."""
+    with tempfile.TemporaryDirectory(prefix="unidl-extdl-") as tmp:
+        zip_path = Path(tmp) / "uni-dl-extension.zip"
+        req = urllib.request.Request(zip_url, headers={"User-Agent": f"uni-dl/{__version__}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(zip_path, "wb") as fp:
+            shutil.copyfileobj(resp, fp)
+        return extract_extension_zip_safely(zip_path, dest_dir)
 
 
 def _version_tuple(ver: str) -> tuple[int, ...]:
@@ -144,9 +293,11 @@ def _read_version_via_subprocess(python_exe: str, dist_name: str) -> str:
     return (proc.stdout or "").strip() if proc.returncode == 0 else ""
 
 
-def check_updates() -> list[dict[str, Any]]:
+def check_updates(extension_dir: str = "") -> list[dict[str, Any]]:
     """Read-only check comparing installed versions vs latest PyPI / GitHub releases."""
     rows: list[dict[str, Any]] = []
+    latest_self = ""
+    release_url = ""
     try:
         latest_self, release_url = fetch_latest_github_release()
         rows.append(
@@ -161,6 +312,19 @@ def check_updates() -> list[dict[str, Any]]:
         )
     except Exception as exc:
         rows.append({"name": "uni-dl", "current": __version__, "latest": "", "outdated": False, "url": "", "error": str(exc)})
+
+    ext_path = Path(extension_dir).expanduser() if extension_dir else find_bundled_extension_dir()
+    ext_cur = read_extension_version(ext_path)
+    rows.append(
+        {
+            "name": "浏览器插件",
+            "current": ext_cur or "-",
+            "latest": latest_self,
+            "outdated": is_newer_version(ext_cur, latest_self) if latest_self else False,
+            "url": release_url,
+            "error": "" if latest_self else "未获取到远端版本",
+        }
+    )
 
     for dist_name, _ in CORE_PY_PACKAGES:
         cur = get_installed_version(dist_name)
@@ -288,6 +452,7 @@ def upgrade_self() -> tuple[UpdateStepResult, bool, str]:
         )
 
     after = _read_version_via_subprocess(sys.executable, "uni-dl") or before
+    bundled_ext = find_bundled_extension_dir()
     return (
         UpdateStepResult(
             name="uni-dl",
@@ -296,9 +461,147 @@ def upgrade_self() -> tuple[UpdateStepResult, bool, str]:
             after=after,
             message="已升级" if after != before else "已重新同步远端最新版",
         ),
-        True,
-        "",
+        bool(bundled_ext),
+        str(bundled_ext) if bundled_ext else "",
     )
+
+
+def upgrade_extension(
+    target_dir: str = "",
+    *,
+    before_version: str = "",
+    force_remote: bool = False,
+) -> tuple[UpdateStepResult, bool, str]:
+    """Update/sync unpacked browser extension files from local install or latest GitHub Release zip."""
+    bundled = find_bundled_extension_dir()
+    explicit = Path(target_dir).expanduser().resolve() if target_dir.strip() else None
+    dest = explicit or bundled
+    if dest is None:
+        return (
+            UpdateStepResult(
+                name="浏览器插件",
+                ok=False,
+                message="未找到本地扩展目录，请用 `udl update --ext-dir <解压目录>` 指定",
+            ),
+            False,
+            "",
+        )
+
+    before = before_version or read_extension_version(dest)
+    repo_root = find_editable_repo_root()
+    is_editable_ext = repo_root is not None and dest == (repo_root / "extension").resolve()
+
+    try:
+        # 1. Editable repo extension without custom target dir: updated via `git pull` (do not overwrite working tree with zip).
+        if is_editable_ext:
+            after = read_extension_version(dest)
+            changed = bool(before and after and before != after)
+            return (
+                UpdateStepResult(
+                    name="浏览器插件",
+                    ok=True,
+                    before=before or "-",
+                    after=after or "-",
+                    message="已随源码目录更新" if changed else f"随源码目录保持同步 ({dest})",
+                ),
+                changed,
+                str(dest),
+            )
+
+        # 2. Custom unpacked dir or standalone wheel `_extension`:
+        # Prefer syncing from freshly installed bundled dir when not forcing remote download.
+        if bundled is not None and bundled.resolve() != dest.resolve() and not force_remote:
+            sync_extension_files(bundled, dest)
+            after = read_extension_version(dest)
+            changed = bool(after and after != before)
+            return (
+                UpdateStepResult(
+                    name="浏览器插件",
+                    ok=True,
+                    before=before or "-",
+                    after=after or "-",
+                    message=f"已同步至 {dest}" if changed else f"已同步校对 ({dest})",
+                ),
+                changed,
+                str(dest),
+            )
+
+        # 3. Standalone --ext check or no newer local source: fetch latest Release zip if newer (or target missing).
+        if force_remote or not (dest / "manifest.json").is_file():
+            info = fetch_latest_github_release_info()
+            latest = info["version"]
+            zip_url = info["extension_zip_url"]
+            if (dest / "manifest.json").is_file() and latest and not is_newer_version(before, latest):
+                return (
+                    UpdateStepResult(
+                        name="浏览器插件",
+                        ok=True,
+                        before=before or "-",
+                        after=before or "-",
+                        message=f"已是最新 ({dest})",
+                    ),
+                    False,
+                    str(dest),
+                )
+            if zip_url:
+                after, count = download_extension_zip_to_dir(zip_url, dest)
+                return (
+                    UpdateStepResult(
+                        name="浏览器插件",
+                        ok=True,
+                        before=before or "-",
+                        after=after or "-",
+                        message=f"已从 GitHub Release 更新 {count} 个文件 ({dest})",
+                    ),
+                    True,
+                    str(dest),
+                )
+            if bundled is not None and bundled.resolve() != dest.resolve():
+                sync_extension_files(bundled, dest)
+                after = read_extension_version(dest)
+                changed = bool(after and after != before)
+                return (
+                    UpdateStepResult(
+                        name="浏览器插件",
+                        ok=True,
+                        before=before or "-",
+                        after=after or "-",
+                        message=f"已从本地安装包同步 ({dest})",
+                    ),
+                    changed,
+                    str(dest),
+                )
+            return (
+                UpdateStepResult(
+                    name="浏览器插件",
+                    ok=False,
+                    before=before or "-",
+                    message="未在最新 Release 中找到 uni-dl-extension*.zip 资产",
+                ),
+                False,
+                str(dest),
+            )
+
+        # 4. Bundled dir updated via `upgrade_self()` right before this call.
+        after = read_extension_version(dest)
+        changed = bool(before and after and before != after)
+        return (
+            UpdateStepResult(
+                name="浏览器插件",
+                ok=True,
+                before=before or "-",
+                after=after or "-",
+                message="已随本体升级" if changed else f"已是最新 ({dest})",
+            ),
+            changed,
+            str(dest),
+        )
+    except Exception as exc:
+        return (
+            UpdateStepResult(name="浏览器插件", ok=False, before=before or "-", message=str(exc)),
+            False,
+            str(dest),
+        )
 
 
 def upgrade_system_tools() -> list[UpdateStepResult]:

@@ -309,7 +309,11 @@ def _cmd_probe(argv: list[str]) -> int:
     return 0
 
 
-def _extension_dir_hint() -> Path:
+def _extension_dir_hint(cfg: Config | None = None) -> Path:
+    if cfg is not None and cfg.extension_dir.strip():
+        custom = Path(cfg.extension_dir).expanduser()
+        if (custom / "manifest.json").is_file():
+            return custom
     here = Path(__file__).resolve()
     # 1. Editable repo checkout (<repo>/src/uni_dl -> <repo>/extension)
     if len(here.parents) >= 3:
@@ -329,7 +333,7 @@ def _cmd_ext(argv: list[str]) -> int:
     p.add_argument("--path", action="store_true", help="仅输出扩展目录路径")
     args = p.parse_args(argv)
 
-    ext_dir = _extension_dir_hint()
+    ext_dir = _extension_dir_hint(load_config())
     if args.path:
         print(ext_dir)
         return 0
@@ -520,7 +524,7 @@ def _cmd_doctor(argv: list[str]) -> int:
         f"{js_rt[0]} ({js_rt[1]})" if js_rt else "建议安装 Node.js 或 Deno",
     )
 
-    ext_dir = _extension_dir_hint()
+    ext_dir = _extension_dir_hint(cfg)
     table.add_row(
         "浏览器配套插件",
         "[green]就绪[/green]" if (ext_dir / "manifest.json").is_file() else "[yellow]未找到[/yellow]",
@@ -565,18 +569,27 @@ def _cmd_token(argv: list[str]) -> int:
 def _cmd_update(argv: list[str]) -> int:
     p = argparse.ArgumentParser(
         prog="udl update",
-        description="一键检查并更新 uni-dl 以及依赖的上游开源引擎（yt-dlp / gallery-dl / curl-cffi / rich）",
+        description="一键检查并更新 uni-dl、浏览器插件以及依赖的上游开源引擎（yt-dlp / gallery-dl / curl-cffi / rich）",
     )
     p.add_argument("--check", action="store_true", help="仅检查是否有新版本，不执行安装")
     p.add_argument("--deps", action="store_true", help="仅升级依赖开源引擎（yt-dlp / gallery-dl / curl-cffi / rich）")
-    p.add_argument("--self", dest="only_self", action="store_true", help="仅更新 uni-dl 本体")
+    p.add_argument("--self", dest="only_self", action="store_true", help="仅更新 uni-dl 本体（含同步浏览器插件）")
+    p.add_argument("--ext", action="store_true", help="仅更新浏览器插件文件")
+    p.add_argument("--ext-dir", default="", help="指定并记住浏览器插件解压目录，后续 `udl update` 自动同步至此目录")
     p.add_argument("--system", action="store_true", help="同时升级系统工具（FFmpeg / Node.js / Deno）")
     p.add_argument("--no-restart", action="store_true", help="更新后不自动重启正在运行的后台守护进程")
     args = p.parse_args(argv)
 
+    cfg = load_config()
+    if args.ext_dir.strip():
+        resolved_ext = str(Path(args.ext_dir).expanduser().resolve())
+        cfg.extension_dir = resolved_ext
+        save_config(cfg)
+        console.print(f"[green]已记住浏览器插件同步目录：[/green][cyan]{resolved_ext}[/cyan]")
+
     if args.check:
         console.print("[cyan]正在检查 PyPI 与 GitHub 最新版本...[/cyan]")
-        rows = updater.check_updates()
+        rows = updater.check_updates(extension_dir=cfg.extension_dir)
         table = Table(title="uni-dl 版本检查")
         table.add_column("组件", style="cyan")
         table.add_column("当前版本")
@@ -597,17 +610,17 @@ def _cmd_update(argv: list[str]) -> int:
             console.print(f"[green]发现 {outdated} 个组件可更新，运行 `udl update` 即可一键升级。[/green]")
         return 0
 
-    do_self = not args.deps
-    do_deps = not args.only_self
-    if args.deps and args.only_self:
-        do_self = True
-        do_deps = True
+    explicit_subset = args.deps or args.only_self or args.ext
+    do_deps = (not explicit_subset) or args.deps
+    do_self = (not explicit_subset) or args.only_self
+    do_ext = (not explicit_subset) or args.ext or args.only_self
 
-    cfg = load_config()
     was_running = autostart.daemon_status(cfg)["running"]
     all_results: list[updater.UpdateStepResult] = []
     ext_updated = False
-    ext_dir = ""
+    ext_dir = cfg.extension_dir
+    ext_target = cfg.extension_dir or str(updater.find_bundled_extension_dir() or "")
+    ext_before = updater.read_extension_version(ext_target)
 
     if do_deps:
         console.print("[cyan]正在升级依赖开源引擎 (yt-dlp / gallery-dl / curl-cffi / rich)...[/cyan]")
@@ -617,8 +630,37 @@ def _cmd_update(argv: list[str]) -> int:
         console.print("[cyan]正在更新 uni-dl 本体...[/cyan]")
         if was_running and not args.no_restart and sys.platform == "win32" and updater.find_editable_repo_root() is None:
             autostart.stop_background_daemon(cfg)
-        self_res, ext_updated, ext_dir = updater.upgrade_self()
+        self_res, self_ext_updated, self_ext_dir = updater.upgrade_self()
         all_results.append(self_res)
+        if self_ext_updated:
+            ext_updated = True
+        if self_ext_dir and not ext_dir:
+            ext_dir = self_ext_dir
+
+    if do_ext:
+        console.print("[cyan]正在更新 / 同步浏览器插件...[/cyan]")
+        repo_root = updater.find_editable_repo_root()
+        if args.ext and not do_self and repo_root is not None and not cfg.extension_dir.strip():
+            # Editable repo checkout without separate unpacked dir: pull repo cleanly instead of overwriting with zip.
+            self_res, self_ext_updated, self_ext_dir = updater.upgrade_self()
+            all_results.append(self_res)
+            ext_updated = ext_updated or self_ext_updated
+            ext_dir = self_ext_dir or str(repo_root / "extension")
+            ext_res, ext_changed, ext_dir_out = updater.upgrade_extension(
+                target_dir="",
+                before_version=ext_before,
+                force_remote=False,
+            )
+        else:
+            ext_res, ext_changed, ext_dir_out = updater.upgrade_extension(
+                target_dir=cfg.extension_dir,
+                before_version=ext_before,
+                force_remote=bool(args.ext and not do_self),
+            )
+        all_results.append(ext_res)
+        ext_updated = ext_updated or ext_changed
+        if ext_dir_out:
+            ext_dir = ext_dir_out
 
     if args.system:
         console.print("[cyan]正在尝试升级系统工具 (FFmpeg / Node.js / Deno)...[/cyan]")
@@ -637,7 +679,7 @@ def _cmd_update(argv: list[str]) -> int:
         table.add_row(r.name, diff, status_txt)
     console.print(table)
 
-    if was_running and not args.no_restart:
+    if was_running and do_self and not args.no_restart:
         console.print("[cyan]正在重启后台守护进程以加载新版本...[/cyan]")
         autostart.stop_background_daemon(cfg)
         st = autostart.start_background_daemon(cfg)
@@ -648,12 +690,12 @@ def _cmd_update(argv: list[str]) -> int:
 
     if ext_updated and ext_dir:
         console.print(
-            f"[green]检测到浏览器扩展目录已更新：[/green][cyan]{ext_dir}[/cyan]\n"
-            "请在 `chrome://extensions` 或 `edge://extensions` 点击 **uni-dl** 卡片上的刷新按钮生效。"
+            f"[green]浏览器插件文件已更新：[/green][cyan]{ext_dir}[/cyan]\n"
+            "[dim]提示：受浏览器安全限制，命令行无法静默重载扩展，请在 `chrome://extensions` 或 `edge://extensions` 点击 **uni-dl** 卡片上的「刷新」按钮生效。[/dim]"
         )
-    elif do_self:
+    elif do_ext and ext_dir and not cfg.extension_dir.strip():
         console.print(
-            f"[dim]提示：若使用 Release 压缩包安装的浏览器扩展，可前往 https://github.com/{updater.REPO_SLUG}/releases 下载最新 zip 更新。[/dim]"
+            f"[dim]浏览器扩展目录：{ext_dir}（若你是用 Release zip 解压到别处加载的，可运行一次 `udl update --ext-dir <你的解压目录>` 绑定自动同步）[/dim]"
         )
 
     return 1 if has_err else 0

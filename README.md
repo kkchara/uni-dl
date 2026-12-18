@@ -80,10 +80,12 @@ udl clip
 udl probe "https://x.com/user/status/123" "https://v.douyin.com/abc/"
 udl serve --bg | --status | --stop
 udl doctor
-udl update              # 一键同步 uni-dl 本体 + yt-dlp/gallery-dl/curl-cffi/rich（自动重启守护进程）
-udl update --check      # 仅检查当前 vs PyPI / GitHub 最新版本
+udl update              # 一键同步 uni-dl 本体 + 浏览器插件 + yt-dlp/gallery-dl/curl-cffi/rich（自动重启守护进程）
+udl update --check      # 仅检查当前 vs PyPI / GitHub 最新版本（含浏览器插件）
 udl update --deps       # 仅快速升级依赖开源引擎（推荐 YouTube/X 解析失效时执行）
-udl update --self       # 仅更新 uni-dl 本体
+udl update --self       # 仅更新 uni-dl 本体（含同步浏览器插件）
+udl update --ext        # 仅更新浏览器插件文件（需在 chrome://extensions 点一次刷新）
+udl update --ext-dir <路径> # 绑定 Release zip 解压目录，后续 `udl update` 自动同步至此
 udl update --system     # 顺便通过 winget/brew 升级 FFmpeg / Node.js / Deno
 udl config show
 ```

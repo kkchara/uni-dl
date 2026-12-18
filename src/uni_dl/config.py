@@ -31,6 +31,7 @@ class Config:
     video_dir: str = ""
     audio_dir: str = ""
     image_dir: str = ""
+    extension_dir: str = ""
     host: str = "127.0.0.1"
     port: int = 17890
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))

@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+
 from uni_dl import updater
 
 
@@ -25,13 +31,86 @@ def test_build_python_deps_upgrade_cmd_contains_core_engines():
     assert "rich" in joined
 
 
-def test_check_updates_formats_rows(monkeypatch):
+def test_check_updates_formats_rows(monkeypatch, tmp_path: Path):
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
+    (ext_dir / "manifest.json").write_text(json.dumps({"name": "uni-dl", "version": "1.0.0"}), encoding="utf-8")
+
     monkeypatch.setattr(updater, "fetch_latest_github_release", lambda: ("9.9.9", "https://example.test/r"))
     monkeypatch.setattr(updater, "fetch_latest_pypi_version", lambda name: "9999.01.01" if name == "yt-dlp" else "0.0.1")
     monkeypatch.setattr(updater, "get_installed_version", lambda name: "1.0.0")
 
-    rows = updater.check_updates()
+    rows = updater.check_updates(extension_dir=str(ext_dir))
     by_name = {r["name"]: r for r in rows}
     assert by_name["uni-dl"]["outdated"] is True
+    assert by_name["浏览器插件"]["current"] == "1.0.0"
+    assert by_name["浏览器插件"]["outdated"] is True
     assert by_name["yt-dlp"]["outdated"] is True
     assert by_name["gallery-dl"]["outdated"] is False
+
+
+def test_sync_extension_files_cleans_stale_and_protects_unrelated_dir(tmp_path: Path):
+    src = tmp_path / "src"
+    (src / "icons").mkdir(parents=True)
+    (src / "manifest.json").write_text(json.dumps({"name": "uni-dl 拖放下载器", "version": "0.5.0"}), encoding="utf-8")
+    (src / "dock.js").write_text("console.log('new');", encoding="utf-8")
+    (src / "icons" / "icon16.png").write_bytes(b"png")
+
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (dest / "manifest.json").write_text(json.dumps({"name": "uni-dl 拖放下载器", "version": "0.4.0"}), encoding="utf-8")
+    (dest / "old_obsolete.js").write_text("stale", encoding="utf-8")
+
+    copied = updater.sync_extension_files(src, dest)
+    assert copied == 3
+    assert updater.read_extension_version(dest) == "0.5.0"
+    assert not (dest / "old_obsolete.js").exists()
+    assert (dest / "icons" / "icon16.png").is_file()
+
+    # Refuse to overwrite an unrelated non-empty directory
+    other = tmp_path / "unrelated"
+    other.mkdir()
+    (other / "notes.txt").write_text("important", encoding="utf-8")
+    with pytest.raises(ValueError, match="不是 uni-dl 扩展目录"):
+        updater.sync_extension_files(src, other)
+    assert (other / "notes.txt").is_file()
+
+
+def test_extract_extension_zip_blocks_zip_slip_and_syncs_valid_zip(tmp_path: Path):
+    bad_zip = tmp_path / "bad.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("../evil.txt", "boom")
+    with pytest.raises(ValueError, match="不安全路径"):
+        updater.extract_extension_zip_safely(bad_zip, tmp_path / "out_bad")
+
+    good_zip = tmp_path / "good.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("uni-dl-ext/manifest.json", json.dumps({"name": "uni-dl 拖放下载器", "version": "0.6.0"}))
+        zf.writestr("uni-dl-ext/dock.js", "console.log('ok');")
+    dest = tmp_path / "out_good"
+    ver, count = updater.extract_extension_zip_safely(good_zip, dest)
+    assert ver == "0.6.0"
+    assert count == 2
+    assert (dest / "dock.js").is_file()
+
+
+def test_upgrade_extension_syncs_custom_dir_from_bundled(tmp_path: Path, monkeypatch):
+    bundled = tmp_path / "bundled"
+    bundled.mkdir()
+    (bundled / "manifest.json").write_text(json.dumps({"name": "uni-dl", "version": "0.4.9"}), encoding="utf-8")
+    (bundled / "background.js").write_text("// v0.4.9", encoding="utf-8")
+
+    custom = tmp_path / "custom_ext"
+    custom.mkdir()
+    (custom / "manifest.json").write_text(json.dumps({"name": "uni-dl", "version": "0.4.4"}), encoding="utf-8")
+
+    monkeypatch.setattr(updater, "find_bundled_extension_dir", lambda: bundled)
+    monkeypatch.setattr(updater, "find_editable_repo_root", lambda: None)
+
+    res, changed, out_dir = updater.upgrade_extension(target_dir=str(custom), force_remote=False)
+    assert res.ok is True
+    assert changed is True
+    assert res.before == "0.4.4"
+    assert res.after == "0.4.9"
+    assert Path(out_dir) == custom.resolve()
+    assert updater.read_extension_version(custom) == "0.4.9"
