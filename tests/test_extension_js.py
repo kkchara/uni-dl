@@ -257,6 +257,8 @@ def test_dark_mode_and_reveal_fallback_contracts():
     assert 'id: "btn-theme"' in dock_src
     assert "chrome.storage?.onChanged" in dock_src
     assert "color-scheme: dark" in dock_src
+    assert "syncDrawerWidth" in dock_src
+    assert "ResizeObserver" in dock_src
 
     # Panel dark mode parity & zero FOUC system preference fallback
     assert "@media (prefers-color-scheme: dark)" in panel_css

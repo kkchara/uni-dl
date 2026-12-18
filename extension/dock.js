@@ -25,6 +25,7 @@
   let systemThemeMedia = null;
   let systemThemeListener = null;
   let storageChangeListener = null;
+  let barResizeObserver = null;
   const cancelArmUntil = new Map(); // taskId -> epoch ms until second click cancels
 
   // -------------------------------------------------------------------------
@@ -809,6 +810,8 @@
       border-radius: 12px;
       box-shadow: var(--shadow);
       backdrop-filter: blur(12px);
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .grip {
@@ -913,9 +916,9 @@
     }
     .tip.hidden { display: none; }
 
-    /* Expandable Mini Drawer */
+    /* Expandable Mini Drawer (dynamically synced to exact .bar width) */
     .drawer {
-      width: 316px;
+      width: 368px;
       background: var(--bg);
       border: 1px solid var(--border);
       border-radius: 12px;
@@ -1234,6 +1237,17 @@
     if (!dock) return;
     dock.style.right = `${dockPos.right}px`;
     dock.style.top = `${dockPos.top}px`;
+  }
+
+  function syncDrawerWidth() {
+    if (!shadow) return;
+    const bar = shadow.getElementById("bar");
+    const drawer = shadow.getElementById("drawer");
+    if (!bar || !drawer) return;
+    const rect = bar.getBoundingClientRect();
+    if (rect.width > 0) {
+      drawer.style.width = `${rect.width}px`;
+    }
   }
 
   function showToast(title, detail, kind = "ok", duration = 3400) {
@@ -1816,10 +1830,14 @@
 
     shadow.getElementById("btn-drawer").onclick = () => {
       drawerOpen = !drawerOpen;
+      if (drawerOpen) syncDrawerWidth();
       shadow.getElementById("drawer").classList.toggle("open", drawerOpen);
       shadow.getElementById("btn-drawer").classList.toggle("active", drawerOpen);
       shadow.getElementById("tip")?.classList.add("hidden");
-      if (drawerOpen) refreshState(true);
+      if (drawerOpen) {
+        syncDrawerWidth();
+        refreshState(true);
+      }
     };
 
     shadow.querySelectorAll(".seg[data-pref]").forEach((btn) => {
@@ -1867,6 +1885,14 @@
 
     isOpen = true;
     applyTheme(currentThemePref);
+    syncDrawerWidth();
+    if (typeof ResizeObserver !== "undefined" && !barResizeObserver) {
+      const barEl = shadow.getElementById("bar");
+      if (barEl) {
+        barResizeObserver = new ResizeObserver(() => syncDrawerWidth());
+        barResizeObserver.observe(barEl);
+      }
+    }
     if (window.matchMedia && !systemThemeListener) {
       systemThemeMedia = window.matchMedia("(prefers-color-scheme: dark)");
       systemThemeListener = () => {
@@ -1892,6 +1918,10 @@
   function unmountDock() {
     isOpen = false;
     drawerOpen = false;
+    if (barResizeObserver) {
+      barResizeObserver.disconnect();
+      barResizeObserver = null;
+    }
     if (systemThemeMedia && systemThemeListener) {
       systemThemeMedia.removeEventListener?.("change", systemThemeListener);
       systemThemeMedia = null;
