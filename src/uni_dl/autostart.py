@@ -1,11 +1,13 @@
-"""Windows startup registration (`udl autostart`) and background daemon lifecycle/RAM diagnostics."""
+"""Cross-platform startup registration (`udl autostart`) and background daemon lifecycle/RAM diagnostics."""
 
 from __future__ import annotations
 
 import ctypes
 import json
-import os
+import plistlib
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -13,14 +15,59 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .config import PID_FILE, Config
+from .config import LOG_FILE, PID_FILE, Config
 
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "UniDLServer"
 
+MAC_LAUNCH_AGENT_LABEL = "io.github.uni-dl.daemon"
+LINUX_SERVICE_NAME = "uni-dl.service"
+LINUX_DESKTOP_NAME = "uni-dl.desktop"
+
+
+def platform_label() -> str:
+    if sys.platform == "win32":
+        return "Windows"
+    if sys.platform == "darwin":
+        return "macOS"
+    return "Linux"
+
+
+def _mac_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{MAC_LAUNCH_AGENT_LABEL}.plist"
+
+
+def _linux_systemd_unit_path() -> Path:
+    return Path.home() / ".config" / "systemd" / "user" / LINUX_SERVICE_NAME
+
+
+def _linux_desktop_path() -> Path:
+    return Path.home() / ".config" / "autostart" / LINUX_DESKTOP_NAME
+
+
+def _has_user_systemd() -> bool:
+    if sys.platform != "linux" or not shutil.which("systemctl"):
+        return False
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "--version"],
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
+def _format_command(cmd_parts: list[str]) -> str:
+    if sys.platform == "win32":
+        return " ".join(f'"{p}"' if " " in p else p for p in cmd_parts)
+    return shlex.join(cmd_parts)
+
 
 def resolve_daemon_command() -> list[str]:
-    """Find the best windowless executable for launching uni-dl daemon on Windows."""
+    """Find the best background executable for launching uni-dl daemon on the current OS."""
     if sys.platform == "win32":
         candidates = [
             Path.home() / ".local" / "bin" / "udl-daemon.exe",
@@ -35,92 +82,255 @@ def resolve_daemon_command() -> list[str]:
         pythonw = Path(sys.executable).with_name("pythonw.exe")
         if pythonw.is_file():
             return [str(pythonw), "-m", "uni_dl.daemon"]
+        return [sys.executable, "-m", "uni_dl.daemon"]
+
+    which = shutil.which("udl-daemon")
+    if which:
+        return [which]
+    posix_candidates = [
+        Path.home() / ".local" / "bin" / "udl-daemon",
+        Path(sys.executable).with_name("udl-daemon"),
+    ]
+    for cand in posix_candidates:
+        if cand.is_file():
+            return [str(cand)]
     return [sys.executable, "-m", "uni_dl.daemon"]
 
 
-def enable_autostart() -> str:
-    """Register windowless `udl-daemon` in HKCU Run so it launches silently on Windows login."""
-    if sys.platform != "win32":
-        raise RuntimeError("Autostart registry management is currently implemented for Windows only")
-    import winreg
+def build_macos_plist(cmd_parts: list[str], log_file: Path = LOG_FILE) -> bytes:
+    """Build a valid macOS LaunchAgent plist launching `udl-daemon` at login."""
+    data = {
+        "Label": MAC_LAUNCH_AGENT_LABEL,
+        "ProgramArguments": cmd_parts,
+        "RunAtLoad": True,
+        "KeepAlive": False,
+        "ProcessType": "Background",
+        "StandardOutPath": str(log_file),
+        "StandardErrorPath": str(log_file),
+    }
+    return plistlib.dumps(data)
 
+
+def build_linux_systemd_unit(cmd_parts: list[str]) -> str:
+    """Build a systemd --user unit file launching `udl-daemon`."""
+    exec_start = shlex.join(cmd_parts)
+    return (
+        "[Unit]\n"
+        "Description=uni-dl local download bridge daemon\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={exec_start}\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def build_linux_desktop_entry(cmd_parts: list[str]) -> str:
+    """Build an XDG autostart .desktop entry for Linux desktop environments."""
+    exec_cmd = shlex.join(cmd_parts)
+    return (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=uni-dl daemon\n"
+        "Comment=Local download bridge daemon for uni-dl browser extension\n"
+        f"Exec={exec_cmd}\n"
+        "Terminal=false\n"
+        "X-GNOME-Autostart-enabled=true\n"
+    )
+
+
+def enable_autostart() -> str:
+    """Register `udl-daemon` to start silently at user login on Windows, macOS, or Linux."""
     cmd_parts = resolve_daemon_command()
-    command_line = " ".join(f'"{p}"' if " " in p else p for p in cmd_parts)
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-        winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, command_line)
-    return command_line
+    command_line = _format_command(cmd_parts)
+
+    if sys.platform == "win32":
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, command_line)
+        return command_line
+
+    if sys.platform == "darwin":
+        plist_path = _mac_plist_path()
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        plist_path.write_bytes(build_macos_plist(cmd_parts, LOG_FILE))
+        if shutil.which("launchctl"):
+            subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, check=False)
+            subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True, check=False)
+        return f"{command_line} ({plist_path})"
+
+    # Linux: prefer systemd --user when available, otherwise XDG autostart .desktop
+    if _has_user_systemd():
+        unit_path = _linux_systemd_unit_path()
+        unit_path.parent.mkdir(parents=True, exist_ok=True)
+        unit_path.write_text(build_linux_systemd_unit(cmd_parts), encoding="utf-8")
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
+        subprocess.run(["systemctl", "--user", "enable", LINUX_SERVICE_NAME], capture_output=True, check=False)
+        return f"{command_line} ({unit_path})"
+
+    desktop_path = _linux_desktop_path()
+    desktop_path.parent.mkdir(parents=True, exist_ok=True)
+    desktop_path.write_text(build_linux_desktop_entry(cmd_parts), encoding="utf-8")
+    return f"{command_line} ({desktop_path})"
 
 
 def disable_autostart() -> bool:
-    """Remove `UniDLServer` from HKCU Run."""
-    if sys.platform != "win32":
-        return False
-    import winreg
+    """Remove login autostart entry on Windows, macOS, or Linux."""
+    if sys.platform == "win32":
+        import winreg
 
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.DeleteValue(key, RUN_VALUE_NAME)
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, RUN_VALUE_NAME)
+            return True
+        except FileNotFoundError:
+            return False
+
+    if sys.platform == "darwin":
+        plist_path = _mac_plist_path()
+        if not plist_path.exists():
+            return False
+        if shutil.which("launchctl"):
+            subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True, check=False)
+        plist_path.unlink(missing_ok=True)
         return True
-    except FileNotFoundError:
-        return False
+
+    removed = False
+    unit_path = _linux_systemd_unit_path()
+    if unit_path.exists():
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "disable", "--now", LINUX_SERVICE_NAME], capture_output=True, check=False)
+        unit_path.unlink(missing_ok=True)
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
+        removed = True
+
+    desktop_path = _linux_desktop_path()
+    if desktop_path.exists():
+        desktop_path.unlink(missing_ok=True)
+        removed = True
+    return removed
 
 
 def get_autostart_info() -> tuple[bool, str]:
-    """Return (enabled, command_line) from HKCU Run."""
-    if sys.platform != "win32":
-        return False, ""
-    import winreg
+    """Return (enabled, command_or_unit_path) for the current OS."""
+    if sys.platform == "win32":
+        import winreg
 
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
-            val, _ = winreg.QueryValueEx(key, RUN_VALUE_NAME)
-            return True, str(val)
-    except FileNotFoundError:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
+                val, _ = winreg.QueryValueEx(key, RUN_VALUE_NAME)
+                return True, str(val)
+        except FileNotFoundError:
+            return False, ""
+
+    if sys.platform == "darwin":
+        plist_path = _mac_plist_path()
+        if plist_path.is_file():
+            try:
+                parsed = plistlib.loads(plist_path.read_bytes())
+                args = parsed.get("ProgramArguments") or []
+                return True, f"{_format_command([str(a) for a in args])} ({plist_path})"
+            except Exception:
+                return True, str(plist_path)
         return False, ""
+
+    unit_path = _linux_systemd_unit_path()
+    if unit_path.is_file():
+        return True, str(unit_path)
+    desktop_path = _linux_desktop_path()
+    if desktop_path.is_file():
+        return True, str(desktop_path)
+    return False, ""
 
 
 def query_process_memory_mb(pid: int) -> dict[str, float] | None:
-    """Query exact WorkingSet and PrivateUsage (MB) of a Windows PID via Win32 psapi."""
-    if sys.platform != "win32" or pid <= 0:
+    """Query process memory usage (MB) on Windows (psapi), Linux (/proc), or macOS (ps)."""
+    if pid <= 0:
         return None
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    PROCESS_VM_READ = 0x0010
+    if sys.platform == "win32":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        PROCESS_VM_READ = 0x0010
 
-    class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
-        _fields_ = [
-            ("cb", ctypes.c_ulong),
-            ("PageFaultCount", ctypes.c_ulong),
-            ("PeakWorkingSetSize", ctypes.c_size_t),
-            ("WorkingSetSize", ctypes.c_size_t),
-            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-            ("PagefileUsage", ctypes.c_size_t),
-            ("PeakPagefileUsage", ctypes.c_size_t),
-            ("PrivateUsage", ctypes.c_size_t),
-        ]
+        class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
 
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    psapi = ctypes.WinDLL("psapi", use_last_error=True)
-    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, int(pid))
-    if not handle:
-        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-    if not handle:
-        return None
-    try:
-        counters = PROCESS_MEMORY_COUNTERS_EX()
-        counters.cb = ctypes.sizeof(counters)
-        ok = psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
-        if not ok:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, int(pid))
+        if not handle:
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
             return None
-        return {
-            "working_set_mb": round(counters.WorkingSetSize / (1024 * 1024), 2),
-            "private_mb": round(counters.PrivateUsage / (1024 * 1024), 2),
-            "peak_ws_mb": round(counters.PeakWorkingSetSize / (1024 * 1024), 2),
-        }
-    finally:
-        k32.CloseHandle(handle)
+        try:
+            counters = PROCESS_MEMORY_COUNTERS_EX()
+            counters.cb = ctypes.sizeof(counters)
+            ok = psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
+            if not ok:
+                return None
+            return {
+                "working_set_mb": round(counters.WorkingSetSize / (1024 * 1024), 2),
+                "private_mb": round(counters.PrivateUsage / (1024 * 1024), 2),
+                "peak_ws_mb": round(counters.PeakWorkingSetSize / (1024 * 1024), 2),
+            }
+        finally:
+            k32.CloseHandle(handle)
+
+    # Linux: /proc/<pid>/status
+    status_file = Path(f"/proc/{pid}/status")
+    if status_file.is_file():
+        try:
+            vals: dict[str, float] = {}
+            for line in status_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith(("VmRSS:", "VmHWM:", "RssAnon:")):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        vals[parts[0]] = round(int(parts[1]) / 1024.0, 2)
+            rss = vals.get("VmRSS:", 0.0)
+            if rss > 0:
+                return {
+                    "working_set_mb": rss,
+                    "private_mb": vals.get("RssAnon:", rss),
+                    "peak_ws_mb": vals.get("VmHWM:", rss),
+                }
+        except OSError:
+            pass
+
+    # macOS / POSIX fallback: ps -o rss= -p <pid> (reports KB)
+    if shutil.which("ps"):
+        try:
+            proc = subprocess.run(
+                ["ps", "-o", "rss=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            raw = (proc.stdout or "").strip()
+            if proc.returncode == 0 and raw.isdigit():
+                rss_mb = round(int(raw) / 1024.0, 2)
+                return {"working_set_mb": rss_mb, "private_mb": rss_mb, "peak_ws_mb": rss_mb}
+        except OSError:
+            pass
+
+    return None
 
 
 def _read_pid_file() -> dict[str, Any]:
@@ -185,27 +395,28 @@ def daemon_status(cfg: Config) -> dict[str, Any]:
 
 
 def start_background_daemon(cfg: Config, wait_sec: float = 4.0) -> dict[str, Any]:
-    """Spawn windowless `udl-daemon` if not already running and wait until healthy."""
+    """Spawn detached `udl-daemon` if not already running and wait until healthy."""
     st = daemon_status(cfg)
     if st["running"]:
         return st
 
     cmd = resolve_daemon_command()
-    flags = 0
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
     if sys.platform == "win32":
-        flags = (
+        popen_kwargs["creationflags"] = (
             getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
-    subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=flags,
-        close_fds=True,
-    )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    subprocess.Popen(cmd, **popen_kwargs)
     deadline = time.monotonic() + wait_sec
     while time.monotonic() < deadline:
         st = daemon_status(cfg)
@@ -241,12 +452,22 @@ def stop_background_daemon(cfg: Config) -> bool:
         time.sleep(0.15)
 
     pid = st.get("pid") or _read_pid_file().get("pid")
-    if pid and sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/PID", str(pid)],
-            capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        PID_FILE.unlink(missing_ok=True)
-        return True
+    if pid:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            PID_FILE.unlink(missing_ok=True)
+            return True
+        try:
+            import os
+
+            os.kill(int(pid), signal.SIGTERM)
+            PID_FILE.unlink(missing_ok=True)
+            return True
+        except OSError:
+            pass
     return stopped

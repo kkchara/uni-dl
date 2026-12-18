@@ -372,7 +372,7 @@ def _print_daemon_status(st: dict) -> None:
         table.add_row("内存占用", "[dim]-[/dim]")
     table.add_row("当前活动任务", str(st.get("active_tasks", 0)))
     table.add_row(
-        "Windows 开机自启动",
+        f"{autostart.platform_label()} 开机自启动",
         f"[green]已开启[/green]\n[dim]{st['autostart_command']}[/dim]"
         if st["autostart_enabled"]
         else "[dim]未开启（运行 udl autostart enable 开启）[/dim]",
@@ -449,7 +449,8 @@ def _cmd_serve(argv: list[str]) -> int:
 
 
 def _cmd_autostart(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(prog="udl autostart", description="管理 Windows 开机无窗口自启动（udl-daemon）")
+    os_name = autostart.platform_label()
+    p = argparse.ArgumentParser(prog="udl autostart", description=f"管理 {os_name} 开机静默自启动（udl-daemon）")
     p.add_argument("action", nargs="?", default="status", choices=("enable", "disable", "status"), help="操作：enable / disable / status")
     p.add_argument("--no-start", action="store_true", help="enable 时仅写入启动项，不立即启动服务")
     p.add_argument("--stop", action="store_true", help="disable 时同时停止当前后台服务")
@@ -458,7 +459,7 @@ def _cmd_autostart(argv: list[str]) -> int:
     cfg = load_config()
     if args.action == "enable":
         cmd = autostart.enable_autostart()
-        console.print(f"[green]已开启 Windows 开机自启动[/green]\n  [dim]{cmd}[/dim]")
+        console.print(f"[green]已开启 {os_name} 开机自启动[/green]\n  [dim]{cmd}[/dim]")
         if not args.no_start:
             st = autostart.start_background_daemon(cfg)
             if st["running"]:

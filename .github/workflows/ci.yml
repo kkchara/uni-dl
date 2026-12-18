@@ -10,7 +10,7 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
         python-version: ["3.12"]
     runs-on: ${{ matrix.os }}
 
@@ -30,6 +30,10 @@ jobs:
       - name: Install FFmpeg (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
 
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
@@ -53,6 +57,23 @@ jobs:
             node --input-type=module --check < "extension/$f"
           done
           python -c "import json; json.load(open('extension/manifest.json', encoding='utf-8')); print('manifest OK')"
+
+      - name: Validate install scripts
+        shell: bash
+        run: bash -n install.sh
+
+      - name: Validate Windows install.ps1 syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("install.ps1", [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          Write-Host "install.ps1 syntax OK"
 
       - name: Run pytest (Python + Extension JS + FFmpeg)
         run: pytest -v

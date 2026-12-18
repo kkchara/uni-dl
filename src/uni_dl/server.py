@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -52,8 +53,10 @@ def _open_directory(path: str) -> None:
         os.startfile(str(p))  # type: ignore[attr-defined]
     elif sys.platform == "darwin":
         subprocess.Popen(["open", str(p)])
-    else:
+    elif shutil.which("xdg-open"):
         subprocess.Popen(["xdg-open", str(p)])
+    else:
+        raise RuntimeError("未找到 xdg-open，请手动打开目录：" + str(p))
 
 
 def _pick_directory(initial: str = "", title: str = "选择下载目录") -> str:
@@ -78,14 +81,26 @@ def _pick_directory(initial: str = "", title: str = "选择下载目录") -> str
             errors="replace",
             creationflags=NO_WINDOW_FLAGS,
             timeout=120,
+            check=False,
         )
         return (proc.stdout or "").strip()
     if sys.platform == "darwin":
-        script = f'POSIX path of (choose folder with prompt "{title}")'
-        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=120)
-        return (proc.stdout or "").strip()
-    proc = subprocess.run(["zenity", "--file-selection", "--directory", f"--title={title}"], capture_output=True, text=True, timeout=120)
-    return (proc.stdout or "").strip()
+        if not shutil.which("osascript"):
+            raise RuntimeError("未找到 osascript，请直接手动输入目录路径")
+        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'POSIX path of (choose folder with prompt "{safe_title}")'
+        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=120, check=False)
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    if shutil.which("zenity"):
+        cmd = ["zenity", "--file-selection", "--directory", f"--title={title}"]
+        if init:
+            cmd.append(f"--filename={init.rstrip('/')}/")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    if shutil.which("kdialog"):
+        proc = subprocess.run(["kdialog", "--getexistingdirectory", init or str(Path.home()), "--title", title], capture_output=True, text=True, timeout=120, check=False)
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    raise RuntimeError("Linux 下未检测到 zenity 或 kdialog，请直接手动输入目录路径")
 
 
 class UniDLHTTPServer(ThreadingHTTPServer):

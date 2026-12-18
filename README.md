@@ -39,23 +39,22 @@
 2. 打开 Chrome / Edge 的 `chrome://extensions`（或 `edge://extensions`）→ 开启右上角**开发者模式** → 点击**加载已解压的扩展程序** → 选择解压后的目录。
 3. 打开任意网页，点击工具栏 **uni-dl** 图标（或按 `Alt + Shift + D`），按住 **视频 / 音频 / 泛图片** 拖到网页元素上松手即可开始下载！
 
-### 方式 B：加装本机 CLI 守护进程（解锁 1300+ 站点与原生 FFmpeg）
+### 方式 B：一键安装本机 CLI + 后台守护进程（跨平台，解锁 1300+ 站点与原生 FFmpeg）
 
-前置依赖：**Python 3.11+**、**FFmpeg**（在 `PATH` 中）、可选 **Node.js / Deno**。
+脚本会自动检查并补齐 `uv`（含 Python）、`FFmpeg`、可选 `Node.js` 运行时，安装 `udl` / `udl-daemon`，开启开机静默自启动（Windows 注册表 / macOS `LaunchAgents` / Linux `systemd --user` 或 XDG 自启）并立即拉起服务。
 
-```bash
-# 使用 uv 一键全局安装 udl 与无窗口守护进程 udl-daemon
-uv tool install git+https://github.com/kkchara/uni-dl.git
-uv tool update-shell
-```
-
-Windows 一键开启无窗口开机自启动（闲置仅约 16–18 MB 专用内存，全程零黑框弹窗）：
-
+**Windows (PowerShell)：**
 ```powershell
-udl autostart enable
+irm https://raw.githubusercontent.com/kkchara/uni-dl/main/install.ps1 | iex
 ```
 
-启动后**无需复制粘贴 Token**，浏览器插件会自动切换为绿色 **「本地加速」** 状态。
+**macOS / Linux (Bash)：**
+```bash
+curl -LsSf https://raw.githubusercontent.com/kkchara/uni-dl/main/install.sh | bash
+```
+
+> 本地源码安装可分别运行 `.\install.ps1 -Local -OpenExt` 或 `./install.sh --local --open-ext`；无需自动安装 Node.js 可加 `-SkipNode` / `--skip-node`。  
+> 启动后**无需复制粘贴 Token**，浏览器插件会自动切换为绿色 **「本地加速」** 状态（macOS 呼出快捷键：`Option + Shift + D`）。
 
 ---
 
