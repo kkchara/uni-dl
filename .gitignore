@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local runtime & secrets
+cookies*.txt
+*.log
+*.pid
+*.part
+*.ytdl
+*.tmp
+
+# OS & IDEs
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "uni-dl"
+version = "0.2.1"
+description = "Universal headless CLI media downloader & router (yt-dlp + gallery-dl + CN social + sniffer + Chrome/Edge extension)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+keywords = ["downloader", "cli", "yt-dlp", "gallery-dl", "video", "gif", "audio", "browser-extension"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "yt-dlp[default,curl-cffi]>=2026.1.1",
+    "gallery-dl>=1.28.0",
+    "rich>=13.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+udl = "uni_dl.cli:main"
+
+[project.gui-scripts]
+udl-daemon = "uni_dl.daemon:main"
+
+[project.urls]
+Homepage = "https://github.com/kkchara/uni-dl"
+Repository = "https://github.com/kkchara/uni-dl"
+Issues = "https://github.com/kkchara/uni-dl/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/uni_dl"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"extension" = "uni_dl/_extension"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

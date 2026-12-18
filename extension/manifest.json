@@ -1,0 +1,51 @@
+{
+  "manifest_version": 3,
+  "name": "uni-dl 下载路由器",
+  "version": "0.2.1",
+  "description": "右键或一键将网页、视频、音频、图片、动图连同 Cookie/Referer 发送到本机 uni-dl (udl) 下载",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "contextMenus",
+    "cookies",
+    "storage",
+    "notifications",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "context_tracker.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "uni-dl 下载路由器",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

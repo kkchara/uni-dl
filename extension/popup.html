@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>uni-dl</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Top App Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4v11" />
+            <path d="M7.5 11.5 12 16l4.5-4.5" />
+            <path d="M5 19.5h14" />
+          </svg>
+        </span>
+        <span class="brand-name">uni-dl</span>
+        <span id="status-pill" class="status-pill offline">
+          <span class="status-dot"></span>
+          <span id="status-text">检查中</span>
+        </span>
+      </div>
+      <div class="top-actions">
+        <button id="btn-open-dir" class="icon-btn" title="打开下载目录" aria-label="打开下载目录">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+          </svg>
+        </button>
+        <button id="btn-theme" class="icon-btn" title="切换明暗主题" aria-label="切换明暗主题">
+          <svg id="icon-theme" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
+          </svg>
+        </button>
+        <button id="btn-toggle-settings" class="icon-btn" title="连接设置" aria-label="连接设置">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Collapsible Settings Surface -->
+    <section id="settings-panel" class="surface settings-drawer hidden">
+      <div class="section-label">连接配置</div>
+      <div class="field-grid">
+        <div class="field">
+          <label for="input-endpoint">本机服务地址</label>
+          <input id="input-endpoint" type="text" placeholder="http://127.0.0.1:17890" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="input-token">鉴权 Token（终端执行 <code>udl token</code>）</label>
+          <input id="input-token" type="password" placeholder="粘贴 Token" spellcheck="false" />
+        </div>
+      </div>
+      <label class="switch-row">
+        <span class="switch-copy">
+          <span class="switch-title">透传浏览器 Cookie 与 Referer</span>
+          <span class="switch-sub">解决需登录或防盗链站点</span>
+        </span>
+        <span class="switch">
+          <input id="input-cookies" type="checkbox" checked />
+          <span class="slider"></span>
+        </span>
+      </label>
+      <div class="settings-footer">
+        <span class="hint-text">右键页面/图片/视频也可直接下载</span>
+        <button id="btn-save-settings" class="btn primary sm">保存并测试</button>
+      </div>
+    </section>
+
+    <!-- Primary Current Tab Card -->
+    <section class="surface hero-card">
+      <div class="tab-head">
+        <img id="tab-favicon" class="favicon hidden" alt="" />
+        <div class="tab-meta">
+          <div id="tab-title" class="tab-title">正在读取当前标签页...</div>
+          <div class="tab-subline">
+            <span id="tab-domain" class="mono-chip">-</span>
+            <span id="route-preview" class="route-chip hidden">auto</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="toolbar-row">
+        <div class="seg-group" id="mode-group" role="tablist" aria-label="下载模式">
+          <button data-mode="auto" class="seg active" type="button">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="5" width="18" height="14" rx="2" />
+              <polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none" />
+            </svg>
+            <span>视频/图集</span>
+          </button>
+          <button data-mode="audio" class="seg" type="button">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18V5l12-2v13" />
+              <circle cx="6" cy="18" r="3" />
+              <circle cx="18" cy="16" r="3" />
+            </svg>
+            <span>仅音频</span>
+          </button>
+          <button data-mode="gif" class="seg" type="button">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <path d="M8 10h2v4H8a2 2 0 1 1 0-4zm5 0v4m3-4h3m-3 2h2m-2-2v4" />
+            </svg>
+            <span>转 GIF</span>
+          </button>
+        </div>
+
+        <select id="select-quality" class="quality-select" title="最高画质上限">
+          <option value="best">原画</option>
+          <option value="2160">4K</option>
+          <option value="1080">1080p</option>
+          <option value="720">720p</option>
+          <option value="480">480p</option>
+        </select>
+      </div>
+
+      <button id="btn-download-tab" class="btn primary full cta" type="button">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 4v11" />
+          <path d="M7.5 11.5 12 16l4.5-4.5" />
+          <path d="M5 19.5h14" />
+        </svg>
+        <span id="cta-label">下载当前页面</span>
+      </button>
+
+      <div id="feedback" class="feedback hidden"></div>
+    </section>
+
+    <!-- Collapsible Batch Input -->
+    <details class="surface batch-card" id="batch-details">
+      <summary class="batch-summary">
+        <span class="batch-title">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
+          </svg>
+          <span>批量粘贴链接 / 分享文案</span>
+        </span>
+        <span id="batch-count" class="count-pill hidden">0 条</span>
+      </summary>
+      <div class="batch-body">
+        <textarea id="batch-input" rows="3" placeholder="每行一条链接，或直接粘贴整段抖音 / 小红书 / B站 BV 号分享文案..."></textarea>
+        <button id="btn-download-batch" class="btn secondary full" type="button">加入批量下载队列</button>
+      </div>
+    </details>
+
+    <!-- Live Queue -->
+    <section class="queue-section">
+      <div class="queue-head">
+        <div class="queue-title-wrap">
+          <span class="section-label inline">下载队列</span>
+          <span id="active-badge" class="count-pill hidden">0</span>
+        </div>
+        <button id="btn-clear-done" class="ghost-btn" type="button">清空已完成</button>
+      </div>
+      <div id="task-list" class="task-list">
+        <div class="empty-state">暂无下载任务 · 右键网页也可直接唤起</div>
+      </div>
+    </section>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
