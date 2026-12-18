@@ -21,6 +21,7 @@
   let toastTimer = null;
   let dockPos = { right: 20, top: 16 };
   let lastState = null;
+  const cancelArmUntil = new Map(); // taskId -> epoch ms until second click cancels
 
   // -------------------------------------------------------------------------
   // URL & Element Resolution Engine (pierces overlays & resolves social cards)
@@ -1008,6 +1009,21 @@
       display: flex;
       flex-direction: column;
       gap: 3px;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .task-item.clickable {
+      cursor: pointer;
+    }
+    .task-item.clickable:hover {
+      background: var(--hover);
+      border-color: rgba(37, 99, 235, 0.35);
+    }
+    .task-item.done:hover {
+      border-color: rgba(5, 150, 105, 0.45);
+    }
+    .task-item.armed {
+      border-color: rgba(220, 38, 38, 0.65);
+      background: rgba(239, 68, 68, 0.08);
     }
     .task-top {
       display: flex;
@@ -1034,6 +1050,7 @@
     .task-st.done { background: rgba(16,185,129,0.14); color: #059669; }
     .task-st.running, .task-st.queued { background: rgba(37,99,235,0.14); color: #2563eb; }
     .task-st.failed { background: rgba(239,68,68,0.14); color: #dc2626; }
+    .task-st.armed { background: rgba(239,68,68,0.18); color: #dc2626; }
     .task-st.canceled { background: rgba(148,163,184,0.2); color: var(--fg-sub); }
     .task-sub {
       font-size: 11px;
@@ -1232,10 +1249,24 @@
       listEl.appendChild(empty);
       return;
     }
+    const now = Date.now();
+    for (const [k, exp] of cancelArmUntil) {
+      if (exp <= now) cancelArmUntil.delete(k);
+    }
     const statusText = { queued: "排队", running: "下载中", done: "完成", failed: "失败", canceled: "已取消" };
     for (const t of tasks.slice(0, 8)) {
+      const isActive = t.status === "running" || t.status === "queued";
+      const isDone = t.status === "done";
+      const isArmed = isActive && (cancelArmUntil.get(t.id) || 0) > Date.now();
+
       const row = document.createElement("div");
-      row.className = "task-item";
+      row.className = `task-item${isDone || isActive ? " clickable" : ""}${isDone ? " done" : ""}${isArmed ? " armed" : ""}`;
+      if (isDone) {
+        row.title = "点击打开文件管理器查看文件";
+      } else if (isActive) {
+        row.title = isArmed ? "再次点击以取消此任务" : "点击两次取消此任务";
+      }
+
       const top = document.createElement("div");
       top.className = "task-top";
       const name = document.createElement("div");
@@ -1243,16 +1274,60 @@
       name.textContent = t.title || t.url || "媒体";
       name.title = t.url || "";
       const st = document.createElement("span");
-      st.className = `task-st ${t.status || "running"}`;
+      st.className = `task-st ${isArmed ? "armed" : t.status || "running"}`;
       const pct = t.status === "running" && typeof t.progress === "number" ? ` ${Math.round(t.progress)}%` : "";
-      st.textContent = (statusText[t.status] || t.status) + pct;
+      st.textContent = isArmed ? "再点取消" : (statusText[t.status] || t.status) + pct;
       top.appendChild(name);
       top.appendChild(st);
 
       const sub = document.createElement("div");
       sub.className = "task-sub";
       const srcTag = t.source === "boost" ? "本地加速" : "独立模式";
-      sub.textContent = t.status === "failed" ? t.error || "失败" : `${srcTag} · ${t.engine_used || "auto"}${t.message ? " · " + t.message : ""}`;
+      if (t.status === "failed") {
+        sub.textContent = t.error || "失败";
+      } else if (isDone) {
+        sub.textContent = `${srcTag} · 点击在文件管理器中查看`;
+      } else if (isActive) {
+        sub.textContent = isArmed
+          ? "已选中，再次点击立即取消"
+          : `${srcTag} · ${t.engine_used || "auto"} · 点两次取消`;
+      } else {
+        sub.textContent = `${srcTag} · ${t.engine_used || "auto"}${t.message ? " · " + t.message : ""}`;
+      }
+
+      if (isDone) {
+        row.onclick = async () => {
+          const resp = await sendMsg({
+            type: "UNIDL_REVEAL_TASK",
+            id: t.id,
+            source: t.source,
+            downloadId: t.downloadId,
+            filePath: Array.isArray(t.files) ? t.files[0] || "" : ""
+          });
+          if (!resp?.ok) {
+            showToast("无法打开文件", resp?.error || "文件可能已被移动或删除", "err", 3200);
+          }
+        };
+      } else if (isActive) {
+        row.onclick = async () => {
+          const until = cancelArmUntil.get(t.id) || 0;
+          if (until > Date.now()) {
+            cancelArmUntil.delete(t.id);
+            await sendMsg({ type: "UNIDL_CANCEL_TASK", id: t.id, source: t.source, downloadId: t.downloadId });
+            showToast("已取消任务", t.title || t.url || "", "ok", 2200);
+            refreshState();
+          } else {
+            cancelArmUntil.set(t.id, Date.now() + 2600);
+            if (lastState) renderState(lastState);
+            setTimeout(() => {
+              if ((cancelArmUntil.get(t.id) || 0) <= Date.now()) {
+                cancelArmUntil.delete(t.id);
+                if (isOpen && lastState) renderState(lastState);
+              }
+            }, 2650);
+          }
+        };
+      }
       row.appendChild(top);
       row.appendChild(sub);
       listEl.appendChild(row);

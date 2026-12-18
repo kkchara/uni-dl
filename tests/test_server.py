@@ -229,6 +229,26 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
         assert saved_path.parent == idir
         assert saved_path.suffix == ".svg"
         assert saved_path.is_file()
+
+        # Verify /api/reveal-file accepts file inside allowed dir and rejects outside path
+        revealed: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            "uni_dl.server._reveal_in_file_manager",
+            lambda path, fb="": revealed.append((path, fb)) or path,
+        )
+        st, _, rev = _req(f"{base}/api/reveal-file", method="POST", headers=hdrs, body={"path": str(saved_path)})
+        assert st == 200
+        assert rev["ok"] is True
+        assert revealed[-1][0] == str(saved_path)
+
+        st, _, rev_err = _req(
+            f"{base}/api/reveal-file",
+            method="POST",
+            headers=hdrs,
+            body={"path": str(tmp_path.parent / "outside.txt")},
+        )
+        assert st == 403
+        assert rev_err["ok"] is False
     finally:
         srv.shutdown()
         srv.server_close()

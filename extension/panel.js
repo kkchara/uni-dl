@@ -3,6 +3,8 @@ const $ = (id) => document.getElementById(id);
 let batchMode = "video";
 let pollTimer = null;
 let dirsInitialized = false;
+let latestTasks = [];
+const cancelArmUntil = new Map();
 
 function showDirFeedback(text, kind = "ok") {
   const el = $("dir-feedback");
@@ -92,7 +94,8 @@ function renderState(state) {
     badge.classList.add("hidden");
   }
 
-  renderTasks(state.tasks || []);
+  latestTasks = state.tasks || [];
+  renderTasks(latestTasks);
 }
 
 function renderTasks(tasks) {
@@ -101,11 +104,24 @@ function renderTasks(tasks) {
     box.innerHTML = '<div class="empty-state">暂无下载任务 · 在任意网页按 Alt+Shift+D 呼出拖放工具条</div>';
     return;
   }
+  const now = Date.now();
+  for (const [k, exp] of cancelArmUntil) {
+    if (exp <= now) cancelArmUntil.delete(k);
+  }
   const statusMap = { queued: "排队中", running: "下载中", done: "已完成", failed: "失败", canceled: "已取消" };
   box.innerHTML = "";
   for (const t of tasks) {
+    const isActive = t.status === "queued" || t.status === "running";
+    const isDone = t.status === "done";
+    const isArmed = isActive && (cancelArmUntil.get(t.id) || 0) > Date.now();
+
     const card = document.createElement("div");
-    card.className = "task-card";
+    card.className = `task-card${isDone || isActive ? " clickable" : ""}${isDone ? " done" : ""}${isArmed ? " armed" : ""}`;
+    if (isDone) {
+      card.title = "点击打开文件管理器查看文件";
+    } else if (isActive) {
+      card.title = isArmed ? "再次点击立即取消任务" : "点击两次取消任务";
+    }
 
     const top = document.createElement("div");
     top.className = "task-top";
@@ -116,23 +132,47 @@ function renderTasks(tasks) {
     title.title = t.url || "";
 
     const badge = document.createElement("span");
-    badge.className = `task-badge ${t.status || "running"}`;
+    badge.className = `task-badge ${isArmed ? "armed" : t.status || "running"}`;
     const pct = t.status === "running" && typeof t.progress === "number" ? ` ${Math.round(t.progress)}%` : "";
-    badge.textContent = (statusMap[t.status] || t.status) + pct;
+    badge.textContent = isArmed ? "再点取消" : (statusMap[t.status] || t.status) + pct;
 
     top.appendChild(title);
     top.appendChild(badge);
 
-    if (t.status === "queued" || t.status === "running") {
-      const cancelBtn = document.createElement("button");
-      cancelBtn.className = "task-cancel";
-      cancelBtn.title = "取消任务";
-      cancelBtn.textContent = "×";
-      cancelBtn.onclick = async () => {
+    const handleTwoClickCancel = async () => {
+      const until = cancelArmUntil.get(t.id) || 0;
+      if (until > Date.now()) {
+        cancelArmUntil.delete(t.id);
         await sendMsg({ type: "UNIDL_CANCEL_TASK", id: t.id, source: t.source, downloadId: t.downloadId });
+        showFeedback(`已取消任务：${t.title || t.url || ""}`, "ok");
         refresh(false);
+      } else {
+        cancelArmUntil.set(t.id, Date.now() + 2600);
+        renderTasks(latestTasks);
+        setTimeout(() => {
+          if ((cancelArmUntil.get(t.id) || 0) <= Date.now()) {
+            cancelArmUntil.delete(t.id);
+            renderTasks(latestTasks);
+          }
+        }, 2650);
+      }
+    };
+
+    if (isActive) {
+      card.onclick = handleTwoClickCancel;
+    } else if (isDone) {
+      card.onclick = async () => {
+        const res = await sendMsg({
+          type: "UNIDL_REVEAL_TASK",
+          id: t.id,
+          source: t.source,
+          downloadId: t.downloadId,
+          filePath: Array.isArray(t.files) ? t.files[0] || "" : ""
+        });
+        if (!res?.ok) {
+          showFeedback(res?.error || "未能打开文件所在位置", "err");
+        }
       };
-      top.appendChild(cancelBtn);
     }
 
     const sub = document.createElement("div");
@@ -144,7 +184,15 @@ function renderTasks(tasks) {
 
     const msg = document.createElement("span");
     msg.className = `task-msg ${t.status === "failed" ? "err" : ""}`;
-    msg.textContent = t.status === "failed" ? t.error || "下载失败" : t.message || "";
+    if (t.status === "failed") {
+      msg.textContent = t.error || "下载失败";
+    } else if (isDone) {
+      msg.textContent = t.message ? `${t.message} · 点击查看文件` : "点击打开文件管理器查看";
+    } else if (isActive) {
+      msg.textContent = isArmed ? "已选中，再次点击立即取消" : `${t.message || "下载中"} · 点击两次取消`;
+    } else {
+      msg.textContent = t.message || "";
+    }
     msg.title = msg.textContent;
 
     sub.appendChild(eng);

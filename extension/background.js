@@ -1509,6 +1509,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "UNIDL_REVEAL_TASK") {
+    (async () => {
+      const { id, source, downloadId, filePath } = msg;
+      if (source === "standalone") {
+        if (downloadId) {
+          try {
+            chrome.downloads.show(downloadId);
+            sendResponse({ ok: true });
+            return;
+          } catch {
+            // Fall through to default folder
+          }
+        }
+        chrome.downloads.showDefaultFolder();
+        sendResponse({ ok: true });
+        return;
+      }
+
+      const settings = await getSettings();
+      const resp = await fetch(`${settings.endpoint}/api/reveal-file`, {
+        method: "POST",
+        headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ task_id: id || "", path: filePath || "" })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `无法在文件管理器中打开 (HTTP ${resp.status})`);
+      }
+      sendResponse({ ok: true, path: data.path });
+    })().catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
   if (msg.type === "UNIDL_OPEN_PANEL") {
     chrome.tabs.create({ url: chrome.runtime.getURL("panel.html") });
     sendResponse({ ok: true });

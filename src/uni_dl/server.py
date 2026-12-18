@@ -59,6 +59,29 @@ def _open_directory(path: str) -> None:
         raise RuntimeError("未找到 xdg-open，请手动打开目录：" + str(p))
 
 
+def _reveal_in_file_manager(target_path: str, fallback_dir: str = "") -> str:
+    """Open the OS file manager and select/highlight the downloaded file when possible."""
+    candidate = Path(target_path) if target_path else None
+    if candidate and candidate.is_file():
+        if sys.platform == "win32":
+            # Use explorer.exe /select,<path> so Windows highlights the exact file
+            subprocess.Popen(["explorer.exe", f"/select,{candidate.resolve()}"])
+            return str(candidate)
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(candidate.resolve())])
+            return str(candidate)
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(candidate.resolve().parent)])
+            return str(candidate)
+        raise RuntimeError("未找到 xdg-open，请手动查看：" + str(candidate))
+
+    target_dir = Path(fallback_dir) if fallback_dir else (candidate.parent if candidate else None)
+    if target_dir and target_dir.exists():
+        _open_directory(str(target_dir))
+        return str(target_dir)
+    raise FileNotFoundError("文件或所在目录已不存在（可能已被移动或删除）")
+
+
 def _pick_directory(initial: str = "", title: str = "选择下载目录") -> str:
     """Open a native OS directory chooser dialog without flashing a console window."""
     init = str(Path(initial)) if initial and Path(initial).exists() else ""
@@ -379,7 +402,65 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
             return
 
+        if path == "/api/reveal-file":
+            body = self._read_json_body()
+            if body is None:
+                return
+            self._handle_reveal_file(body)
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {path}"})
+
+    def _is_path_allowed(self, target: str) -> bool:
+        if not target:
+            return False
+        try:
+            resolved = Path(target).resolve()
+        except OSError:
+            return False
+        cfg = self.server.config
+        roots = [cfg.download_dir, cfg.video_dir, cfg.audio_dir, cfg.image_dir]
+        for r in roots:
+            if not r:
+                continue
+            try:
+                resolved.relative_to(Path(r).resolve())
+                return True
+            except ValueError:
+                continue
+        return False
+
+    def _handle_reveal_file(self, body: dict[str, Any]) -> None:
+        task_id = str(body.get("task_id") or "").strip()
+        raw_path = str(body.get("path") or "").strip()
+        target_file = ""
+        fallback_dir = ""
+
+        if task_id:
+            rec = self.server.queue_mgr.get(task_id)
+            if rec:
+                if rec.files:
+                    target_file = rec.files[0]
+                fallback_dir = rec.output_dir or self.server.config.download_dir
+
+        if not target_file and raw_path:
+            if not self._is_path_allowed(raw_path):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "仅允许打开 uni-dl 下载目录内的文件"})
+                return
+            target_file = raw_path
+            fallback_dir = str(Path(raw_path).parent)
+
+        if not target_file and not fallback_dir:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "未找到对应的下载文件记录"})
+            return
+
+        try:
+            opened = _reveal_in_file_manager(target_file, fallback_dir)
+            self._send_json(HTTPStatus.OK, {"ok": True, "path": opened})
+        except FileNotFoundError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
 
     def _handle_save_data(self, body: dict[str, Any]) -> None:
         cfg = self.server.config
