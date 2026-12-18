@@ -53,10 +53,11 @@ jobs:
         run: |
           node --check extension/dock.js
           node --check extension/panel.js
-          for f in mp4_audio.js gif_encoder.js standalone.js offscreen.js background.js; do
+          for f in mp4_audio.js gif_encoder.js standalone.js media_worker.js offscreen.js background.js; do
             node --input-type=module --check < "extension/$f"
           done
           python -c "import json; json.load(open('extension/manifest.json', encoding='utf-8')); print('manifest OK')"
+          python scripts/build_extensions.py --out /tmp/unidl-ext-dist
 
       - name: Validate install scripts
         shell: bash

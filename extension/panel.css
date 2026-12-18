@@ -282,6 +282,57 @@ textarea { resize: vertical; min-height: 76px; }
 .feedback.ok { background: var(--ok-soft); color: var(--ok); }
 .feedback.err { background: var(--err-soft); color: var(--err); }
 
+.version-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: var(--radius-md);
+  background: var(--warn-soft);
+  border: 1px solid rgba(217, 119, 6, 0.38);
+  color: var(--warn);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.version-banner-text { flex: 1; min-width: 0; }
+.version-banner-link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.sniff-card { display: flex; flex-direction: column; gap: 8px; }
+.sniff-list { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+.sniff-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.sniff-kind {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
+  text-transform: uppercase;
+}
+.sniff-kind.audio { background: var(--ok-soft); color: var(--ok); }
+.sniff-kind.gif { background: var(--warn-soft); color: var(--warn); }
+.sniff-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.sniff-name { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sniff-meta { font-size: 11px; color: var(--ink-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sniff-actions { display: flex; gap: 5px; flex-shrink: 0; }
+
 .queue-section { display: flex; flex-direction: column; gap: 8px; }
 .queue-head { display: flex; align-items: center; justify-content: space-between; padding: 0 2px; }
 .queue-title-wrap { display: inline-flex; align-items: center; gap: 6px; }

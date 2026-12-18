@@ -38,6 +38,11 @@
       </div>
     </header>
 
+    <div id="version-banner" class="version-banner hidden" role="status">
+      <span id="version-banner-text" class="version-banner-text"></span>
+      <a id="version-banner-link" class="version-banner-link hidden" target="_blank" rel="noopener">查看 Release</a>
+    </div>
+
     <section class="surface intro-card">
       <div class="intro-copy">
         <div class="intro-title">网页拖放即下 · 零配置双模引擎</div>
@@ -139,6 +144,18 @@
         <button id="btn-submit-batch" class="btn primary" type="button">开始下载</button>
       </div>
       <div id="feedback" class="feedback hidden"></div>
+    </section>
+
+    <section id="sniff-card" class="surface sniff-card hidden">
+      <div class="card-head">
+        <div class="queue-title-wrap">
+          <span class="section-label inline">本页已嗅探流</span>
+          <span id="sniff-badge" class="count-pill">0</span>
+          <span id="sniff-source" class="hint-text"></span>
+        </div>
+        <button id="btn-clear-sniff" class="ghost-btn" type="button">清空列表</button>
+      </div>
+      <div id="sniff-list" class="sniff-list"></div>
     </section>
 
     <section class="queue-section">

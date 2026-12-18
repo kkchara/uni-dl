@@ -4,6 +4,9 @@ let batchMode = "video";
 let pollTimer = null;
 let dirsInitialized = false;
 let latestTasks = [];
+let latestSniffTabId = 0;
+let latestSniffTabUrl = "";
+let latestSniffTabTitle = "";
 let currentThemePref = "auto";
 const cancelArmUntil = new Map();
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -71,9 +74,169 @@ function showFeedback(text, kind = "ok") {
   el.className = `feedback ${kind}`;
 }
 
+function formatBytesShort(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return "";
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
+function shortStreamLabel(url, fallbackExt = "") {
+  try {
+    const u = new URL(url);
+    const seg = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || "");
+    if (seg && seg.length >= 3) return seg.length > 56 ? seg.slice(0, 53) + "..." : seg;
+    return `${u.hostname}${fallbackExt ? "." + fallbackExt : ""}`;
+  } catch {
+    return String(url || "").slice(0, 52);
+  }
+}
+
+function shortHost(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
+
+function renderSniffedStreams(state) {
+  const card = $("sniff-card");
+  const list = $("sniff-list");
+  if (!card || !list) return;
+  const streams = Array.isArray(state.sniffedStreams) ? state.sniffedStreams : [];
+  latestSniffTabId = state.sniffedTabId || 0;
+  latestSniffTabUrl = state.sniffedTabUrl || "";
+  latestSniffTabTitle = state.sniffedTabTitle || "";
+
+  if (!streams.length) {
+    card.classList.add("hidden");
+    list.replaceChildren();
+    return;
+  }
+  card.classList.remove("hidden");
+  $("sniff-badge").textContent = String(streams.length);
+  $("sniff-source").textContent = latestSniffTabTitle
+    ? `来自：${latestSniffTabTitle.slice(0, 36)}`
+    : latestSniffTabUrl
+      ? `来自：${shortHost(latestSniffTabUrl)}`
+      : "";
+
+  list.replaceChildren();
+  for (const s of streams) {
+    const row = document.createElement("div");
+    row.className = "sniff-row";
+    row.title = s.url;
+
+    const kind = document.createElement("span");
+    kind.className = `sniff-kind ${s.kind || "video"}`;
+    kind.textContent = s.kind === "hls" ? "HLS" : (s.ext || s.kind || "MEDIA").toUpperCase().slice(0, 5);
+
+    const info = document.createElement("div");
+    info.className = "sniff-info";
+    const name = document.createElement("div");
+    name.className = "sniff-name";
+    name.textContent = shortStreamLabel(s.url, s.ext);
+    const meta = document.createElement("div");
+    meta.className = "sniff-meta";
+    const sizeStr = formatBytesShort(s.size);
+    meta.textContent = [sizeStr || (s.kind === "hls" ? "M3U8 流" : "直链"), shortHost(s.url)].filter(Boolean).join(" · ");
+    info.append(name, meta);
+
+    const acts = document.createElement("div");
+    acts.className = "sniff-actions";
+
+    const dlBtn = document.createElement("button");
+    dlBtn.type = "button";
+    dlBtn.className = "btn primary sm";
+    dlBtn.textContent = "下载";
+    dlBtn.onclick = async () => {
+      const mode = s.kind === "audio" ? "audio" : s.kind === "gif" ? "image" : "video";
+      showFeedback(`正在下载嗅探流：${shortStreamLabel(s.url, s.ext)}...`, "ok");
+      const res = await sendMsg({
+        type: "UNIDL_DOWNLOAD_SNIFFED",
+        tabId: latestSniffTabId,
+        stream: s,
+        mode,
+        pageUrl: latestSniffTabUrl || s.referer || "",
+        title: latestSniffTabTitle || ""
+      });
+      if (res?.ok) {
+        showFeedback(res.detail || "已加入下载队列", "ok");
+        refresh(false);
+      } else {
+        showFeedback(res?.error || "嗅探流下载失败", "err");
+      }
+    };
+    acts.appendChild(dlBtn);
+
+    if (s.kind === "video" || s.kind === "hls") {
+      const audBtn = document.createElement("button");
+      audBtn.type = "button";
+      audBtn.className = "btn secondary sm";
+      audBtn.textContent = "音频";
+      audBtn.onclick = async () => {
+        showFeedback(`正在提取音频：${shortStreamLabel(s.url, s.ext)}...`, "ok");
+        const res = await sendMsg({
+          type: "UNIDL_DOWNLOAD_SNIFFED",
+          tabId: latestSniffTabId,
+          stream: s,
+          mode: "audio",
+          pageUrl: latestSniffTabUrl || s.referer || "",
+          title: latestSniffTabTitle || ""
+        });
+        if (res?.ok) {
+          showFeedback(res.detail || "已开始提取音频", "ok");
+          refresh(false);
+        } else {
+          showFeedback(res?.error || "提取音频失败", "err");
+        }
+      };
+      acts.appendChild(audBtn);
+    }
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn secondary sm";
+    copyBtn.textContent = "复制";
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(s.url);
+        showFeedback("已复制媒体流链接到剪贴板", "ok");
+      } catch {
+        showFeedback("复制失败，请手动查看地址", "err");
+      }
+    };
+    acts.appendChild(copyBtn);
+
+    row.append(kind, info, acts);
+    list.appendChild(row);
+  }
+}
+
 function renderState(state) {
   if (!state?.ok) return;
   applyTheme(state.settings?.theme || "auto");
+
+  const banner = $("version-banner");
+  const bannerTxt = $("version-banner-text");
+  const bannerLink = $("version-banner-link");
+  const alertInfo = state.versionMismatch || state.remoteUpdate || null;
+  if (banner && bannerTxt && bannerLink) {
+    if (alertInfo) {
+      banner.classList.remove("hidden");
+      bannerTxt.textContent = alertInfo.message || "检测到版本更新";
+      if (alertInfo.url) {
+        bannerLink.href = alertInfo.url;
+        bannerLink.classList.remove("hidden");
+      } else {
+        bannerLink.classList.add("hidden");
+      }
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
 
   const isBoost = state.engineMode === "boost";
   const pill = $("status-pill");
@@ -122,6 +285,7 @@ function renderState(state) {
     badge.classList.add("hidden");
   }
 
+  renderSniffedStreams(state);
   latestTasks = state.tasks || [];
   renderTasks(latestTasks);
 }
@@ -383,6 +547,10 @@ async function init() {
   };
   $("btn-clear-done").onclick = async () => {
     await sendMsg({ type: "UNIDL_CLEAR_TASKS" });
+    refresh(false);
+  };
+  $("btn-clear-sniff").onclick = async () => {
+    await sendMsg({ type: "UNIDL_CLEAR_SNIFFED", tabId: latestSniffTabId });
     refresh(false);
   };
 

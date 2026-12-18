@@ -114,3 +114,33 @@ def test_upgrade_extension_syncs_custom_dir_from_bundled(tmp_path: Path, monkeyp
     assert res.after == "0.4.9"
     assert Path(out_dir) == custom.resolve()
     assert updater.read_extension_version(custom) == "0.4.9"
+
+
+def test_is_firefox_extension_dir_and_startup_auto_update(tmp_path: Path, monkeypatch):
+    ff_dir = tmp_path / "ff_ext"
+    ff_dir.mkdir()
+    (ff_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "name": "uni-dl",
+                "version": "0.5.0",
+                "browser_specific_settings": {"gecko": {"id": "uni-dl@kkchara.github.io"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert updater.is_firefox_extension_dir(ff_dir) is True
+
+    # Up-to-date startup check does nothing and requests no restart
+    monkeypatch.setattr(updater, "fetch_latest_github_release", lambda timeout=4.0: ("0.0.1", "https://example.test"))
+    monkeypatch.setattr(updater, "fetch_latest_pypi_version", lambda name, timeout=4.0: "0.0.1")
+    monkeypatch.setattr(updater, "get_installed_version", lambda name: "9.9.9")
+    res_noop = updater.perform_startup_update()
+    assert res_noop["updated"] is False
+    assert res_noop["restart_needed"] is False
+
+    # Outdated self with defer_self_upgrade=True schedules deferred upgrade & restart
+    monkeypatch.setattr(updater, "fetch_latest_github_release", lambda timeout=4.0: ("9.9.9", "https://example.test"))
+    res_defer = updater.perform_startup_update(defer_self_upgrade=True)
+    assert res_defer["deferred_self_upgrade"] is True
+    assert res_defer["restart_needed"] is True

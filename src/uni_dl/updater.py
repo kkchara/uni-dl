@@ -85,14 +85,24 @@ def fetch_latest_github_release_info(timeout: float = 6.0) -> dict[str, str]:
         tag = str(data.get("tag_name") or "").lstrip("vV")
         url = str(data.get("html_url") or f"https://github.com/{REPO_SLUG}/releases")
         ext_zip_url = ""
+        firefox_zip_url = ""
         for asset in data.get("assets") or []:
             if not isinstance(asset, dict):
                 continue
             name = str(asset.get("name") or "").lower()
-            if name.startswith("uni-dl-extension") and name.endswith(".zip"):
-                ext_zip_url = str(asset.get("browser_download_url") or "")
-                break
-        return {"version": tag, "url": url, "extension_zip_url": ext_zip_url}
+            dl_url = str(asset.get("browser_download_url") or "")
+            if not dl_url or not name.endswith(".zip"):
+                continue
+            if "firefox" in name and name.startswith("uni-dl-extension"):
+                firefox_zip_url = dl_url
+            elif name.startswith("uni-dl-extension") and not ext_zip_url:
+                ext_zip_url = dl_url
+        return {
+            "version": tag,
+            "url": url,
+            "extension_zip_url": ext_zip_url,
+            "firefox_extension_zip_url": firefox_zip_url,
+        }
 
 
 def fetch_latest_github_release(timeout: float = 6.0) -> tuple[str, str]:
@@ -466,11 +476,23 @@ def upgrade_self() -> tuple[UpdateStepResult, bool, str]:
     )
 
 
+def is_firefox_extension_dir(path: Path) -> bool:
+    manifest = path / "manifest.json"
+    if not manifest.is_file():
+        return False
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    return isinstance(data, dict) and isinstance((data.get("browser_specific_settings") or {}).get("gecko"), dict)
+
+
 def upgrade_extension(
     target_dir: str = "",
     *,
     before_version: str = "",
     force_remote: bool = False,
+    browser: str = "auto",
 ) -> tuple[UpdateStepResult, bool, str]:
     """Update/sync unpacked browser extension files from local install or latest GitHub Release zip."""
     bundled = find_bundled_extension_dir()
@@ -490,6 +512,9 @@ def upgrade_extension(
     before = before_version or read_extension_version(dest)
     repo_root = find_editable_repo_root()
     is_editable_ext = repo_root is not None and dest == (repo_root / "extension").resolve()
+    target_browser = (browser or "auto").strip().lower()
+    if target_browser == "auto":
+        target_browser = "firefox" if is_firefox_extension_dir(dest) else "chrome"
 
     try:
         # 1. Editable repo extension without custom target dir: updated via `git pull` (do not overwrite working tree with zip).
@@ -508,9 +533,8 @@ def upgrade_extension(
                 str(dest),
             )
 
-        # 2. Custom unpacked dir or standalone wheel `_extension`:
-        # Prefer syncing from freshly installed bundled dir when not forcing remote download.
-        if bundled is not None and bundled.resolve() != dest.resolve() and not force_remote:
+        # 2. Custom unpacked Chrome dir: prefer syncing from freshly installed bundled dir when not forcing remote download.
+        if target_browser == "chrome" and bundled is not None and bundled.resolve() != dest.resolve() and not force_remote:
             sync_extension_files(bundled, dest)
             after = read_extension_version(dest)
             changed = bool(after and after != before)
@@ -526,15 +550,15 @@ def upgrade_extension(
                 str(dest),
             )
 
-        # 3. Standalone --ext check or no newer local source: fetch latest Release zip if newer (or target missing).
-        if force_remote or not (dest / "manifest.json").is_file():
+        # 3. Standalone --ext check, Firefox target, or no newer local source: fetch latest Release zip if newer (or target missing).
+        if force_remote or target_browser == "firefox" or not (dest / "manifest.json").is_file():
             info = fetch_latest_github_release_info()
             latest = info["version"]
-            zip_url = info["extension_zip_url"]
+            zip_url = info["firefox_extension_zip_url"] if target_browser == "firefox" else info["extension_zip_url"]
             if (dest / "manifest.json").is_file() and latest and not is_newer_version(before, latest):
                 return (
                     UpdateStepResult(
-                        name="浏览器插件",
+                        name=f"浏览器插件 ({target_browser})",
                         ok=True,
                         before=before or "-",
                         after=before or "-",
@@ -547,7 +571,7 @@ def upgrade_extension(
                 after, count = download_extension_zip_to_dir(zip_url, dest)
                 return (
                     UpdateStepResult(
-                        name="浏览器插件",
+                        name=f"浏览器插件 ({target_browser})",
                         ok=True,
                         before=before or "-",
                         after=after or "-",
@@ -556,7 +580,7 @@ def upgrade_extension(
                     True,
                     str(dest),
                 )
-            if bundled is not None and bundled.resolve() != dest.resolve():
+            if target_browser == "chrome" and bundled is not None and bundled.resolve() != dest.resolve():
                 sync_extension_files(bundled, dest)
                 after = read_extension_version(dest)
                 changed = bool(after and after != before)
@@ -571,12 +595,13 @@ def upgrade_extension(
                     changed,
                     str(dest),
                 )
+            asset_hint = "uni-dl-extension-firefox*.zip" if target_browser == "firefox" else "uni-dl-extension*.zip"
             return (
                 UpdateStepResult(
-                    name="浏览器插件",
+                    name=f"浏览器插件 ({target_browser})",
                     ok=False,
                     before=before or "-",
-                    message="未在最新 Release 中找到 uni-dl-extension*.zip 资产",
+                    message=f"未在最新 Release 中找到 {asset_hint} 资产",
                 ),
                 False,
                 str(dest),
@@ -602,6 +627,97 @@ def upgrade_extension(
             False,
             str(dest),
         )
+
+
+def check_startup_updates(extension_dir: str = "", timeout: float = 4.0) -> dict[str, Any]:
+    """Fast non-fatal check used on daemon startup to decide whether auto-update is needed."""
+    result: dict[str, Any] = {
+        "self_outdated": False,
+        "deps_outdated": [],
+        "ext_outdated": False,
+        "latest_self": "",
+    }
+    try:
+        latest_self, _ = fetch_latest_github_release(timeout=timeout)
+        result["latest_self"] = latest_self
+        result["self_outdated"] = is_newer_version(__version__, latest_self)
+        ext_path = Path(extension_dir).expanduser() if extension_dir else find_bundled_extension_dir()
+        ext_cur = read_extension_version(ext_path)
+        result["ext_outdated"] = bool(ext_cur and is_newer_version(ext_cur, latest_self))
+    except Exception:
+        pass
+
+    for dist_name in ("yt-dlp", "gallery-dl"):
+        try:
+            cur = get_installed_version(dist_name)
+            latest = fetch_latest_pypi_version(dist_name, timeout=timeout)
+            if is_newer_version(cur, latest):
+                result["deps_outdated"].append(dist_name)
+        except Exception:
+            continue
+    return result
+
+
+def perform_startup_update(
+    extension_dir: str = "",
+    *,
+    defer_self_upgrade: bool = False,
+    timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Check and apply available updates on daemon startup without breaking offline launches."""
+    chk = check_startup_updates(extension_dir=extension_dir, timeout=timeout)
+    self_outdated = bool(chk["self_outdated"])
+    deps_outdated: list[str] = list(chk["deps_outdated"])
+    ext_outdated = bool(chk["ext_outdated"])
+
+    if not self_outdated and not deps_outdated and not (ext_outdated and extension_dir.strip()):
+        return {
+            "checked": True,
+            "updated": False,
+            "restart_needed": False,
+            "deferred_self_upgrade": False,
+            "summary": "already up to date",
+        }
+
+    notes: list[str] = []
+    updated = False
+    restart_needed = False
+    deferred_self = False
+
+    if deps_outdated:
+        dep_results = upgrade_python_deps()
+        if any(r.ok and r.before != r.after for r in dep_results):
+            updated = True
+            restart_needed = True
+            notes.append("deps:" + ",".join(f"{r.name}={r.after}" for r in dep_results if r.ok and r.before != r.after))
+
+    if self_outdated:
+        if defer_self_upgrade:
+            deferred_self = True
+            restart_needed = True
+            notes.append(f"self:deferred->{chk['latest_self']}")
+        else:
+            self_res, _, _ = upgrade_self()
+            if self_res.ok and (self_res.after != self_res.before or "拉取" in self_res.message or "升级" in self_res.message):
+                updated = True
+                restart_needed = True
+                notes.append(f"self:{self_res.before}->{self_res.after}")
+            elif not self_res.ok:
+                notes.append(f"self_skip:{self_res.message}")
+
+    if extension_dir.strip() and not deferred_self and (updated or ext_outdated):
+        ext_res, ext_changed, _ = upgrade_extension(target_dir=extension_dir, force_remote=not self_outdated)
+        if ext_res.ok and ext_changed:
+            updated = True
+            notes.append(f"ext:{ext_res.before}->{ext_res.after}")
+
+    return {
+        "checked": True,
+        "updated": updated,
+        "restart_needed": restart_needed,
+        "deferred_self_upgrade": deferred_self,
+        "summary": "; ".join(notes) if notes else "no changes applied",
+    }
 
 
 def upgrade_system_tools() -> list[UpdateStepResult]:

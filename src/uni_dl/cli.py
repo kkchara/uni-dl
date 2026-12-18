@@ -576,6 +576,7 @@ def _cmd_update(argv: list[str]) -> int:
     p.add_argument("--self", dest="only_self", action="store_true", help="仅更新 uni-dl 本体（含同步浏览器插件）")
     p.add_argument("--ext", action="store_true", help="仅更新浏览器插件文件")
     p.add_argument("--ext-dir", default="", help="指定并记住浏览器插件解压目录，后续 `udl update` 自动同步至此目录")
+    p.add_argument("--browser", default="auto", choices=("auto", "chrome", "firefox"), help="指定浏览器插件目标平台（默认自动识别）")
     p.add_argument("--system", action="store_true", help="同时升级系统工具（FFmpeg / Node.js / Deno）")
     p.add_argument("--no-restart", action="store_true", help="更新后不自动重启正在运行的后台守护进程")
     args = p.parse_args(argv)
@@ -656,6 +657,7 @@ def _cmd_update(argv: list[str]) -> int:
                 target_dir=cfg.extension_dir,
                 before_version=ext_before,
                 force_remote=bool(args.ext and not do_self),
+                browser=args.browser,
             )
         all_results.append(ext_res)
         ext_updated = ext_updated or ext_changed

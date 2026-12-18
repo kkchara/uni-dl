@@ -13,6 +13,8 @@
   - **泛图片**：拖到具体单张图片/单个动图（含 X/Twitter 4 图网格与 GIF、微博九宫格、小红书/抖音轮播、Instagram 遮罩）时精准仅下该单项；拖到整条推文/卡片文字区域时下载整组图集并将动图（Twitter GIF / Pixiv Ugoira / Imgur / Tenor / Giphy / 实况图）自动转为真 `.gif`（无残留 `.mp4`）；同时支持 CSS 背景图、`<canvas>` 导出 PNG 与内嵌 `<svg>` 矢量图。
 - **自定义分类下载位置**：在管理面板（或 `udl config set video_dir / audio_dir / image_dir`）可分别为视频、音频、泛图片指定默认目录（本地加速支持系统目录选择器与任意硬盘绝对路径，纯浏览器独立模式支持分类子目录）。
 - **工具栏动态下载图标**：下载进行中扩展图标实时呈现动态旋转进度环与下落箭头 + 活跃任务数角标，完成后闪现绿色对勾，闲置时自动还原并保持 0% CPU 占用。
+- **本页已嗅探流列表 & 悬浮条位置记忆**：展开二级面板即可查看当前网页被动嗅探到的视频 / 音频 / HLS (`.m3u8`) / GIF 流列表，支持一键下载、提音频或复制直链；拖拽移动悬浮条后位置自动持久化保存，并支持一键明暗主题同步。
+- **启动自动更新与版本不一致提醒**：本机守护进程启动时后台静默检查更新，有新版自动升级并优雅重启（可通过 `udl config set auto_update_on_start false` 关闭）；若浏览器插件与本机服务版本不一致，界面自动弹出提醒。
 - 单击任意按钮也可作为快捷方式直接下载当前标签页媒体；拖回工具条或按 `Esc` 即可取消。
 
 ### 2. 方案 C 双模架构：独立可用 + 本机零配置自动加速
@@ -34,9 +36,9 @@
 
 ## 快速上手
 
-### 方式 A：只安装浏览器插件（推荐，零依赖开箱即用）
-1. 前往 [Releases](https://github.com/kkchara/uni-dl/releases) 下载最新 `uni-dl-extension-v*.zip` 并解压（或直接克隆本仓库使用 `extension/` 目录）。
-2. 打开 Chrome / Edge 的 `chrome://extensions`（或 `edge://extensions`）→ 开启右上角**开发者模式** → 点击**加载已解压的扩展程序** → 选择解压后的目录。
+### 方式 A：只安装浏览器插件（推荐，零依赖开箱即用，支持 Chrome / Edge / Firefox）
+1. **Chrome / Edge**：前往 [Releases](https://github.com/kkchara/uni-dl/releases) 下载最新 `uni-dl-extension-v*.zip` 并解压（或直接克隆本仓库使用 `extension/` 目录），打开 `chrome://extensions`（或 `edge://extensions`）→ 开启右上角**开发者模式** → **加载已解压的扩展程序** → 选择该目录。
+2. **Firefox (128+)**：前往 [Releases](https://github.com/kkchara/uni-dl/releases) 下载最新 `uni-dl-extension-firefox-v*.zip`（或运行 `python scripts/build_extensions.py` 本地打包），打开 `about:debugging#/runtime/this-firefox` → **临时载入附加组件** → 选择 zip 包或解压后的 `manifest.json`（Firefox 需在扩展管理中授予站点权限以支持全站嗅探）。
 3. 打开任意网页，点击工具栏 **uni-dl** 图标（或按 `Alt + Shift + D`），按住 **视频 / 音频 / 泛图片** 拖到网页元素上松手即可开始下载！
 
 ### 方式 B：一键安装本机 CLI + 后台守护进程（跨平台，解锁 1300+ 站点与原生 FFmpeg）

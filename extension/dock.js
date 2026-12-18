@@ -26,6 +26,10 @@
   let systemThemeListener = null;
   let storageChangeListener = null;
   let barResizeObserver = null;
+  let resizeListener = null;
+  let sniffExpanded = true;
+  let dismissedAlertKey = "";
+  let toastedMismatchKey = "";
   const cancelArmUntil = new Map(); // taskId -> epoch ms until second click cancels
 
   // -------------------------------------------------------------------------
@@ -751,6 +755,7 @@
       --ok-soft: rgba(16, 185, 129, 0.14);
       --ok-border: rgba(5, 150, 105, 0.45);
       --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.13);
       --warn-border: rgba(217, 119, 6, 0.45);
       --err: #dc2626;
       --err-soft: rgba(239, 68, 68, 0.12);
@@ -777,6 +782,7 @@
       --ok-soft: rgba(16, 185, 129, 0.2);
       --ok-border: rgba(52, 211, 153, 0.48);
       --warn: #fbbf24;
+      --warn-soft: rgba(245, 158, 11, 0.18);
       --warn-border: rgba(251, 191, 36, 0.5);
       --err: #f87171;
       --err-soft: rgba(248, 113, 113, 0.2);
@@ -903,6 +909,141 @@
       justify-content: center;
     }
     .badge-num.show { display: inline-flex; }
+    .alert-dot {
+      position: absolute;
+      top: 3px;
+      right: 3px;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--warn);
+      display: none;
+    }
+    .alert-dot.show { display: block; }
+
+    /* Version Mismatch / Update Banner inside Drawer */
+    .ver-alert {
+      display: none;
+      align-items: flex-start;
+      gap: 7px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: var(--warn-soft);
+      border: 1px solid var(--warn-border);
+      color: var(--warn);
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+    .ver-alert.show { display: flex; }
+    .ver-alert-text { flex: 1; min-width: 0; word-break: break-word; }
+    .ver-alert-text.clickable { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+    .ver-alert-close {
+      border: none;
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+      font-size: 13px;
+      line-height: 1;
+      padding: 0 2px;
+      opacity: 0.8;
+    }
+    .ver-alert-close:hover { opacity: 1; }
+
+    /* Sniffed Streams List inside Drawer */
+    .sniff-section {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .sniff-section.show { display: flex; }
+    .sniff-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: none;
+      background: transparent;
+      color: var(--fg-sub);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 0;
+      cursor: pointer;
+    }
+    .sniff-toggle:hover { color: var(--fg); }
+    .sniff-pill {
+      padding: 0 5px;
+      border-radius: 99px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 10px;
+      font-weight: 700;
+    }
+    .sniff-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 148px;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border) transparent;
+    }
+    .sniff-list.collapsed { display: none; }
+    .sniff-item {
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--bg-sub);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .sniff-kind {
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      flex-shrink: 0;
+      text-transform: uppercase;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .sniff-kind.audio { background: var(--ok-soft); color: var(--ok); }
+    .sniff-kind.gif { background: var(--warn-soft); color: var(--warn); }
+    .sniff-kind.hls { background: var(--accent-soft); color: var(--accent); }
+    .sniff-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .sniff-name {
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sniff-meta {
+      font-size: 10px;
+      color: var(--fg-sub);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sniff-acts { display: flex; gap: 3px; flex-shrink: 0; }
+    .mini-btn {
+      height: 22px;
+      padding: 0 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .mini-btn:hover { background: var(--hover); }
+    .mini-btn.primary {
+      background: var(--accent-btn);
+      border-color: var(--accent-btn);
+      color: #fff;
+    }
+    .mini-btn.primary:hover { filter: brightness(1.08); }
 
     /* Hint strip on first open */
     .tip {
@@ -1231,12 +1372,52 @@
     }
   }
 
+  function clampDockPos(pos) {
+    const barW = shadow?.getElementById("bar")?.getBoundingClientRect().width || 370;
+    const maxRight = Math.max(8, window.innerWidth - Math.min(barW, window.innerWidth - 16) - 8);
+    const maxTop = Math.max(8, window.innerHeight - 52);
+    const right = Number.isFinite(pos?.right) ? pos.right : 20;
+    const top = Number.isFinite(pos?.top) ? pos.top : 16;
+    return {
+      right: Math.round(Math.max(8, Math.min(maxRight, right))),
+      top: Math.round(Math.max(8, Math.min(maxTop, top)))
+    };
+  }
+
   function applyDockPosition() {
     if (!shadow) return;
     const dock = shadow.getElementById("dock");
     if (!dock) return;
+    dockPos = clampDockPos(dockPos);
     dock.style.right = `${dockPos.right}px`;
     dock.style.top = `${dockPos.top}px`;
+  }
+
+  function formatBytesShort(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "";
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${n} B`;
+  }
+
+  function shortStreamLabel(url, fallbackExt = "") {
+    try {
+      const u = new URL(url);
+      const seg = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || "");
+      if (seg && seg.length >= 3) return seg.length > 42 ? seg.slice(0, 39) + "..." : seg;
+      return `${u.hostname}${fallbackExt ? "." + fallbackExt : ""}`;
+    } catch {
+      return url.slice(0, 40);
+    }
+  }
+
+  function shortHost(url) {
+    try {
+      return new URL(url).hostname;
+    } catch {
+      return "";
+    }
   }
 
   function syncDrawerWidth() {
@@ -1314,6 +1495,111 @@
     chip.textContent = isBoost
       ? `● 本地加速 v${state.daemon?.version || ""}`
       : `● 独立模式 · 嗅探 ${state.sniffedCount || 0} 流`;
+
+    // Version mismatch / remote update alert
+    const alertInfo = state.versionMismatch || state.remoteUpdate || null;
+    const alertKey = alertInfo
+      ? `${alertInfo.kind || "remote"}:${alertInfo.daemonVersion || alertInfo.latest || ""}:${alertInfo.extVersion || ""}`
+      : "";
+    const alertEl = shadow.getElementById("ver-alert");
+    const alertTxt = shadow.getElementById("ver-alert-text");
+    const alertDot = shadow.getElementById("update-dot");
+    const showAlert = Boolean(alertInfo && alertKey !== dismissedAlertKey);
+    if (alertDot) {
+      alertDot.classList.toggle("show", Boolean(state.versionMismatch) && !state.activeCount);
+    }
+    if (alertEl && alertTxt) {
+      alertEl.classList.toggle("show", showAlert);
+      if (showAlert) {
+        alertTxt.textContent = alertInfo.message || "检测到版本不一致";
+        alertTxt.classList.toggle("clickable", Boolean(alertInfo.url));
+        alertTxt.onclick = alertInfo.url ? () => window.open(alertInfo.url, "_blank", "noopener") : null;
+      }
+    }
+    if (state.versionMismatch && alertKey && toastedMismatchKey !== alertKey) {
+      toastedMismatchKey = alertKey;
+      showToast("版本不一致提醒", state.versionMismatch.message, "err", 5200);
+    }
+
+    // Render sniffed streams list for current page (pure DOM, zero innerHTML)
+    const streams = Array.isArray(state.sniffedStreams) ? state.sniffedStreams : [];
+    const sniffSec = shadow.getElementById("sniff-section");
+    const sniffCountEl = shadow.getElementById("sniff-count");
+    const sniffList = shadow.getElementById("sniff-list");
+    if (sniffSec && sniffList && sniffCountEl) {
+      sniffSec.classList.toggle("show", streams.length > 0);
+      sniffCountEl.textContent = String(streams.length);
+      sniffList.classList.toggle("collapsed", !sniffExpanded);
+      sniffList.replaceChildren();
+      for (const s of streams.slice(0, 12)) {
+        const kindLabel = s.kind === "hls" ? "HLS" : (s.ext || s.kind || "MEDIA").toUpperCase().slice(0, 5);
+        const sizeStr = formatBytesShort(s.size);
+        const hostStr = shortHost(s.url);
+        const metaStr = [sizeStr || (s.kind === "hls" ? "M3U8 流" : "直链"), hostStr].filter(Boolean).join(" · ");
+
+        const dlBtn = el("button", { className: "mini-btn primary", type: "button", text: "下载" });
+        dlBtn.onclick = async () => {
+          const mode = s.kind === "audio" ? "audio" : s.kind === "gif" ? "image" : "video";
+          showToast("开始下载嗅探流", shortStreamLabel(s.url, s.ext), "busy", 0);
+          const res = await sendMsg({
+            type: "UNIDL_DOWNLOAD_SNIFFED",
+            stream: s,
+            mode,
+            pageUrl: location.href,
+            title: document.title
+          });
+          if (res?.ok) {
+            showToast(res.label || "已开始下载", res.detail || shortStreamLabel(s.url, s.ext), "ok", 3200);
+            refreshState();
+          } else {
+            showToast("嗅探流下载失败", res?.error || "未能下载该媒体流", "err", 4200);
+          }
+        };
+
+        const acts = [dlBtn];
+        if (s.kind === "video" || s.kind === "hls") {
+          const audBtn = el("button", { className: "mini-btn", type: "button", text: "音频", title: "仅提取音轨" });
+          audBtn.onclick = async () => {
+            showToast("正在提取音频", shortStreamLabel(s.url, s.ext), "busy", 0);
+            const res = await sendMsg({
+              type: "UNIDL_DOWNLOAD_SNIFFED",
+              stream: s,
+              mode: "audio",
+              pageUrl: location.href,
+              title: document.title
+            });
+            if (res?.ok) {
+              showToast(res.label || "已开始提取音频", res.detail || "", "ok", 3200);
+              refreshState();
+            } else {
+              showToast("提取音频失败", res?.error || "请检查流类型", "err", 4200);
+            }
+          };
+          acts.push(audBtn);
+        }
+
+        const copyBtn = el("button", { className: "mini-btn", type: "button", text: "复制", title: "复制媒体流直链" });
+        copyBtn.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(s.url);
+            showToast("已复制媒体流链接", shortStreamLabel(s.url, s.ext), "ok", 2200);
+          } catch {
+            showToast("复制失败", "请确认页面允许剪贴板访问", "err", 2600);
+          }
+        };
+        acts.push(copyBtn);
+
+        const item = el("div", { className: "sniff-item", title: s.url }, [
+          el("span", { className: `sniff-kind ${s.kind || "video"}`, text: kindLabel }),
+          el("div", { className: "sniff-info" }, [
+            el("div", { className: "sniff-name", text: shortStreamLabel(s.url, s.ext) }),
+            el("div", { className: "sniff-meta", text: metaStr })
+          ]),
+          el("div", { className: "sniff-acts" }, acts)
+        ]);
+        sniffList.appendChild(item);
+      }
+    }
 
     // Sync mode preference segments
     const pref = state.settings?.modePref || "auto";
@@ -1598,13 +1884,14 @@
       const onMove = (mev) => {
         const dx = mev.clientX - startX;
         const dy = mev.clientY - startY;
-        dockPos.right = Math.max(8, Math.min(window.innerWidth - 180, startRight - dx));
-        dockPos.top = Math.max(8, Math.min(window.innerHeight - 52, startTop + dy));
+        dockPos = clampDockPos({ right: startRight - dx, top: startTop + dy });
         applyDockPosition();
       };
       const onUp = () => {
         window.removeEventListener("pointermove", onMove, true);
         window.removeEventListener("pointerup", onUp, true);
+        const saved = { right: Math.round(dockPos.right), top: Math.round(dockPos.top) };
+        chrome.storage?.local?.set({ dockPos: saved }).catch?.(() => {});
       };
       window.addEventListener("pointermove", onMove, true);
       window.addEventListener("pointerup", onUp, true);
@@ -1765,9 +2052,10 @@
           el("button", { id: "btn-theme", className: "icon-btn", type: "button", title: "切换暗夜模式" }, [
             createThemeIcon(detectTheme(currentThemePref))
           ]),
-          el("button", { id: "btn-drawer", className: "icon-btn", type: "button", title: "队列、批量粘贴与引擎切换" }, [
+          el("button", { id: "btn-drawer", className: "icon-btn", type: "button", title: "队列、嗅探流、批量粘贴与引擎切换" }, [
             drawerSvg,
-            el("span", { id: "active-badge", className: "badge-num" })
+            el("span", { id: "active-badge", className: "badge-num" }),
+            el("span", { id: "update-dot", className: "alert-dot" })
           ]),
           el("button", { id: "btn-close", className: "icon-btn", type: "button", title: "收起（点击扩展图标或 Alt+Shift+D 重新唤起）" }, [
             closeSvg
@@ -1782,6 +2070,10 @@
               el("button", { id: "btn-open-panel", className: "icon-btn", type: "button", title: "打开完整管理面板与设置" }, [gearSvg])
             ])
           ]),
+          el("div", { id: "ver-alert", className: "ver-alert" }, [
+            el("span", { id: "ver-alert-text", className: "ver-alert-text" }),
+            el("button", { id: "btn-dismiss-alert", className: "ver-alert-close", type: "button", title: "忽略本次提醒", text: "×" })
+          ]),
           el("div", { className: "seg-bar", role: "tablist", "aria-label": "下载引擎模式" }, [
             el("button", { className: "seg active", type: "button", dataset: { pref: "auto" }, text: "自动切换" }),
             el("button", { className: "seg", type: "button", dataset: { pref: "standalone" }, text: "纯浏览器" }),
@@ -1793,6 +2085,16 @@
               el("button", { id: "btn-batch-video", className: "btn primary", type: "button", text: "批量下载" }),
               el("button", { id: "btn-batch-audio", className: "btn", type: "button", text: "仅音频" })
             ])
+          ]),
+          el("div", { id: "sniff-section", className: "sniff-section" }, [
+            el("div", { className: "tasks-head" }, [
+              el("button", { id: "btn-sniff-toggle", className: "sniff-toggle", type: "button" }, [
+                el("span", { text: "本页已嗅探流" }),
+                el("span", { id: "sniff-count", className: "sniff-pill", text: "0" })
+              ]),
+              el("button", { id: "btn-clear-sniff", className: "text-btn", type: "button", text: "清空" })
+            ]),
+            el("div", { id: "sniff-list", className: "sniff-list" })
           ]),
           el("div", { className: "tasks-head" }, [
             el("span", { text: "最近任务" }),
@@ -1861,6 +2163,21 @@
       await sendMsg({ type: "UNIDL_CLEAR_TASKS" });
       refreshState();
     };
+    shadow.getElementById("btn-dismiss-alert").onclick = () => {
+      const alertInfo = lastState?.versionMismatch || lastState?.remoteUpdate;
+      if (alertInfo) {
+        dismissedAlertKey = `${alertInfo.kind || "remote"}:${alertInfo.daemonVersion || alertInfo.latest || ""}:${alertInfo.extVersion || ""}`;
+      }
+      shadow.getElementById("ver-alert")?.classList.remove("show");
+    };
+    shadow.getElementById("btn-sniff-toggle").onclick = () => {
+      sniffExpanded = !sniffExpanded;
+      shadow.getElementById("sniff-list")?.classList.toggle("collapsed", !sniffExpanded);
+    };
+    shadow.getElementById("btn-clear-sniff").onclick = async () => {
+      await sendMsg({ type: "UNIDL_CLEAR_SNIFFED" });
+      refreshState(false);
+    };
 
     const submitBatch = async (mode) => {
       const ta = shadow.getElementById("batch-text");
@@ -1902,13 +2219,31 @@
     }
     if (chrome.storage?.onChanged && !storageChangeListener) {
       storageChangeListener = (changes, area) => {
-        if (area === "local" && changes.theme) {
+        if (area !== "local") return;
+        if (changes.theme) {
           applyTheme(changes.theme.newValue || "auto");
+        }
+        if (changes.dockPos?.newValue) {
+          dockPos = clampDockPos(changes.dockPos.newValue);
+          applyDockPosition();
         }
       };
       chrome.storage.onChanged.addListener(storageChangeListener);
     }
-    chrome.storage?.local?.get({ theme: "auto" }).then((d) => applyTheme(d.theme || "auto")).catch(() => {});
+    if (!resizeListener) {
+      resizeListener = () => applyDockPosition();
+      window.addEventListener("resize", resizeListener);
+    }
+    chrome.storage?.local
+      ?.get({ theme: "auto", dockPos: { right: 20, top: 16 } })
+      .then((d) => {
+        applyTheme(d.theme || "auto");
+        if (d.dockPos) {
+          dockPos = clampDockPos(d.dockPos);
+          applyDockPosition();
+        }
+      })
+      .catch(() => {});
     refreshState(true);
     pollTimer = setInterval(() => {
       if (drawerOpen || (lastState?.activeCount || 0) > 0) refreshState(false);
@@ -1921,6 +2256,10 @@
     if (barResizeObserver) {
       barResizeObserver.disconnect();
       barResizeObserver = null;
+    }
+    if (resizeListener) {
+      window.removeEventListener("resize", resizeListener);
+      resizeListener = null;
     }
     if (systemThemeMedia && systemThemeListener) {
       systemThemeMedia.removeEventListener?.("change", systemThemeListener);

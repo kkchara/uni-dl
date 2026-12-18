@@ -32,6 +32,7 @@ class Config:
     audio_dir: str = ""
     image_dir: str = ""
     extension_dir: str = ""
+    auto_update_on_start: bool = True
     host: str = "127.0.0.1"
     port: int = 17890
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))

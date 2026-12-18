@@ -30,8 +30,10 @@ def test_extension_manifest_and_files():
         "standalone.js",
         "mp4_audio.js",
         "gif_encoder.js",
+        "media_worker.js",
         "offscreen.html",
         "offscreen.js",
+        "background_firefox.html",
         "panel.html",
         "panel.css",
         "panel.js",
@@ -270,3 +272,53 @@ def test_dark_mode_and_reveal_fallback_contracts():
     # Reveal-file gracefully falls back for older daemons (< v0.4.3) and verifies standalone downloads exist
     assert "Unknown endpoint" in bg_src
     assert "chrome.downloads.search({ id: downloadId })" in bg_src
+    assert "UNIDL_DOWNLOAD_SNIFFED" in bg_src
+    assert "UNIDL_CLEAR_SNIFFED" in bg_src
+    assert "buildVersionMismatch" in bg_src
+    assert "HAS_OFFSCREEN_API" in bg_src
+    assert "dockPos" in dock_src
+    assert 'id: "sniff-section"' in dock_src
+    assert 'id: "ver-alert"' in dock_src
+    assert 'id="version-banner"' in panel_html
+    assert 'id="sniff-card"' in panel_html
+
+
+def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Path):
+    import importlib.util
+    import zipfile
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "build_extensions.py"
+    spec = importlib.util.spec_from_file_location("build_extensions", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    built = mod.build_packages(tmp_path)
+    chrome_zip = built["chrome"]
+    firefox_zip = built["firefox"]
+    assert chrome_zip.is_file()
+    assert firefox_zip.is_file()
+
+    with zipfile.ZipFile(chrome_zip, "r") as cz:
+        cnames = set(cz.namelist())
+        assert "offscreen.html" in cnames
+        assert "media_worker.js" in cnames
+        assert "background_firefox.html" not in cnames
+        c_manifest = json.loads(cz.read("manifest.json").decode("utf-8"))
+        assert c_manifest["version"] == __version__
+        assert "offscreen" in c_manifest["permissions"]
+        assert c_manifest["background"]["service_worker"] == "background.js"
+
+    with zipfile.ZipFile(firefox_zip, "r") as fz:
+        fnames = set(fz.namelist())
+        assert "background_firefox.html" in fnames
+        assert "media_worker.js" in fnames
+        assert "offscreen.html" not in fnames
+        assert "offscreen.js" not in fnames
+        f_manifest = json.loads(fz.read("manifest.json").decode("utf-8"))
+        assert f_manifest["version"] == __version__
+        assert "offscreen" not in f_manifest["permissions"]
+        assert f_manifest["background"] == {"page": "background_firefox.html"}
+        gecko = f_manifest["browser_specific_settings"]["gecko"]
+        assert gecko["id"] == "uni-dl@kkchara.github.io"
+        assert gecko["strict_min_version"] == "128.0"

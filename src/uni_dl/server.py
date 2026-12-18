@@ -236,6 +236,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                     "version": __version__,
                     "auth_required": bool(self.server.config.token),
                     "extension_auto_auth": bool(self.server.config.allow_extension_origin),
+                    "auto_update_on_start": bool(self.server.config.auto_update_on_start),
                     "pid": os.getpid(),
                     "uptime_sec": round(max(0.0, time.time() - self.server.started_at), 1),
                 },

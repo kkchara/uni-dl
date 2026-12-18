@@ -2,6 +2,7 @@
  * - Standalone Mode: zero-setup in-browser media sniffing, social parsing, MP4->AAC audio extraction, HLS merge, & anti-hotlink downloads.
  * - Local Boost Mode: zero-friction auto-connect to local `udl serve` / `udl-daemon` (no manual Token copy-paste needed).
  */
+import { revokeBlobUrl, runMediaAction } from "./media_worker.js";
 import {
   detectPlatform,
   extractBilibiliStandalone,
@@ -16,6 +17,11 @@ import {
   upgradeImageUrl
 } from "./standalone.js";
 
+const EXT_VERSION = chrome.runtime.getManifest?.().version || "";
+const REMOTE_RELEASE_API = "https://api.github.com/repos/kkchara/uni-dl/releases/latest";
+const REMOTE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const HAS_OFFSCREEN_API = typeof chrome.offscreen !== "undefined" && typeof chrome.offscreen.createDocument === "function";
+
 const DEFAULT_SETTINGS = {
   endpoint: "http://127.0.0.1:17890",
   token: "",
@@ -23,6 +29,7 @@ const DEFAULT_SETTINGS = {
   sendCookies: true,
   theme: "auto",
   dockPinned: false,
+  dockPos: { right: 20, top: 16 },
   standaloneVideoDir: "uni-dl/video",
   standaloneAudioDir: "uni-dl/audio",
   standaloneImageDir: "uni-dl/image"
@@ -34,12 +41,16 @@ const STATIC_ICONS = { 16: "icons/icon16.png", 48: "icons/icon48.png", 128: "ico
 
 // In-memory runtime caches (lightweight, bounded)
 const tabStreams = new Map(); // tabId -> Array<StreamInfo>
+const tabMeta = new Map(); // tabId -> { title, url }
+let lastActiveWebTabId = 0;
 const pendingReferers = new Map(); // requestId -> referer
 const activeBlobUrls = new Map(); // downloadId -> blobUrl
 const activeDownloadIds = new Set(); // active chrome.downloads IDs
 const dnrCleanupByDownload = new Map(); // downloadId -> ruleId
 let nextDnrRuleId = 3000;
 let offscreenIdleTimer = null;
+let remoteReleaseCache = { checkedAt: 0, latest: "", url: "" };
+let remoteCheckInFlight = false;
 let daemonCache = {
   checkedAt: 0,
   online: false,
@@ -62,10 +73,92 @@ let iconAnimFrame = 0;
 let iconResetTimer = null;
 let localWatchTimer = null;
 
-// Load persisted standalone history lazily on startup
-chrome.storage.local.get({ standaloneTasks: [] }).then((d) => {
+// Load persisted standalone history & release check cache lazily on startup
+chrome.storage.local.get({ standaloneTasks: [], remoteReleaseCache: null }).then((d) => {
   if (Array.isArray(d.standaloneTasks)) standaloneTasks = d.standaloneTasks.slice(0, MAX_LOCAL_TASKS);
+  if (d.remoteReleaseCache && typeof d.remoteReleaseCache === "object") {
+    remoteReleaseCache = {
+      checkedAt: Number(d.remoteReleaseCache.checkedAt) || 0,
+      latest: String(d.remoteReleaseCache.latest || ""),
+      url: String(d.remoteReleaseCache.url || "")
+    };
+  }
 }).catch(() => {});
+
+function compareVersions(a, b) {
+  const toNums = (v) =>
+    String(v || "")
+      .trim()
+      .replace(/^[vV]/, "")
+      .split(/[.-]/)
+      .map((p) => {
+        const m = p.match(/^\d+/);
+        return m ? Number(m[0]) : 0;
+      });
+  const pa = toNums(a);
+  const pb = toNums(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+function buildVersionMismatch(daemon) {
+  if (!daemon?.online || !daemon.version || !EXT_VERSION) return null;
+  const cmp = compareVersions(daemon.version, EXT_VERSION);
+  if (cmp === 0) return null;
+  if (cmp > 0) {
+    return {
+      kind: "ext_outdated",
+      extVersion: EXT_VERSION,
+      daemonVersion: daemon.version,
+      message: `本机服务已升级至 v${daemon.version}，当前浏览器插件仍为 v${EXT_VERSION}，请刷新扩展或运行 udl update --ext`
+    };
+  }
+  return {
+    kind: "daemon_outdated",
+    extVersion: EXT_VERSION,
+    daemonVersion: daemon.version,
+    message: `浏览器插件为 v${EXT_VERSION}，本机后台服务仍为 v${daemon.version}，请重启或运行 udl update`
+  };
+}
+
+function triggerRemoteReleaseCheckIfStale() {
+  const now = Date.now();
+  if (remoteCheckInFlight || now - remoteReleaseCache.checkedAt < REMOTE_CHECK_INTERVAL_MS) return;
+  remoteCheckInFlight = true;
+  fetch(REMOTE_RELEASE_API, { headers: { Accept: "application/vnd.github+json" } })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (!data) return;
+      const latest = String(data.tag_name || "").replace(/^[vV]/, "");
+      const url = String(data.html_url || "https://github.com/kkchara/uni-dl/releases");
+      if (latest) {
+        remoteReleaseCache = { checkedAt: Date.now(), latest, url };
+        chrome.storage.local.set({ remoteReleaseCache }).catch?.(() => {});
+      }
+    })
+    .catch(() => {
+      remoteReleaseCache.checkedAt = Date.now() - REMOTE_CHECK_INTERVAL_MS + 15 * 60 * 1000;
+    })
+    .finally(() => {
+      remoteCheckInFlight = false;
+    });
+}
+
+function getRemoteUpdateNotice() {
+  triggerRemoteReleaseCheckIfStale();
+  if (!remoteReleaseCache.latest || !EXT_VERSION) return null;
+  if (compareVersions(remoteReleaseCache.latest, EXT_VERSION) <= 0) return null;
+  return {
+    latest: remoteReleaseCache.latest,
+    extVersion: EXT_VERSION,
+    url: remoteReleaseCache.url || "https://github.com/kkchara/uni-dl/releases",
+    message: `发现 uni-dl 新版本 v${remoteReleaseCache.latest}（当前插件 v${EXT_VERSION}）`
+  };
+}
 
 // Clear any stale popup cached from v0.2.1 and register action click listener FIRST
 // so clicking the toolbar icon can never be blocked by optional API failures below.
@@ -117,6 +210,10 @@ async function getSettings() {
     sendCookies: s.sendCookies !== false,
     theme: s.theme || "auto",
     dockPinned: Boolean(s.dockPinned),
+    dockPos:
+      s.dockPos && typeof s.dockPos.right === "number" && typeof s.dockPos.top === "number"
+        ? { right: s.dockPos.right, top: s.dockPos.top }
+        : { right: 20, top: 16 },
     standaloneVideoDir: sanitizeRelativeSubdir(s.standaloneVideoDir, DEFAULT_SETTINGS.standaloneVideoDir),
     standaloneAudioDir: sanitizeRelativeSubdir(s.standaloneAudioDir, DEFAULT_SETTINGS.standaloneAudioDir),
     standaloneImageDir: sanitizeRelativeSubdir(s.standaloneImageDir, DEFAULT_SETTINGS.standaloneImageDir)
@@ -177,10 +274,14 @@ function drawRoundedRect(ctx, x, y, w, h, r) {
 }
 
 function renderDynamicIcon(kind, frameIdx = 0) {
-  if (typeof OffscreenCanvas === "undefined") return null;
+  const canOffscreen = typeof OffscreenCanvas !== "undefined";
+  const canDomCanvas = typeof document !== "undefined" && typeof document.createElement === "function";
+  if (!canOffscreen && !canDomCanvas) return null;
   const out = {};
   for (const size of [16, 32]) {
-    const canvas = new OffscreenCanvas(size, size);
+    const canvas = canOffscreen
+      ? new OffscreenCanvas(size, size)
+      : Object.assign(document.createElement("canvas"), { width: size, height: size });
     const ctx = canvas.getContext("2d");
     const s = size / 32;
     ctx.clearRect(0, 0, size, size);
@@ -271,8 +372,12 @@ function restoreStaticIcon() {
     clearTimeout(iconResetTimer);
     iconResetTimer = null;
   }
-  chrome.action.setIcon({ path: STATIC_ICONS }).catch(() => {});
-  chrome.action.setBadgeText({ text: "" }).catch(() => {});
+  try {
+    chrome.action.setIcon({ path: STATIC_ICONS })?.catch?.(() => {});
+    chrome.action.setBadgeText({ text: "" })?.catch?.(() => {});
+  } catch {
+    // Ignore
+  }
 }
 
 function stopIconAnimation() {
@@ -287,9 +392,13 @@ function flashToolbarOutcome(ok) {
   stopIconAnimation();
   if (iconResetTimer) clearTimeout(iconResetTimer);
   const imageData = renderDynamicIcon(ok ? "done" : "error");
-  if (imageData) chrome.action.setIcon({ imageData }).catch(() => {});
-  chrome.action.setBadgeBackgroundColor({ color: ok ? "#059669" : "#dc2626" }).catch(() => {});
-  chrome.action.setBadgeText({ text: ok ? "✓" : "!" }).catch(() => {});
+  try {
+    if (imageData) chrome.action.setIcon({ imageData })?.catch?.(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: ok ? "#059669" : "#dc2626" })?.catch?.(() => {});
+    chrome.action.setBadgeText({ text: ok ? "✓" : "!" })?.catch?.(() => {});
+  } catch {
+    // Ignore
+  }
   iconResetTimer = setTimeout(() => {
     iconResetTimer = null;
     if (getTotalActiveDownloads() === 0) restoreStaticIcon();
@@ -304,12 +413,22 @@ function syncToolbarAnimation(modeHint = "") {
       clearTimeout(iconResetTimer);
       iconResetTimer = null;
     }
-    chrome.action.setBadgeBackgroundColor({ color: "#111827" }).catch(() => {});
-    chrome.action.setBadgeText({ text: String(Math.min(99, total)) }).catch(() => {});
+    try {
+      chrome.action.setBadgeBackgroundColor({ color: "#111827" })?.catch?.(() => {});
+      chrome.action.setBadgeText({ text: String(Math.min(99, total)) })?.catch?.(() => {});
+    } catch {
+      // Ignore
+    }
     if (!iconAnimTimer) {
       const tick = () => {
         const imageData = renderDynamicIcon("downloading", iconAnimFrame++);
-        if (imageData) chrome.action.setIcon({ imageData }).catch(() => {});
+        if (imageData) {
+          try {
+            chrome.action.setIcon({ imageData })?.catch?.(() => {});
+          } catch {
+            // Ignore
+          }
+        }
       };
       tick();
       iconAnimTimer = setInterval(tick, 130);
@@ -413,24 +532,34 @@ function classifyStream(url, contentType) {
   return null;
 }
 
+const onSendHeadersListener = (details) => {
+  if (details.tabId < 0) return;
+  const ref = details.requestHeaders?.find((h) => h.name.toLowerCase() === "referer")?.value;
+  if (ref) {
+    pendingReferers.set(details.requestId, ref);
+    if (pendingReferers.size > 400) {
+      const firstKey = pendingReferers.keys().next().value;
+      pendingReferers.delete(firstKey);
+    }
+  }
+};
 try {
+  // Chrome/Edge require "extraHeaders" to see Referer; Firefox rejects "extraHeaders" so fall back cleanly.
   chrome.webRequest.onSendHeaders.addListener(
-    (details) => {
-      if (details.tabId < 0) return;
-      const ref = details.requestHeaders?.find((h) => h.name.toLowerCase() === "referer")?.value;
-      if (ref) {
-        pendingReferers.set(details.requestId, ref);
-        if (pendingReferers.size > 400) {
-          const firstKey = pendingReferers.keys().next().value;
-          pendingReferers.delete(firstKey);
-        }
-      }
-    },
+    onSendHeadersListener,
     { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other", "image"] },
     ["requestHeaders", "extraHeaders"]
   );
-} catch (err) {
-  console.warn("[uni-dl] webRequest.onSendHeaders unavailable:", err);
+} catch {
+  try {
+    chrome.webRequest.onSendHeaders.addListener(
+      onSendHeadersListener,
+      { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other", "image"] },
+      ["requestHeaders"]
+    );
+  } catch (err) {
+    console.warn("[uni-dl] webRequest.onSendHeaders unavailable:", err);
+  }
 }
 
 try {
@@ -474,6 +603,7 @@ try {
         if (list.length > MAX_SNIFFED_PER_TAB) list.length = MAX_SNIFFED_PER_TAB;
       }
       tabStreams.set(details.tabId, list);
+      lastActiveWebTabId = details.tabId;
     },
     { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other", "image"] },
     ["responseHeaders"]
@@ -484,12 +614,29 @@ try {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabStreams.delete(tabId);
+  tabMeta.delete(tabId);
+  if (lastActiveWebTabId === tabId) lastActiveWebTabId = 0;
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  chrome.tabs.get(tabId).then((tab) => {
+    if (tab && /^https?:\/\//i.test(tab.url || "")) {
+      lastActiveWebTabId = tabId;
+      tabMeta.set(tabId, { title: tab.title || "", url: tab.url || "" });
+    }
+  }).catch?.(() => {});
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url) {
     // Clear stale streams when top-level page navigates to a different path
     tabStreams.delete(tabId);
+    if (/^https?:\/\//i.test(changeInfo.url)) {
+      lastActiveWebTabId = tabId;
+    }
+  }
+  if (tab && /^https?:\/\//i.test(tab.url || "")) {
+    tabMeta.set(tabId, { title: tab.title || "", url: tab.url || "" });
   }
 });
 
@@ -678,10 +825,11 @@ async function fetchTextWithHeaders(url, headersObj) {
 }
 
 // ---------------------------------------------------------------------------
-// On-Demand Offscreen Document (0 MB idle RAM)
+// On-Demand Offscreen Document (Chrome 0 MB idle RAM) / Direct Worker (Firefox)
 // ---------------------------------------------------------------------------
 
 async function ensureOffscreen() {
+  if (!HAS_OFFSCREEN_API) return;
   if (offscreenIdleTimer) {
     clearTimeout(offscreenIdleTimer);
     offscreenIdleTimer = null;
@@ -704,6 +852,7 @@ async function ensureOffscreen() {
 }
 
 function scheduleOffscreenClose() {
+  if (!HAS_OFFSCREEN_API) return;
   if (offscreenIdleTimer) clearTimeout(offscreenIdleTimer);
   offscreenIdleTimer = setTimeout(async () => {
     if (activeBlobUrls.size > 0) {
@@ -718,7 +867,22 @@ function scheduleOffscreenClose() {
   }, 15000);
 }
 
+function releaseBlobUrl(blobUrl) {
+  if (!blobUrl) return;
+  if (HAS_OFFSCREEN_API) {
+    chrome.runtime.sendMessage({ target: "unidl-offscreen", action: "revoke", blobUrl }).catch?.(() => {});
+    scheduleOffscreenClose();
+  } else {
+    revokeBlobUrl(blobUrl);
+  }
+}
+
 async function callOffscreen(payload) {
+  if (!HAS_OFFSCREEN_API) {
+    const res = await runMediaAction(payload);
+    if (!res?.ok) throw new Error(res?.error || "浏览器离线媒体处理失败");
+    return res;
+  }
   await ensureOffscreen();
   const resp = await chrome.runtime.sendMessage({ target: "unidl-offscreen", ...payload });
   scheduleOffscreenClose();
@@ -742,8 +906,7 @@ chrome.downloads.onChanged.addListener((delta) => {
     const blobUrl = activeBlobUrls.get(id);
     if (blobUrl) {
       activeBlobUrls.delete(id);
-      chrome.runtime.sendMessage({ target: "unidl-offscreen", action: "revoke", blobUrl }).catch(() => {});
-      scheduleOffscreenClose();
+      releaseBlobUrl(blobUrl);
     }
     const ruleId = dnrCleanupByDownload.get(id);
     if (ruleId) {
@@ -766,7 +929,7 @@ chrome.downloads.onChanged.addListener((delta) => {
     const blobUrl = activeBlobUrls.get(id);
     if (blobUrl) {
       activeBlobUrls.delete(id);
-      chrome.runtime.sendMessage({ target: "unidl-offscreen", action: "revoke", blobUrl }).catch(() => {});
+      releaseBlobUrl(blobUrl);
     }
     const ruleId = dnrCleanupByDownload.get(id);
     if (ruleId) {
@@ -845,7 +1008,7 @@ async function triggerBrowserDownload({ url, filename, referer, userAgent, blobU
   } catch (err) {
     if (ruleId) await removeHeaderRule(ruleId);
     if (blobUrl) {
-      chrome.runtime.sendMessage({ target: "unidl-offscreen", action: "revoke", blobUrl }).catch(() => {});
+      releaseBlobUrl(blobUrl);
     }
     throw err;
   }
@@ -1439,12 +1602,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
         .slice(0, 25);
 
+      const senderIsWeb = Boolean(sender.tab?.url && /^https?:\/\//i.test(sender.tab.url));
+      const streamTabId = senderIsWeb ? tabId : (tabId && tabStreams.has(tabId) ? tabId : lastActiveWebTabId);
+      const sniffedStreams = streamTabId ? (tabStreams.get(streamTabId) || []).slice(0, 20) : [];
+      const meta = streamTabId ? tabMeta.get(streamTabId) || null : null;
+
       sendResponse({
         ok: true,
+        extVersion: EXT_VERSION,
         engineMode: localReady ? "boost" : "standalone",
         daemon,
+        versionMismatch: buildVersionMismatch(daemon),
+        remoteUpdate: getRemoteUpdateNotice(),
         settings,
-        sniffedCount: tabId ? (tabStreams.get(tabId) || []).length : 0,
+        sniffedTabId: streamTabId || 0,
+        sniffedTabTitle: meta?.title || "",
+        sniffedTabUrl: meta?.url || "",
+        sniffedCount: sniffedStreams.length,
+        sniffedStreams,
         activeCount: activeCount + extActive,
         tasks: mergedTasks
       });
@@ -1462,6 +1637,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: err?.message || "下载失败" });
       });
     return true;
+  }
+
+  if (msg.type === "UNIDL_DOWNLOAD_SNIFFED") {
+    const stream = msg.stream || {};
+    const mode = msg.mode || (stream.kind === "audio" ? "audio" : stream.kind === "gif" ? "image" : "video");
+    const pageUrl = msg.pageUrl || stream.referer || "";
+    const payload = {
+      mode,
+      targetKind: stream.kind === "gif" ? "direct-image" : "media-url",
+      url: stream.url || "",
+      pageUrl,
+      title: msg.title || ""
+    };
+    handleDropAction(payload, msg.tabId || tabId)
+      .then((res) => sendResponse(res))
+      .catch((err) => {
+        flashToolbarOutcome(false);
+        sendResponse({ ok: false, error: err?.message || "嗅探流下载失败" });
+      });
+    return true;
+  }
+
+  if (msg.type === "UNIDL_CLEAR_SNIFFED") {
+    const targetTabId = msg.tabId || (sender.tab?.url && /^https?:\/\//i.test(sender.tab.url) ? tabId : lastActiveWebTabId);
+    if (targetTabId) tabStreams.delete(targetTabId);
+    sendResponse({ ok: true });
+    return false;
   }
 
   if (msg.type === "UNIDL_BATCH") {
@@ -1549,8 +1751,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         chrome.downloads.showDefaultFolder();
         sendResponse({ ok: true, mode: "browser" });
       } catch {
-        await chrome.tabs.create({ url: "chrome://downloads/" });
-        sendResponse({ ok: true, fallback: true, warning: "已打开浏览器下载管理页" });
+        try {
+          await chrome.tabs.create({ url: "chrome://downloads/" });
+          sendResponse({ ok: true, fallback: true, warning: "已打开浏览器下载管理页" });
+        } catch {
+          sendResponse({ ok: false, error: "当前浏览器不支持直接打开下载目录，请按 Ctrl+J 查看下载记录" });
+        }
       }
     })().catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
@@ -1615,8 +1821,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             warning: downloadId ? "原文件可能已移动或清理，已打开默认下载目录" : ""
           });
         } catch {
-          await chrome.tabs.create({ url: "chrome://downloads/" });
-          sendResponse({ ok: true, fallback: true, warning: "已打开浏览器下载管理页" });
+          try {
+            await chrome.tabs.create({ url: "chrome://downloads/" });
+            sendResponse({ ok: true, fallback: true, warning: "已打开浏览器下载管理页" });
+          } catch {
+            sendResponse({ ok: false, error: "未能打开下载目录，请按 Ctrl+J 查看浏览器下载记录" });
+          }
         }
         return;
       }
