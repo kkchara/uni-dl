@@ -43,6 +43,29 @@ chrome.storage.local.get({ standaloneTasks: [] }).then((d) => {
   if (Array.isArray(d.standaloneTasks)) standaloneTasks = d.standaloneTasks.slice(0, MAX_LOCAL_TASKS);
 }).catch(() => {});
 
+// Clear any stale popup cached from v0.2.1 and register action click listener FIRST
+// so clicking the toolbar icon can never be blocked by optional API failures below.
+function clearStalePopup() {
+  try {
+    chrome.action.setPopup({ popup: "" }).catch?.(() => {});
+  } catch {
+    // Ignore
+  }
+}
+clearStalePopup();
+chrome.runtime.onInstalled.addListener(() => {
+  clearStalePopup();
+});
+chrome.runtime.onStartup.addListener(() => {
+  clearStalePopup();
+});
+chrome.action.onClicked.addListener((tab) => {
+  toggleDockOnTab(tab).catch((err) => {
+    console.error("[uni-dl] toggleDockOnTab failed:", err);
+    chrome.tabs.create({ url: chrome.runtime.getURL("panel.html") }).catch(() => {});
+  });
+});
+
 async function getSettings() {
   const s = await chrome.storage.local.get(DEFAULT_SETTINGS);
   return {
@@ -123,66 +146,74 @@ function classifyStream(url, contentType) {
   return null;
 }
 
-chrome.webRequest.onSendHeaders.addListener(
-  (details) => {
-    if (details.tabId < 0) return;
-    const ref = details.requestHeaders?.find((h) => h.name.toLowerCase() === "referer")?.value;
-    if (ref) {
-      pendingReferers.set(details.requestId, ref);
-      if (pendingReferers.size > 400) {
-        const firstKey = pendingReferers.keys().next().value;
-        pendingReferers.delete(firstKey);
+try {
+  chrome.webRequest.onSendHeaders.addListener(
+    (details) => {
+      if (details.tabId < 0) return;
+      const ref = details.requestHeaders?.find((h) => h.name.toLowerCase() === "referer")?.value;
+      if (ref) {
+        pendingReferers.set(details.requestId, ref);
+        if (pendingReferers.size > 400) {
+          const firstKey = pendingReferers.keys().next().value;
+          pendingReferers.delete(firstKey);
+        }
       }
-    }
-  },
-  { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other", "image"] },
-  ["requestHeaders", "extraHeaders"]
-);
+    },
+    { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other", "image"] },
+    ["requestHeaders", "extraHeaders"]
+  );
+} catch (err) {
+  console.warn("[uni-dl] webRequest.onSendHeaders unavailable:", err);
+}
 
-chrome.webRequest.onHeadersReceived.addListener(
-  (details) => {
-    if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 400) return;
-    const hdrs = details.responseHeaders || [];
-    const ct = hdrs.find((h) => h.name.toLowerCase() === "content-type")?.value || "";
-    const clRaw = hdrs.find((h) => h.name.toLowerCase() === "content-length")?.value || "";
-    const crRaw = hdrs.find((h) => h.name.toLowerCase() === "content-range")?.value || "";
+try {
+  chrome.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 400) return;
+      const hdrs = details.responseHeaders || [];
+      const ct = hdrs.find((h) => h.name.toLowerCase() === "content-type")?.value || "";
+      const clRaw = hdrs.find((h) => h.name.toLowerCase() === "content-length")?.value || "";
+      const crRaw = hdrs.find((h) => h.name.toLowerCase() === "content-range")?.value || "";
 
-    const info = classifyStream(details.url, ct);
-    if (!info) return;
+      const info = classifyStream(details.url, ct);
+      if (!info) return;
 
-    // Parse full size from Content-Range (`bytes 0-65535/12345678`) or Content-Length
-    let size = Number(clRaw) || 0;
-    const crMatch = crRaw.match(/\/(\d+)$/);
-    if (crMatch) size = Number(crMatch[1]) || size;
+      // Parse full size from Content-Range (`bytes 0-65535/12345678`) or Content-Length
+      let size = Number(clRaw) || 0;
+      const crMatch = crRaw.match(/\/(\d+)$/);
+      if (crMatch) size = Number(crMatch[1]) || size;
 
-    // Skip tiny < 40 KB video probes/ads (keep playlists and gifs)
-    if ((info.kind === "video" || info.kind === "audio") && size > 0 && size < 40 * 1024) return;
+      // Skip tiny < 40 KB video probes/ads (keep playlists and gifs)
+      if ((info.kind === "video" || info.kind === "audio") && size > 0 && size < 40 * 1024) return;
 
-    const referer = pendingReferers.get(details.requestId) || details.initiator || "";
-    pendingReferers.delete(details.requestId);
+      const referer = pendingReferers.get(details.requestId) || details.initiator || "";
+      pendingReferers.delete(details.requestId);
 
-    const list = tabStreams.get(details.tabId) || [];
-    const existingIdx = list.findIndex((x) => x.url === details.url);
-    const entry = {
-      url: details.url,
-      kind: info.kind,
-      ext: info.ext,
-      mime: ct.split(";")[0].trim(),
-      size,
-      referer,
-      ts: Date.now()
-    };
-    if (existingIdx >= 0) {
-      list[existingIdx] = { ...list[existingIdx], ...entry, size: Math.max(list[existingIdx].size || 0, size) };
-    } else {
-      list.unshift(entry);
-      if (list.length > MAX_SNIFFED_PER_TAB) list.length = MAX_SNIFFED_PER_TAB;
-    }
-    tabStreams.set(details.tabId, list);
-  },
-  { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other", "image"] },
-  ["responseHeaders"]
-);
+      const list = tabStreams.get(details.tabId) || [];
+      const existingIdx = list.findIndex((x) => x.url === details.url);
+      const entry = {
+        url: details.url,
+        kind: info.kind,
+        ext: info.ext,
+        mime: ct.split(";")[0].trim(),
+        size,
+        referer,
+        ts: Date.now()
+      };
+      if (existingIdx >= 0) {
+        list[existingIdx] = { ...list[existingIdx], ...entry, size: Math.max(list[existingIdx].size || 0, size) };
+      } else {
+        list.unshift(entry);
+        if (list.length > MAX_SNIFFED_PER_TAB) list.length = MAX_SNIFFED_PER_TAB;
+      }
+      tabStreams.set(details.tabId, list);
+    },
+    { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other", "image"] },
+    ["responseHeaders"]
+  );
+} catch (err) {
+  console.warn("[uni-dl] webRequest.onHeadersReceived unavailable:", err);
+}
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabStreams.delete(tabId);
@@ -890,8 +921,13 @@ async function handleBatchAction(payload, tabId) {
 // ---------------------------------------------------------------------------
 
 async function toggleDockOnTab(tab) {
-  const tabId = tab?.id;
-  const url = tab?.url || "";
+  let activeTab = tab;
+  if (!activeTab?.id) {
+    const [queried] = await chrome.tabs.query({ active: true, currentWindow: true });
+    activeTab = queried;
+  }
+  const tabId = activeTab?.id;
+  const url = activeTab?.url || "";
   if (!tabId || !/^https?:\/\//i.test(url)) {
     // Restricted browser page (chrome://, edge://, New Tab, Web Store) -> open full manager tab
     await chrome.tabs.create({ url: chrome.runtime.getURL("panel.html") });
@@ -899,21 +935,22 @@ async function toggleDockOnTab(tab) {
   }
 
   try {
-    await chrome.tabs.sendMessage(tabId, { type: "UNIDL_TOGGLE_DOCK" });
+    const resp = await chrome.tabs.sendMessage(tabId, { type: "UNIDL_TOGGLE_DOCK" });
+    if (resp?.ok) return;
+    throw new Error(resp?.error || "no valid response from dock");
   } catch {
     // Tab was open before extension install/reload -> inject dock.js on the fly!
     try {
       await chrome.scripting.executeScript({ target: { tabId }, files: ["dock.js"] });
-      await chrome.tabs.sendMessage(tabId, { type: "UNIDL_TOGGLE_DOCK" });
-    } catch {
+      const resp2 = await chrome.tabs.sendMessage(tabId, { type: "UNIDL_TOGGLE_DOCK" });
+      if (resp2?.ok) return;
+      throw new Error(resp2?.error || "dock mount failed after inject");
+    } catch (err) {
+      console.warn("[uni-dl] falling back to panel.html:", err);
       await chrome.tabs.create({ url: chrome.runtime.getURL("panel.html") });
     }
   }
 }
-
-chrome.action.onClicked.addListener((tab) => {
-  toggleDockOnTab(tab);
-});
 
 // ---------------------------------------------------------------------------
 // Unified Message Router (dock.js + panel.html)

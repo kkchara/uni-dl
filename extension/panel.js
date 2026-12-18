@@ -64,7 +64,7 @@ function renderState(state) {
 function renderTasks(tasks) {
   const box = $("task-list");
   if (!tasks.length) {
-    box.innerHTML = '<div class="empty-state">暂无下载任务 · 在任意网页按 Alt+D 呼出拖放工具条</div>';
+    box.innerHTML = '<div class="empty-state">暂无下载任务 · 在任意网页按 Alt+Shift+D 呼出拖放工具条</div>';
     return;
   }
   const statusMap = { queued: "排队中", running: "下载中", done: "已完成", failed: "失败", canceled: "已取消" };

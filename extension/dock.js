@@ -1100,15 +1100,18 @@
       btn.classList.toggle("active", btn.dataset.pref === pref);
     });
 
-    // Render recent tasks
+    // Render recent tasks (pure DOM APIs, zero innerHTML for Trusted Types compatibility)
     const listEl = shadow.getElementById("task-list");
+    listEl.replaceChildren();
     const tasks = state.tasks || [];
     if (!tasks.length) {
-      listEl.innerHTML = '<div class="empty">拖动上方按钮到网页任意元素松手即下载</div>';
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "拖动上方按钮到网页任意元素松手即下载";
+      listEl.appendChild(empty);
       return;
     }
     const statusText = { queued: "排队", running: "下载中", done: "完成", failed: "失败", canceled: "已取消" };
-    listEl.innerHTML = "";
     for (const t of tasks.slice(0, 8)) {
       const row = document.createElement("div");
       row.className = "task-item";
@@ -1326,128 +1329,205 @@
   }
 
   // -------------------------------------------------------------------------
+  // Pure DOM / SVG Helpers (Zero innerHTML -> 100% Trusted Types CSP Safe)
+  // -------------------------------------------------------------------------
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  function el(tag, props = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (k === "className") node.className = v;
+      else if (k === "text") node.textContent = v;
+      else if (k === "dataset") Object.assign(node.dataset, v);
+      else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+    }
+    for (const child of children) {
+      if (child) node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return node;
+  }
+
+  function svgIcon(viewBox, size, shapes, strokeWidth = "2", filled = false) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", viewBox);
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", filled ? "currentColor" : "none");
+    if (!filled) {
+      svg.setAttribute("stroke", "currentColor");
+      svg.setAttribute("stroke-width", String(strokeWidth));
+      svg.setAttribute("stroke-linecap", "round");
+      svg.setAttribute("stroke-linejoin", "round");
+    }
+    for (const [tag, attrs] of shapes) {
+      const n = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+      svg.appendChild(n);
+    }
+    return svg;
+  }
+
+  // -------------------------------------------------------------------------
   // Mount / Unmount Dock
   // -------------------------------------------------------------------------
 
   function mountDock() {
-    if (hostEl) return;
-    hostEl = document.createElement("div");
-    hostEl.id = HOST_ID;
-    hostEl.style.cssText = "position:fixed;inset:0;z-index:2147483646;pointer-events:none;";
-    shadow = hostEl.attachShadow({ mode: "closed" });
+    if (hostEl && hostEl.isConnected) return;
+    if (hostEl && !hostEl.isConnected) unmountDock();
 
-    shadow.innerHTML = `
-      <style>${DOCK_STYLES}</style>
-      <div id="root" class="root" data-theme="${detectTheme("auto")}">
-        <div id="highlight" class="highlight"><span id="hl-tag" class="hl-tag"></span></div>
-        <div id="ghost" class="ghost"></div>
+    const newHost = document.createElement("uni-dl-dock");
+    newHost.id = HOST_ID;
+    newHost.style.cssText =
+      "position:fixed!important;top:0!important;left:0!important;width:0!important;height:0!important;overflow:visible!important;z-index:2147483647!important;display:block!important;visibility:visible!important;opacity:1!important;pointer-events:none!important;";
 
-        <div id="dock" class="dock">
-          <div id="bar" class="bar">
-            <div id="grip" class="grip" title="按住移动工具条">
-              <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" opacity="0.65">
-                <circle cx="5" cy="4" r="1.3"/><circle cx="11" cy="4" r="1.3"/>
-                <circle cx="5" cy="8" r="1.3"/><circle cx="11" cy="8" r="1.3"/>
-                <circle cx="5" cy="12" r="1.3"/><circle cx="11" cy="12" r="1.3"/>
-              </svg>
-              <span id="mode-dot" class="mode-dot" title="检测模式中..."></span>
-            </div>
+    const newShadow = newHost.attachShadow({ mode: "closed" });
+    const styleEl = document.createElement("style");
+    styleEl.textContent = DOCK_STYLES;
+    newShadow.appendChild(styleEl);
 
-            <button class="pill" data-mode="video" type="button" title="按住拖动到视频/卡片上松手下载 · 单击下载当前页">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2.5" y="5" width="19" height="14" rx="2.5"/>
-                <polygon points="10 9 15.5 12 10 15 10 9" fill="currentColor" stroke="none"/>
-              </svg>
-              <span>视频</span>
-            </button>
+    const gripSvg = svgIcon(
+      "0 0 16 16",
+      12,
+      [
+        ["circle", { cx: 5, cy: 4, r: 1.3 }],
+        ["circle", { cx: 11, cy: 4, r: 1.3 }],
+        ["circle", { cx: 5, cy: 8, r: 1.3 }],
+        ["circle", { cx: 11, cy: 8, r: 1.3 }],
+        ["circle", { cx: 5, cy: 12, r: 1.3 }],
+        ["circle", { cx: 11, cy: 12, r: 1.3 }]
+      ],
+      "0",
+      true
+    );
+    gripSvg.setAttribute("opacity", "0.65");
 
-            <button class="pill" data-mode="audio" type="button" title="按住拖动到视频/音频上提取音轨 · 单击提取当前页">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M9 18V5l12-2v13"/>
-                <circle cx="6" cy="18" r="3"/>
-                <circle cx="18" cy="16" r="3"/>
-              </svg>
-              <span>音频</span>
-            </button>
+    const videoSvg = svgIcon(
+      "0 0 24 24",
+      14,
+      [
+        ["rect", { x: 2.5, y: 5, width: 19, height: 14, rx: 2.5 }],
+        ["polygon", { points: "10 9 15.5 12 10 15 10 9", fill: "currentColor", stroke: "none" }]
+      ],
+      "2.1"
+    );
 
-            <button class="pill" data-mode="image" type="button" title="按住拖动到图片/动图/Canvas/SVG/图集上下载">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="4" width="18" height="16" rx="2.5"/>
-                <circle cx="8.5" cy="9.5" r="1.5"/>
-                <path d="M21 15.5 16 10.5 6 20"/>
-              </svg>
-              <span>泛图片</span>
-            </button>
+    const audioSvg = svgIcon(
+      "0 0 24 24",
+      14,
+      [
+        ["path", { d: "M9 18V5l12-2v13" }],
+        ["circle", { cx: 6, cy: 18, r: 3 }],
+        ["circle", { cx: 18, cy: 16, r: 3 }]
+      ],
+      "2.1"
+    );
 
-            <span class="sep"></span>
+    const imageSvg = svgIcon(
+      "0 0 24 24",
+      14,
+      [
+        ["rect", { x: 3, y: 4, width: 18, height: 16, rx: 2.5 }],
+        ["circle", { cx: 8.5, cy: 9.5, r: 1.5 }],
+        ["path", { d: "M21 15.5 16 10.5 6 20" }]
+      ],
+      "2.1"
+    );
 
-            <button id="btn-drawer" class="icon-btn" type="button" title="队列、批量粘贴与引擎切换">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M4 7h16M4 12h16M4 17h10"/>
-              </svg>
-              <span id="active-badge" class="badge-num"></span>
-            </button>
+    const drawerSvg = svgIcon("0 0 24 24", 14, [["path", { d: "M4 7h16M4 12h16M4 17h10" }]], "2");
+    const closeSvg = svgIcon("0 0 24 24", 14, [["path", { d: "M18 6 6 18M6 6l12 12" }]], "2.1");
+    const dirSvg = svgIcon(
+      "0 0 24 24",
+      14,
+      [["path", { d: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" }]],
+      "1.9"
+    );
+    const gearSvg = svgIcon(
+      "0 0 24 24",
+      14,
+      [
+        ["circle", { cx: 12, cy: 12, r: 3 }],
+        [
+          "path",
+          {
+            d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+          }
+        ]
+      ],
+      "1.9"
+    );
 
-            <button id="btn-close" class="icon-btn" type="button" title="收起（点击扩展图标或 Alt+D 重新唤起）">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
-                <path d="M18 6 6 18M6 6l12 12"/>
-              </svg>
-            </button>
-          </div>
+    const root = el("div", { id: "root", className: "root", dataset: { theme: detectTheme("auto") } }, [
+      el("div", { id: "highlight", className: "highlight" }, [el("span", { id: "hl-tag", className: "hl-tag" })]),
+      el("div", { id: "ghost", className: "ghost" }),
+      el("div", { id: "dock", className: "dock" }, [
+        el("div", { id: "bar", className: "bar" }, [
+          el("div", { id: "grip", className: "grip", title: "按住移动工具条" }, [
+            gripSvg,
+            el("span", { id: "mode-dot", className: "mode-dot", title: "检测模式中..." })
+          ]),
+          el("button", { className: "pill", type: "button", dataset: { mode: "video" }, title: "按住拖动到视频/卡片上松手下载 · 单击下载当前页" }, [
+            videoSvg,
+            el("span", { text: "视频" })
+          ]),
+          el("button", { className: "pill", type: "button", dataset: { mode: "audio" }, title: "按住拖动到视频/音频上提取音轨 · 单击提取当前页" }, [
+            audioSvg,
+            el("span", { text: "音频" })
+          ]),
+          el("button", { className: "pill", type: "button", dataset: { mode: "image" }, title: "按住拖动到图片/动图/Canvas/SVG/图集上下载" }, [
+            imageSvg,
+            el("span", { text: "泛图片" })
+          ]),
+          el("span", { className: "sep" }),
+          el("button", { id: "btn-drawer", className: "icon-btn", type: "button", title: "队列、批量粘贴与引擎切换" }, [
+            drawerSvg,
+            el("span", { id: "active-badge", className: "badge-num" })
+          ]),
+          el("button", { id: "btn-close", className: "icon-btn", type: "button", title: "收起（点击扩展图标或 Alt+Shift+D 重新唤起）" }, [
+            closeSvg
+          ])
+        ]),
+        el("div", { id: "tip", className: "tip", text: "按住「视频 / 音频 / 泛图片」拖到网页任意元素上松手即下载" }),
+        el("div", { id: "drawer", className: "drawer" }, [
+          el("div", { className: "drawer-head" }, [
+            el("span", { id: "status-chip", className: "status-chip", text: "● 检测中..." }),
+            el("div", { className: "mini-actions" }, [
+              el("button", { id: "btn-open-dir", className: "icon-btn", type: "button", title: "打开下载文件夹" }, [dirSvg]),
+              el("button", { id: "btn-open-panel", className: "icon-btn", type: "button", title: "打开完整管理面板与设置" }, [gearSvg])
+            ])
+          ]),
+          el("div", { className: "seg-bar", role: "tablist", "aria-label": "下载引擎模式" }, [
+            el("button", { className: "seg active", type: "button", dataset: { pref: "auto" }, text: "自动切换" }),
+            el("button", { className: "seg", type: "button", dataset: { pref: "standalone" }, text: "纯浏览器" }),
+            el("button", { className: "seg", type: "button", dataset: { pref: "local" }, text: "本机加速" })
+          ]),
+          el("div", { className: "batch-box" }, [
+            el("textarea", { id: "batch-text", placeholder: "批量粘贴链接或抖音/小红书/B站分享文案..." }),
+            el("div", { className: "batch-row" }, [
+              el("button", { id: "btn-batch-video", className: "btn primary", type: "button", text: "批量下载" }),
+              el("button", { id: "btn-batch-audio", className: "btn", type: "button", text: "仅音频" })
+            ])
+          ]),
+          el("div", { className: "tasks-head" }, [
+            el("span", { text: "最近任务" }),
+            el("button", { id: "btn-clear", className: "text-btn", type: "button", text: "清空已完成" })
+          ]),
+          el("div", { id: "task-list", className: "task-list" })
+        ])
+      ]),
+      el("div", { id: "toast", className: "toast" }, [
+        el("span", { id: "toast-dot", className: "toast-dot" }),
+        el("div", { className: "toast-body" }, [
+          el("div", { id: "toast-title", className: "toast-title" }),
+          el("div", { id: "toast-sub", className: "toast-sub" })
+        ])
+      ])
+    ]);
 
-          <div id="tip" class="tip">按住「视频 / 音频 / 泛图片」拖到网页任意元素上松手即下载</div>
-
-          <div id="drawer" class="drawer">
-            <div class="drawer-head">
-              <span id="status-chip" class="status-chip">● 检测中...</span>
-              <div class="mini-actions">
-                <button id="btn-open-dir" class="icon-btn" type="button" title="打开下载文件夹">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
-                  </svg>
-                </button>
-                <button id="btn-open-panel" class="icon-btn" type="button" title="打开完整管理面板与设置">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                    <circle cx="12" cy="12" r="3"/>
-                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-                  </svg>
-                </button>
-              </div>
-            </div>
-
-            <div class="seg-bar" role="tablist" aria-label="下载引擎模式">
-              <button class="seg active" data-pref="auto" type="button">自动切换</button>
-              <button class="seg" data-pref="standalone" type="button">纯浏览器</button>
-              <button class="seg" data-pref="local" type="button">本机加速</button>
-            </div>
-
-            <div class="batch-box">
-              <textarea id="batch-text" placeholder="批量粘贴链接或抖音/小红书/B站分享文案..."></textarea>
-              <div class="batch-row">
-                <button id="btn-batch-video" class="btn primary" type="button">批量下载</button>
-                <button id="btn-batch-audio" class="btn" type="button">仅音频</button>
-              </div>
-            </div>
-
-            <div class="tasks-head">
-              <span>最近任务</span>
-              <button id="btn-clear" class="text-btn" type="button">清空已完成</button>
-            </div>
-            <div id="task-list" class="task-list"></div>
-          </div>
-        </div>
-
-        <div id="toast" class="toast">
-          <span id="toast-dot" class="toast-dot"></span>
-          <div class="toast-body">
-            <div id="toast-title" class="toast-title"></div>
-            <div id="toast-sub" class="toast-sub"></div>
-          </div>
-        </div>
-      </div>
-    `;
-
-    document.documentElement.appendChild(hostEl);
+    newShadow.appendChild(root);
+    (document.documentElement || document.body).appendChild(newHost);
+    hostEl = newHost;
+    shadow = newShadow;
     applyDockPosition();
 
     // Wire draggable action buttons
@@ -1527,12 +1607,17 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === "UNIDL_TOGGLE_DOCK") {
-      if (isOpen) {
+      try {
+        if (isOpen && hostEl?.isConnected) {
+          unmountDock();
+        } else {
+          mountDock();
+        }
+        sendResponse({ ok: true, open: isOpen });
+      } catch (err) {
         unmountDock();
-      } else {
-        mountDock();
+        sendResponse({ ok: false, error: err?.message || String(err) });
       }
-      sendResponse({ ok: true, open: isOpen });
       return false;
     }
     return false;
