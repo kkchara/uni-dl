@@ -75,6 +75,13 @@ function clearStalePopup() {
   } catch {
     // Ignore
   }
+  // Wipe any stale badge or animated icon persisted across service worker restart
+  try {
+    chrome.action.setBadgeText({ text: "" }).catch?.(() => {});
+    chrome.action.setIcon({ path: STATIC_ICONS }).catch?.(() => {});
+  } catch {
+    // Ignore
+  }
 }
 clearStalePopup();
 chrome.runtime.onInstalled.addListener(() => {
@@ -309,6 +316,42 @@ function syncToolbarAnimation(modeHint = "") {
     }
   } else {
     stopIconAnimation();
+    // Always clear any lingering numeric badge when active count reaches 0
+    // unless a brief done/error flash timer is currently displaying ✓ / !.
+    if (!iconResetTimer) {
+      restoreStaticIcon();
+    }
+  }
+}
+
+async function reconcileActiveBrowserDownloads() {
+  if (!activeDownloadIds.size) return;
+  try {
+    const inProgress = await chrome.downloads.search({ state: "in_progress" });
+    const liveIds = new Set(inProgress.map((d) => d.id));
+    let changed = false;
+    for (const id of [...activeDownloadIds]) {
+      if (!liveIds.has(id)) {
+        activeDownloadIds.delete(id);
+        changed = true;
+        // Also reconcile persisted task row if onChanged fired before add()
+        const task = standaloneTasks.find((t) => t.downloadId === id && t.status === "running");
+        if (task) {
+          const [info] = await chrome.downloads.search({ id }).catch(() => []);
+          if (info?.state === "complete") {
+            updateStandaloneTask(task.id, { status: "done", progress: 100, message: "浏览器下载完成" });
+          } else if (info?.state === "interrupted") {
+            updateStandaloneTask(task.id, {
+              status: info.error === "USER_CANCELED" ? "canceled" : "failed",
+              error: info.error || "下载中断"
+            });
+          }
+        }
+      }
+    }
+    if (changed) syncToolbarAnimation();
+  } catch {
+    // Ignore
   }
 }
 
@@ -763,6 +806,28 @@ async function triggerBrowserDownload({ url, filename, referer, userAgent, blobU
     });
     activeDownloadIds.add(downloadId);
     syncToolbarAnimation("standalone");
+    // Guard against the race where a tiny cached/blob download finishes BEFORE add() ran
+    chrome.downloads.search({ id: downloadId }).then((items) => {
+      const info = items?.[0];
+      if (!info || info.state !== "in_progress") {
+        const removed = activeDownloadIds.delete(downloadId);
+        if (taskId && info?.state === "complete") {
+          updateStandaloneTask(taskId, { downloadId, status: "done", progress: 100, message: "浏览器下载完成" });
+        } else if (taskId && info?.state === "interrupted") {
+          updateStandaloneTask(taskId, {
+            downloadId,
+            status: info.error === "USER_CANCELED" ? "canceled" : "failed",
+            error: info.error || "下载中断"
+          });
+        }
+        if (removed) {
+          syncToolbarAnimation();
+          if (getTotalActiveDownloads() === 0 && info?.state === "complete") {
+            flashToolbarOutcome(true);
+          }
+        }
+      }
+    }).catch(() => {});
     if (blobUrl) activeBlobUrls.set(downloadId, blobUrl);
     if (ruleId) {
       dnrCleanupByDownload.set(downloadId, ruleId);
@@ -1341,6 +1406,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       let localTasks = [];
       let activeCount = 0;
 
+      await reconcileActiveBrowserDownloads();
       if (localReady) {
         try {
           const r = await fetch(`${settings.endpoint}/api/tasks`, { headers: buildLocalHeaders(settings) });
@@ -1356,11 +1422,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (activeCount > 0) {
               syncToolbarAnimation("boost");
               startLocalTaskWatcher();
+            } else {
+              syncToolbarAnimation();
             }
           }
         } catch {
           // Ignore transient poll failure
         }
+      } else {
+        localDaemonActiveCount = 0;
+        syncToolbarAnimation();
       }
 
       const extActive = standaloneTasks.filter((t) => t.status === "running").length;
