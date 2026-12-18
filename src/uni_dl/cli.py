@@ -17,14 +17,14 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from . import APP_NAME, __version__, autostart, router
+from . import APP_NAME, __version__, autostart, router, updater
 from .config import CONFIG_FILE, LOG_FILE, Config, load_config, save_config, set_config_value
 from .engines.base import DownloadRequest, DownloadResult, find_ffmpeg, find_js_runtime
 from .queue_mgr import QueueManager
 from .server import create_server
 from .urls import extract_urls, load_urls_from_file, read_clipboard
 
-SUBCOMMANDS = {"clip", "serve", "autostart", "ext", "doctor", "config", "token", "probe"}
+SUBCOMMANDS = {"clip", "serve", "autostart", "ext", "doctor", "config", "token", "probe", "update"}
 console = Console()
 
 
@@ -49,6 +49,7 @@ def _make_download_parser(prog: str = "udl") -> argparse.ArgumentParser:
             "  udl autostart enable / disable / status                   配置开机静默自启动并查看服务内存占用\n"
             "  udl ext --open                                            定位并打开配套 Chrome/Edge 插件目录\n"
             "  udl doctor                                                检查依赖与环境健康度\n"
+            "  udl update [--check|--deps|--self|--system]               一键检查或升级 uni-dl 与依赖开源引擎\n"
             "  udl token                                                 查看插件连接所需的 API 地址与 Token\n"
             "  udl config show / set download_dir D:\\Downloads           查看或修改默认配置\n"
         ),
@@ -561,6 +562,103 @@ def _cmd_token(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_update(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="udl update",
+        description="一键检查并更新 uni-dl 以及依赖的上游开源引擎（yt-dlp / gallery-dl / curl-cffi / rich）",
+    )
+    p.add_argument("--check", action="store_true", help="仅检查是否有新版本，不执行安装")
+    p.add_argument("--deps", action="store_true", help="仅升级依赖开源引擎（yt-dlp / gallery-dl / curl-cffi / rich）")
+    p.add_argument("--self", dest="only_self", action="store_true", help="仅更新 uni-dl 本体")
+    p.add_argument("--system", action="store_true", help="同时升级系统工具（FFmpeg / Node.js / Deno）")
+    p.add_argument("--no-restart", action="store_true", help="更新后不自动重启正在运行的后台守护进程")
+    args = p.parse_args(argv)
+
+    if args.check:
+        console.print("[cyan]正在检查 PyPI 与 GitHub 最新版本...[/cyan]")
+        rows = updater.check_updates()
+        table = Table(title="uni-dl 版本检查")
+        table.add_column("组件", style="cyan")
+        table.add_column("当前版本")
+        table.add_column("最新版本")
+        table.add_column("状态")
+        outdated = 0
+        for r in rows:
+            if r["error"]:
+                st = f"[yellow]检查失败 ({r['error'][:40]})[/yellow]"
+            elif r["outdated"]:
+                outdated += 1
+                st = "[bold green]有新版本可更新[/bold green]"
+            else:
+                st = "[dim]已是最新[/dim]"
+            table.add_row(r["name"], r["current"] or "-", r["latest"] or "-", st)
+        console.print(table)
+        if outdated:
+            console.print(f"[green]发现 {outdated} 个组件可更新，运行 `udl update` 即可一键升级。[/green]")
+        return 0
+
+    do_self = not args.deps
+    do_deps = not args.only_self
+    if args.deps and args.only_self:
+        do_self = True
+        do_deps = True
+
+    cfg = load_config()
+    was_running = autostart.daemon_status(cfg)["running"]
+    all_results: list[updater.UpdateStepResult] = []
+    ext_updated = False
+    ext_dir = ""
+
+    if do_deps:
+        console.print("[cyan]正在升级依赖开源引擎 (yt-dlp / gallery-dl / curl-cffi / rich)...[/cyan]")
+        all_results.extend(updater.upgrade_python_deps())
+
+    if do_self:
+        console.print("[cyan]正在更新 uni-dl 本体...[/cyan]")
+        if was_running and not args.no_restart and sys.platform == "win32" and updater.find_editable_repo_root() is None:
+            autostart.stop_background_daemon(cfg)
+        self_res, ext_updated, ext_dir = updater.upgrade_self()
+        all_results.append(self_res)
+
+    if args.system:
+        console.print("[cyan]正在尝试升级系统工具 (FFmpeg / Node.js / Deno)...[/cyan]")
+        all_results.extend(updater.upgrade_system_tools())
+
+    table = Table(title="uni-dl 更新结果")
+    table.add_column("组件", style="cyan")
+    table.add_column("变更")
+    table.add_column("状态 / 说明", overflow="fold")
+    has_err = False
+    for r in all_results:
+        diff = f"{r.before} → {r.after}" if r.before and r.after and r.before != r.after else (r.after or r.before or "-")
+        status_txt = f"[green]{r.message}[/green]" if r.ok else f"[red]失败：{r.message}[/red]"
+        if not r.ok:
+            has_err = True
+        table.add_row(r.name, diff, status_txt)
+    console.print(table)
+
+    if was_running and not args.no_restart:
+        console.print("[cyan]正在重启后台守护进程以加载新版本...[/cyan]")
+        autostart.stop_background_daemon(cfg)
+        st = autostart.start_background_daemon(cfg)
+        if st["running"]:
+            console.print(f"[green]后台服务已重启就绪 (PID {st['pid']})。[/green]")
+        else:
+            console.print("[yellow]后台服务未能自动拉起，请手动执行 `udl serve --bg`。[/yellow]")
+
+    if ext_updated and ext_dir:
+        console.print(
+            f"[green]检测到浏览器扩展目录已更新：[/green][cyan]{ext_dir}[/cyan]\n"
+            "请在 `chrome://extensions` 或 `edge://extensions` 点击 **uni-dl** 卡片上的刷新按钮生效。"
+        )
+    elif do_self:
+        console.print(
+            f"[dim]提示：若使用 Release 压缩包安装的浏览器扩展，可前往 https://github.com/{updater.REPO_SLUG}/releases 下载最新 zip 更新。[/dim]"
+        )
+
+    return 1 if has_err else 0
+
+
 def _cmd_config(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="udl config", description="查看或修改 ~/.uni-dl/config.json 配置")
     sub = p.add_subparsers(dest="action")
@@ -615,6 +713,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_ext(rest)
         if sub == "doctor":
             return _cmd_doctor(rest)
+        if sub == "update":
+            return _cmd_update(rest)
         if sub == "config":
             return _cmd_config(rest)
         if sub == "token":

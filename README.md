@@ -76,10 +76,15 @@ udl -f urls.txt -j 4
 cat urls.txt | udl
 udl clip
 
-# 4. 预览路由方案、服务控制与环境体检
+# 4. 预览路由方案、服务控制、环境体检与一键更新
 udl probe "https://x.com/user/status/123" "https://v.douyin.com/abc/"
 udl serve --bg | --status | --stop
 udl doctor
+udl update              # 一键同步 uni-dl 本体 + yt-dlp/gallery-dl/curl-cffi/rich（自动重启守护进程）
+udl update --check      # 仅检查当前 vs PyPI / GitHub 最新版本
+udl update --deps       # 仅快速升级依赖开源引擎（推荐 YouTube/X 解析失效时执行）
+udl update --self       # 仅更新 uni-dl 本体
+udl update --system     # 顺便通过 winget/brew 升级 FFmpeg / Node.js / Deno
 udl config show
 ```
 
