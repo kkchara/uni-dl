@@ -384,3 +384,28 @@ textarea { resize: vertical; min-height: 76px; }
   border-radius: 4px;
   color: var(--ink-secondary);
 }
+
+.dir-card { display: flex; flex-direction: column; gap: 10px; }
+.dir-grid { display: flex; flex-direction: column; gap: 8px; }
+.dir-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dir-row .pill-chip {
+  min-width: 54px;
+  text-align: center;
+  padding: 3px 6px;
+  margin: 0;
+  flex-shrink: 0;
+}
+.dir-row input[type="text"] { flex: 1; min-width: 0; }
+.dir-row .btn { flex-shrink: 0; }
+.dir-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}

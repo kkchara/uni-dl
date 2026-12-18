@@ -68,6 +68,9 @@ def _write_temp_config(req: DownloadRequest, out_dir: Path) -> Path:
             "tenor": {
                 "format": ["gif", "mp4", "webm", "webp"] if req.as_gif else ["mp4", "gif", "webm", "webp"],
             },
+            "giphy": {
+                "format": ["gif", "mp4", "webp"] if req.as_gif else ["mp4", "gif", "webp"],
+            },
             "pixiv": {
                 "ugoira": True,
                 "postprocessors": postprocessors,
@@ -159,7 +162,9 @@ def run(
         if cancel and cancel.is_set():
             return DownloadResult(ok=False, url=req.url, engine="gallery", error="Download cancelled")
 
-        files = stdout_files or diff_new_files(before, out_dir)
+        # Merge stdout-reported paths and filesystem diff so embedded yt-dlp outputs
+        # (such as Twitter GIF MP4s alongside static images) are never missed by post-processors.
+        files = list(dict.fromkeys([*stdout_files, *diff_new_files(before, out_dir)]))
         if rc == 0 and files:
             try:
                 files = maybe_extract_audio(files, req)

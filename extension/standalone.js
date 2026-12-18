@@ -544,7 +544,7 @@ export async function extractTwitterStandalone(url, mode, sniffedStreams) {
                 imgs.push({ url: orig, ext: guessExtFromUrl(orig, "jpg"), kind: "image" });
               } else if (item.type === "animated_gif") {
                 const mp4 = (item.video_info?.variants || []).find((v) => v.content_type === "video/mp4" && isHttpUrl(v.url));
-                if (mp4) imgs.push({ url: mp4.url, ext: "mp4", kind: "video" });
+                if (mp4) imgs.push({ url: mp4.url, ext: "gif", kind: "video", convertToGif: true });
               }
             }
             if (imgs.length) return { title, platform: "twitter", items: imgs };
@@ -576,10 +576,11 @@ export async function extractTwitterStandalone(url, mode, sniffedStreams) {
   const twStreams = (sniffedStreams || []).filter((s) => /video\.twimg\.com/i.test(s.url));
   const mp4 = twStreams.find((s) => s.kind === "video" && /\.mp4/i.test(s.url));
   if (mp4) {
+    const asGif = mode === "image";
     return {
       title: sanitizeFilename(`x_${tweetId || "video"}`, 64, "x_video"),
       platform: "twitter",
-      items: [{ url: mp4.url, ext: "mp4", kind: "video", extractAudio: mode === "audio" }]
+      items: [{ url: mp4.url, ext: asGif ? "gif" : "mp4", kind: "video", extractAudio: mode === "audio", convertToGif: asGif }]
     };
   }
   const hls = twStreams.find((s) => s.kind === "hls");
@@ -664,10 +665,11 @@ export async function extractGenericStandalone(url, mode, sniffedStreams, pageTi
 
   // 1. Direct media URL check
   if (/\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(url)) {
+    const asGif = mode === "image";
     return {
       title,
       platform: "direct",
-      items: [{ url, ext: guessExtFromUrl(url, "mp4"), kind: "video", extractAudio: mode === "audio" }]
+      items: [{ url, ext: asGif ? "gif" : guessExtFromUrl(url, "mp4"), kind: "video", extractAudio: mode === "audio", convertToGif: asGif }]
     };
   }
   if (/\.(mp3|m4a|aac|ogg|opus|flac|wav)(?:[?#]|$)/i.test(url)) {

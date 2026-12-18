@@ -298,43 +298,171 @@
     return { stack: filtered, doc: document, loc: location, ox: 0, oy: 0, iframeEl: null };
   }
 
-  function inspectImageTarget(stack, doc, loc, ox, oy) {
+  function pointInRect(r, x, y, pad = 4) {
+    return r && r.width > 0 && r.height > 0 && x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad;
+  }
+
+  function deriveDirectGifVideoUrl(videoEl, baseHref) {
+    const direct = directMediaSrc(videoEl, baseHref);
+    if (direct) return direct;
+    // X / Twitter GIF players with preload="none" often expose poster tweet_video_thumb/<ID>.jpg before src loads
+    const poster = videoEl.poster || videoEl.getAttribute("poster") || "";
+    const m = poster.match(/pbs\.twimg\.com\/tweet_video_thumb\/([A-Za-z0-9_-]+)/i);
+    if (m) return `https://video.twimg.com/tweet_video/${m[1]}.mp4`;
+    return "";
+  }
+
+  function buildSingleImageResult(imgEl, ox, oy, baseHref, prefix = "单图") {
+    const r = getRectWithOffset(imgEl, ox, oy);
+    const w = imgEl.naturalWidth || Math.round(r.width);
+    const h = imgEl.naturalHeight || Math.round(r.height);
+    const rawSrc = imgEl.currentSrc || imgEl.src || "";
+    if (/^data:image\//i.test(rawSrc)) {
+      return {
+        rect: r,
+        badge: `内嵌图片 ${w}×${h}`,
+        payload: { mode: "image", targetKind: "data-url", dataUrl: rawSrc, pageUrl: baseHref, title: imgEl.alt || document.title }
+      };
+    }
+    const httpUrl = bestFromSrcset(imgEl.srcset, baseHref) || toAbsHttp(rawSrc, baseHref);
+    if (httpUrl) {
+      const ext = (httpUrl.match(/\.(jpg|jpeg|png|webp|gif|avif|svg)(?:[?#&!]|$)/i)?.[1] || "IMG").toUpperCase();
+      return {
+        rect: r,
+        badge: `${prefix} · ${ext} · ${w}×${h}`,
+        payload: { mode: "image", targetKind: "direct-image", url: httpUrl, pageUrl: baseHref, title: imgEl.alt || document.title }
+      };
+    }
+    if (/^blob:/i.test(rawSrc)) {
+      return {
+        rect: r,
+        badge: `Blob 图片 ${w}×${h}`,
+        elRef: imgEl,
+        lazyCapture: "img-blob",
+        payload: { mode: "image", targetKind: "canvas", pageUrl: baseHref, title: imgEl.alt || document.title }
+      };
+    }
+    return null;
+  }
+
+  function buildSingleGifVideoResult(videoEl, doc, loc, ox, oy, baseHref) {
+    const r = getRectWithOffset(videoEl, ox, oy);
+    // CRITICAL: prefer the direct single video/GIF URL (e.g. video.twimg.com/tweet_video/xxx.mp4)
+    // BEFORE falling back to the whole post permalink, so dropping on 1 GIF never downloads the whole gallery!
+    const direct = deriveDirectGifVideoUrl(videoEl, baseHref);
+    if (direct) {
+      return {
+        rect: r,
+        badge: "单个动图 → GIF",
+        payload: {
+          mode: "image",
+          targetKind: "gif-video",
+          isGifHint: true,
+          isSingleDirect: true,
+          url: direct,
+          pageUrl: baseHref,
+          title: document.title
+        }
+      };
+    }
+    const card = resolveSocialCard(videoEl, doc, loc);
+    const targetUrl = card?.url || baseHref;
+    return {
+      rect: r,
+      badge: "动图视频 → GIF",
+      payload: {
+        mode: "image",
+        targetKind: "gif-video",
+        isGifHint: true,
+        url: targetUrl,
+        pageUrl: baseHref,
+        title: document.title
+      }
+    };
+  }
+
+  function findPointHitMediaInside(root, x, y, ox, oy, doc, loc, baseHref) {
+    if (!root || !root.querySelectorAll) return null;
+    // Prefer <video> / <img> whose visual box directly contains the pointer (pierces multi-layer Twitter/Weibo/IG/XHS shields!)
+    const videos = Array.from(root.querySelectorAll("video"));
+    for (const v of videos) {
+      const r = getRectWithOffset(v, ox, oy);
+      if (r.width >= 36 && r.height >= 36 && pointInRect(r, x, y, 6)) {
+        return buildSingleGifVideoResult(v, doc, loc, ox, oy, baseHref);
+      }
+    }
+    const imgs = Array.from(root.querySelectorAll("img"));
+    for (const im of imgs) {
+      const r = getRectWithOffset(im, ox, oy);
+      if (r.width >= 36 && r.height >= 36 && pointInRect(r, x, y, 4)) {
+        const res = buildSingleImageResult(im, ox, oy, baseHref, "单图");
+        if (res) return res;
+      }
+    }
+    return null;
+  }
+
+  function inspectImageTarget(stack, doc, loc, ox, oy, x, y) {
     const baseHref = loc.href;
     const start = stack[0] || null;
 
-    // 1. Direct <img>, <picture>, <canvas>, inline <svg>, or CSS background under cursor (pierces transparent overlays!)
+    // 0. Known single-item media slots (X/Twitter tweetPhoto & videoPlayer, Weibo grid cell, IG shield, XHS/Douyin slide, Tenor/Giphy/Imgur)
+    if (start && start.closest) {
+      const videoSlot = start.closest(
+        '[data-testid="videoPlayer"], [data-testid="videoComponent"], [data-testid="gifPlayer"], .xgplayer, .Gif, .giphy-gif'
+      );
+      if (videoSlot) {
+        const v = videoSlot.querySelector("video");
+        if (v) return buildSingleGifVideoResult(v, doc, loc, ox, oy, baseHref);
+      }
+      const photoSlot = start.closest(
+        '[data-testid="tweetPhoto"], a[href*="/photo/"], .woo-picture-main, .pic-item, .picture-item, .swiper-slide, .img-container, ._aagv, .PostContent-imageWrapper'
+      );
+      if (photoSlot) {
+        const hit = findPointHitMediaInside(photoSlot, x, y, ox, oy, doc, loc, baseHref);
+        if (hit) return hit;
+        const singleImg = photoSlot.querySelector("img");
+        if (singleImg) {
+          const res = buildSingleImageResult(singleImg, ox, oy, baseHref, "单图");
+          if (res) return res;
+        }
+        // X/Twitter photo slots also place background-image on an inner div
+        for (const d of photoSlot.querySelectorAll("div[style*='background-image']")) {
+          const bg = extractBgImageUrl(d, baseHref);
+          if (bg) {
+            return {
+              rect: getRectWithOffset(photoSlot, ox, oy),
+              badge: "单图 · 原图",
+              payload: { mode: "image", targetKind: "direct-image", url: bg, pageUrl: baseHref, title: document.title }
+            };
+          }
+        }
+      }
+      // Instagram transparent sibling overlay (_aagw sits next to _aagv > img)
+      if (start.classList && start.classList.contains("_aagw") && start.parentElement) {
+        const igImg = start.parentElement.querySelector("img");
+        if (igImg) {
+          const res = buildSingleImageResult(igImg, ox, oy, baseHref, "单图");
+          if (res) return res;
+        }
+      }
+    }
+
+    // 1. Direct media hits in hit stack (skip tiny overlay UI <svg> icons if a real video/image sits underneath)
+    const hasUnderlyingMedia = stack.some(
+      (e) =>
+        e &&
+        e.nodeType === 1 &&
+        (e.tagName === "VIDEO" ||
+          (e.tagName === "IMG" && (e.naturalWidth || e.getBoundingClientRect().width) >= 48))
+    );
+
     for (const el of stack) {
       if (!el || el.nodeType !== 1 || el.tagName === "HTML" || el.tagName === "BODY") continue;
 
       if (el.tagName === "IMG") {
-        const w = el.naturalWidth || Math.round(el.getBoundingClientRect().width);
-        const h = el.naturalHeight || Math.round(el.getBoundingClientRect().height);
-        const rawSrc = el.currentSrc || el.src || "";
-        if (/^data:image\//i.test(rawSrc)) {
-          return {
-            rect: getRectWithOffset(el, ox, oy),
-            badge: `内嵌图片 ${w}×${h}`,
-            payload: { mode: "image", targetKind: "data-url", dataUrl: rawSrc, pageUrl: baseHref, title: document.title }
-          };
-        }
-        const httpUrl = bestFromSrcset(el.srcset, baseHref) || toAbsHttp(rawSrc, baseHref);
-        if (httpUrl) {
-          const ext = (httpUrl.match(/\.(jpg|jpeg|png|webp|gif|avif|svg)(?:[?#&!]|$)/i)?.[1] || "IMG").toUpperCase();
-          return {
-            rect: getRectWithOffset(el, ox, oy),
-            badge: `${ext} · ${w}×${h}`,
-            payload: { mode: "image", targetKind: "direct-image", url: httpUrl, pageUrl: baseHref, title: el.alt || document.title }
-          };
-        }
-        if (/^blob:/i.test(rawSrc)) {
-          return {
-            rect: getRectWithOffset(el, ox, oy),
-            badge: `Blob 图片 ${w}×${h}`,
-            elRef: el,
-            lazyCapture: "img-blob",
-            payload: { mode: "image", targetKind: "canvas", pageUrl: baseHref, title: el.alt || document.title }
-          };
-        }
+        const res = buildSingleImageResult(el, ox, oy, baseHref, "单图");
+        if (res) return res;
       }
 
       if (el.tagName === "PICTURE") {
@@ -348,10 +476,14 @@
         if (u) {
           return {
             rect: getRectWithOffset(img || el, ox, oy),
-            badge: "高清 Picture 原图",
+            badge: "单图 · Picture 原图",
             payload: { mode: "image", targetKind: "direct-image", url: u, pageUrl: baseHref, title: img?.alt || document.title }
           };
         }
+      }
+
+      if (el.tagName === "VIDEO") {
+        return buildSingleGifVideoResult(el, doc, loc, ox, oy, baseHref);
       }
 
       if (el.tagName === "CANVAS") {
@@ -370,6 +502,8 @@
       if (el.tagName.toLowerCase() === "svg" || (el.closest && el.closest("svg"))) {
         const svg = el.tagName.toLowerCase() === "svg" ? el : el.closest("svg");
         const r = svg.getBoundingClientRect();
+        // Do not intercept tiny play/GIF/button SVG overlays sitting above a real image or GIF video
+        if (hasUnderlyingMedia && r.width <= 48 && r.height <= 48) continue;
         if (r.width >= 16 && r.height >= 16) {
           return {
             rect: getRectWithOffset(svg, ox, oy),
@@ -381,38 +515,11 @@
         }
       }
 
-      // Check immediate child image when a transparent overlay div wraps an <img>
+      // Check immediate child image or descendant media strictly containing pointer (x, y)
       const childImg = el.querySelector && el.querySelector(":scope > img, :scope > picture > img");
       if (childImg) {
-        const u = bestFromSrcset(childImg.srcset, baseHref) || toAbsHttp(childImg.currentSrc || childImg.src, baseHref);
-        if (u) {
-          const w = childImg.naturalWidth || Math.round(childImg.getBoundingClientRect().width);
-          const h = childImg.naturalHeight || Math.round(childImg.getBoundingClientRect().height);
-          return {
-            rect: getRectWithOffset(childImg, ox, oy),
-            badge: `穿透原图 · ${w}×${h}`,
-            payload: { mode: "image", targetKind: "direct-image", url: u, pageUrl: baseHref, title: childImg.alt || document.title }
-          };
-        }
-      }
-
-      // Looping/muted GIF-style <video> (Tenor / Giphy / Imgur / X GIF)
-      if (el.tagName === "VIDEO") {
-        const card = resolveSocialCard(el, doc, loc);
-        const direct = directMediaSrc(el, baseHref);
-        const targetUrl = card?.url || (isSinglePostPage(baseHref) ? baseHref : direct || baseHref);
-        return {
-          rect: getRectWithOffset(el, ox, oy),
-          badge: "动图视频 → GIF / 动图",
-          payload: {
-            mode: "image",
-            targetKind: "gif-video",
-            isGifHint: true,
-            url: targetUrl,
-            pageUrl: baseHref,
-            title: document.title
-          }
-        };
+        const res = buildSingleImageResult(childImg, ox, oy, baseHref, "单图");
+        if (res) return res;
       }
 
       // CSS background-image
@@ -421,7 +528,7 @@
         const isData = /^data:image\//i.test(bg);
         return {
           rect: getRectWithOffset(el, ox, oy),
-          badge: "CSS 背景图",
+          badge: "单图 · CSS 背景图",
           payload: isData
             ? { mode: "image", targetKind: "data-url", dataUrl: bg, pageUrl: baseHref, title: document.title }
             : { mode: "image", targetKind: "direct-image", url: bg, pageUrl: baseHref, title: document.title }
@@ -429,13 +536,27 @@
       }
     }
 
-    // 2. Social media multi-image card / gallery permalink
+    // 1b. Deep point-in-rect piercing inside nearest card/wrapper (catches nested sibling shields over a specific photo/GIF)
+    if (start && start.closest) {
+      const scope = start.closest("article, figure, li, section") || start.parentElement;
+      const pointHit = findPointHitMediaInside(scope, x, y, ox, oy, doc, loc, baseHref);
+      if (pointHit) return pointHit;
+    }
+
+    // 2. Social media whole post card / gallery permalink (dropped on post text/header/blank area -> full gallery + convert GIFs to .gif!)
     const card = resolveSocialCard(start, doc, loc);
     if (card) {
       return {
         rect: getRectWithOffset(card.el || start, ox, oy),
-        badge: `${card.tag} · 图集`,
-        payload: { mode: "image", targetKind: "permalink", url: card.url, pageUrl: baseHref, title: document.title }
+        badge: `${card.tag} · 整组图集/动图`,
+        payload: {
+          mode: "image",
+          targetKind: "permalink",
+          isGifHint: true,
+          url: card.url,
+          pageUrl: baseHref,
+          title: document.title
+        }
       };
     }
 
@@ -462,7 +583,7 @@
         if (uniqueUrls.length === 1) {
           return {
             rect: getRectWithOffset(imgs[0].el, ox, oy),
-            badge: `原图 · ${Math.round(imgs[0].w)}×${Math.round(imgs[0].h)}`,
+            badge: `单图 · ${Math.round(imgs[0].w)}×${Math.round(imgs[0].h)}`,
             payload: { mode: "image", targetKind: "direct-image", url: uniqueUrls[0], pageUrl: baseHref, title: document.title }
           };
         }
@@ -472,8 +593,8 @@
     // 4. Fallback: current page images / gallery
     return {
       rect: start ? getRectWithOffset(start, ox, oy) : { left: 0, top: 0, width: 0, height: 0 },
-      badge: "当前页图集 / 主图",
-      payload: { mode: "image", targetKind: "page", url: baseHref, pageUrl: baseHref, title: document.title }
+      badge: "当前页图集 / 动图",
+      payload: { mode: "image", targetKind: "page", isGifHint: true, url: baseHref, pageUrl: baseHref, title: document.title }
     };
   }
 
@@ -578,7 +699,7 @@
   function resolveTargetAtPoint(x, y, mode) {
     const { stack, doc, loc, ox, oy } = collectHitStack(x, y);
     if (!stack.length) return null;
-    if (mode === "image") return inspectImageTarget(stack, doc, loc, ox, oy);
+    if (mode === "image") return inspectImageTarget(stack, doc, loc, ox, oy, x, y);
     return inspectVideoOrAudioTarget(stack, doc, loc, ox, oy, mode);
   }
 

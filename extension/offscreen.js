@@ -2,6 +2,7 @@
  * and unencrypted HLS (.m3u8) segment merging. Created only when needed and closed
  * automatically after idle timeout so resident memory stays 0 MB.
  */
+import { encodeGif } from "./gif_encoder.js";
 import { extractAudioFromMp4 } from "./mp4_audio.js";
 
 const MAX_BYTES = 260 * 1024 * 1024; // 260 MiB safety cap in browser RAM
@@ -158,6 +159,80 @@ async function handleMergeHls(msg) {
   };
 }
 
+async function handleConvertToGif(msg) {
+  const buf = await fetchBuffer(msg.url);
+  const srcBlobUrl = URL.createObjectURL(new Blob([buf], { type: "video/mp4" }));
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "auto";
+  video.src = srcBlobUrl;
+
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("加载动图视频超时")), 15000);
+      video.onloadeddata = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      video.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error("浏览器无法解码该视频流为 GIF"));
+      };
+    });
+
+    const duration = Number.isFinite(video.duration) && video.duration > 0 ? Math.min(video.duration, 18) : 3;
+    const maxW = Math.min(480, video.videoWidth || 480);
+    const scale = video.videoWidth > 0 ? maxW / video.videoWidth : 1;
+    const width = Math.max(16, Math.round((video.videoWidth || 320) * scale));
+    const height = Math.max(16, Math.round((video.videoHeight || 240) * scale));
+
+    const fps = duration > 8 ? 10 : 12;
+    const frameCount = Math.max(2, Math.min(160, Math.round(duration * fps)));
+    const delayCs = Math.round(100 / fps);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const frames = [];
+
+    for (let i = 0; i < frameCount; i++) {
+      const t = Math.min(Math.max(0, duration - 0.03), (i / frameCount) * duration);
+      await new Promise((resolve) => {
+        const done = () => {
+          video.onseeked = null;
+          resolve();
+        };
+        if (Math.abs(video.currentTime - t) < 0.005) {
+          resolve();
+          return;
+        }
+        video.onseeked = done;
+        video.currentTime = t;
+      });
+      ctx.drawImage(video, 0, 0, width, height);
+      frames.push(ctx.getImageData(0, 0, width, height).data);
+    }
+
+    const gifBytes = encodeGif({ width, height, frames, delayCs });
+    const blobUrl = URL.createObjectURL(new Blob([gifBytes], { type: "image/gif" }));
+    activeUrls.add(blobUrl);
+    return {
+      ok: true,
+      blobUrl,
+      ext: "gif",
+      size: gifBytes.byteLength,
+      width,
+      height,
+      frameCount: frames.length
+    };
+  } finally {
+    video.src = "";
+    URL.revokeObjectURL(srcBlobUrl);
+  }
+}
+
 async function handleCreateBlob(msg) {
   if (msg.dataUrl) {
     const r = await fetch(msg.dataUrl);
@@ -198,6 +273,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   const run = async () => {
     if (msg.action === "extractAudio") return handleExtractAudio(msg);
+    if (msg.action === "convertToGif") return handleConvertToGif(msg);
     if (msg.action === "mergeHls") return handleMergeHls(msg);
     if (msg.action === "createBlob") return handleCreateBlob(msg);
     throw new Error(`Unknown offscreen action: ${msg.action}`);

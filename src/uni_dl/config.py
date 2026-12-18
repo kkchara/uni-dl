@@ -28,6 +28,9 @@ def default_download_dir() -> str:
 @dataclass
 class Config:
     download_dir: str = field(default_factory=default_download_dir)
+    video_dir: str = ""
+    audio_dir: str = ""
+    image_dir: str = ""
     host: str = "127.0.0.1"
     port: int = 17890
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
@@ -49,6 +52,19 @@ class Config:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         TEMP_COOKIE_DIR.mkdir(parents=True, exist_ok=True)
         Path(self.download_dir).mkdir(parents=True, exist_ok=True)
+
+    def resolve_output_dir(self, category: str = "", override: str = "") -> str:
+        """Resolve effective output folder by media category (video | audio | image)."""
+        if override and override.strip():
+            return override.strip()
+        cat = (category or "").strip().lower()
+        if cat == "video" and self.video_dir.strip():
+            return self.video_dir.strip()
+        if cat == "audio" and self.audio_dir.strip():
+            return self.audio_dir.strip()
+        if cat == "image" and self.image_dir.strip():
+            return self.image_dir.strip()
+        return self.download_dir
 
     def effective_proxy(self, override: str = "") -> str:
         if override:

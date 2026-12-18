@@ -59,6 +59,61 @@
       </div>
     </section>
 
+    <section class="surface dir-card" id="dir-card">
+      <div class="card-head">
+        <span class="section-label inline">默认下载位置（视频 / 音频 / 泛图片）</span>
+        <span id="dir-mode-hint" class="hint-text">检测中...</span>
+      </div>
+
+      <!-- Local Boost Absolute Directories -->
+      <div id="local-dirs-box" class="dir-grid hidden">
+        <div class="dir-row">
+          <span class="pill-chip video">视频</span>
+          <input id="dir-local-video" type="text" placeholder="留空则使用默认总目录" spellcheck="false" />
+          <button type="button" class="btn secondary sm" data-pick="video">选择...</button>
+          <button type="button" class="btn secondary sm" data-open="video">打开</button>
+        </div>
+        <div class="dir-row">
+          <span class="pill-chip audio">音频</span>
+          <input id="dir-local-audio" type="text" placeholder="留空则使用默认总目录" spellcheck="false" />
+          <button type="button" class="btn secondary sm" data-pick="audio">选择...</button>
+          <button type="button" class="btn secondary sm" data-open="audio">打开</button>
+        </div>
+        <div class="dir-row">
+          <span class="pill-chip image">泛图片</span>
+          <input id="dir-local-image" type="text" placeholder="留空则使用默认总目录" spellcheck="false" />
+          <button type="button" class="btn secondary sm" data-pick="image">选择...</button>
+          <button type="button" class="btn secondary sm" data-open="image">打开</button>
+        </div>
+        <div class="dir-footer">
+          <span id="dir-default-root" class="hint-text">默认总目录：-</span>
+          <button id="btn-save-local-dirs" class="btn primary sm" type="button">保存下载位置</button>
+        </div>
+      </div>
+
+      <!-- Standalone Relative Subfolders inside Chrome Downloads -->
+      <div id="standalone-dirs-box" class="dir-grid hidden">
+        <div class="dir-row">
+          <span class="pill-chip video">视频</span>
+          <input id="dir-ext-video" type="text" placeholder="uni-dl/video" spellcheck="false" />
+        </div>
+        <div class="dir-row">
+          <span class="pill-chip audio">音频</span>
+          <input id="dir-ext-audio" type="text" placeholder="uni-dl/audio" spellcheck="false" />
+        </div>
+        <div class="dir-row">
+          <span class="pill-chip image">泛图片</span>
+          <input id="dir-ext-image" type="text" placeholder="uni-dl/image" spellcheck="false" />
+        </div>
+        <div class="dir-footer">
+          <span class="hint-text">纯浏览器模式保存到浏览器默认「下载」目录下的相对子文件夹；启动本机 <code>udl</code> 后可任选硬盘绝对路径</span>
+          <button id="btn-save-ext-dirs" class="btn primary sm" type="button">保存子目录</button>
+        </div>
+      </div>
+
+      <div id="dir-feedback" class="feedback hidden"></div>
+    </section>
+
     <section class="surface batch-card">
       <div class="card-head">
         <span class="section-label inline">批量链接 / 分享文案下载</span>

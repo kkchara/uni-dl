@@ -93,15 +93,28 @@ def _split_cookie_arg(raw: str, cfg: Config) -> tuple[str, str]:
     return "", val
 
 
+def _infer_cli_category(url: str, audio_only: bool, as_gif: bool) -> str:
+    if audio_only:
+        return "audio"
+    if as_gif:
+        return "image"
+    low = url.lower().split("?", 1)[0].split("#", 1)[0]
+    if low.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".bmp", ".svg")):
+        return "image"
+    if low.endswith((".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac")):
+        return "audio"
+    return "video"
+
+
 def _build_requests(urls: list[str], args: argparse.Namespace, cfg: Config) -> list[DownloadRequest]:
-    out_dir = args.out.strip() or cfg.download_dir
+    override_dir = args.out.strip()
     quality = args.quality.strip() or cfg.quality
     proxy = cfg.effective_proxy(args.proxy)
     cookies_file, cookies_browser = _split_cookie_arg(args.cookies, cfg)
     return [
         DownloadRequest(
             url=u,
-            output_dir=out_dir,
+            output_dir=cfg.resolve_output_dir(_infer_cli_category(u, bool(args.audio), bool(args.gif)), override_dir),
             engine=args.engine,
             quality=quality,
             audio_only=bool(args.audio),

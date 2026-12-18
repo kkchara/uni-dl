@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -16,8 +18,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from . import APP_NAME, __version__, router
-from .config import Config
-from .engines.base import DownloadRequest
+from .config import CONFIG_FILE, Config, save_config
+from .engines.base import NO_WINDOW_FLAGS, DownloadRequest, sanitize_filename, unique_path
 from .queue_mgr import QueueManager
 from .router import VALID_ENGINES
 from .urls import extract_urls
@@ -32,7 +34,7 @@ _ALLOWED_ORIGIN_PREFIXES = _EXTENSION_ORIGIN_PREFIXES + (
     "http://localhost",
 )
 _EXTENSION_CLIENT_HEADER = "uni-dl-extension"
-_MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB (plenty for batch URLs + cookies)
+_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB (supports batch URLs + cookies + canvas exports)
 
 
 def _is_extension_origin(origin: str) -> bool:
@@ -54,13 +56,52 @@ def _open_directory(path: str) -> None:
         subprocess.Popen(["xdg-open", str(p)])
 
 
+def _pick_directory(initial: str = "", title: str = "选择下载目录") -> str:
+    """Open a native OS directory chooser dialog without flashing a console window."""
+    init = str(Path(initial)) if initial and Path(initial).exists() else ""
+    if sys.platform == "win32":
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            f"$f.Description = '{title.replace(chr(39), '')}'; "
+            "$f.UseDescriptionForTitle = $true; "
+            + (f"$f.SelectedPath = '{init.replace(chr(39), chr(39) * 2)}'; " if init else "")
+            + "$owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; "
+            "if ($f.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $f.SelectedPath }"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=NO_WINDOW_FLAGS,
+            timeout=120,
+        )
+        return (proc.stdout or "").strip()
+    if sys.platform == "darwin":
+        script = f'POSIX path of (choose folder with prompt "{title}")'
+        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=120)
+        return (proc.stdout or "").strip()
+    proc = subprocess.run(["zenity", "--file-selection", "--directory", f"--title={title}"], capture_output=True, text=True, timeout=120)
+    return (proc.stdout or "").strip()
+
+
 class UniDLHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, server_address: tuple[str, int], config: Config, queue_mgr: QueueManager) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        config: Config,
+        queue_mgr: QueueManager,
+        config_path: Path | None = CONFIG_FILE,
+    ) -> None:
         self.config = config
         self.queue_mgr = queue_mgr
+        self.config_path = config_path
         self.started_at = time.time()
         super().__init__(server_address, UniDLRequestHandler)
 
@@ -164,14 +205,35 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
 
+        if path == "/api/config":
+            cfg = self.server.config
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "download_dir": cfg.download_dir,
+                    "video_dir": cfg.video_dir,
+                    "audio_dir": cfg.audio_dir,
+                    "image_dir": cfg.image_dir,
+                    "quality": cfg.quality,
+                    "jobs": cfg.jobs,
+                    "allow_extension_origin": cfg.allow_extension_origin,
+                },
+            )
+            return
+
         if path == "/api/tasks":
+            cfg = self.server.config
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "ok": True,
                     "tasks": self.server.queue_mgr.list_tasks(limit=50),
                     "active_count": self.server.queue_mgr.active_count(),
-                    "download_dir": self.server.config.download_dir,
+                    "download_dir": cfg.download_dir,
+                    "video_dir": cfg.video_dir,
+                    "audio_dir": cfg.audio_dir,
+                    "image_dir": cfg.image_dir,
                 },
             )
             return
@@ -235,15 +297,109 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"ok": ok, "id": tid})
             return
 
-        if path == "/api/open-dir":
+        if path == "/api/config":
+            body = self._read_json_body()
+            if body is None:
+                return
+            cfg = self.server.config
+            for key in ("download_dir", "video_dir", "audio_dir", "image_dir"):
+                if key in body and isinstance(body[key], str):
+                    val = body[key].strip()
+                    if key == "download_dir" and not val:
+                        continue
+                    setattr(cfg, key, val)
+            if "quality" in body and isinstance(body["quality"], str) and body["quality"].strip():
+                cfg.quality = body["quality"].strip()
+            cfg.ensure_dirs()
+            if self.server.config_path is not None:
+                save_config(cfg, self.server.config_path)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "download_dir": cfg.download_dir,
+                    "video_dir": cfg.video_dir,
+                    "audio_dir": cfg.audio_dir,
+                    "image_dir": cfg.image_dir,
+                    "quality": cfg.quality,
+                },
+            )
+            return
+
+        if path == "/api/pick-dir":
+            body = self._read_json_body()
+            if body is None:
+                return
+            category = str(body.get("category") or "").strip().lower()
+            titles = {
+                "video": "选择视频默认下载目录",
+                "audio": "选择音频默认下载目录",
+                "image": "选择图片/动图默认下载目录",
+            }
+            initial = self.server.config.resolve_output_dir(category)
             try:
-                _open_directory(self.server.config.download_dir)
-                self._send_json(HTTPStatus.OK, {"ok": True, "path": self.server.config.download_dir})
+                chosen = _pick_directory(initial=initial, title=titles.get(category, "选择默认下载目录"))
+                self._send_json(HTTPStatus.OK, {"ok": True, "path": chosen, "canceled": not bool(chosen)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/save-data":
+            body = self._read_json_body()
+            if body is None:
+                return
+            self._handle_save_data(body)
+            return
+
+        if path == "/api/open-dir":
+            body = self._read_json_body()
+            if body is None:
+                return
+            category = str(body.get("category") or "").strip().lower()
+            target_dir = self.server.config.resolve_output_dir(category)
+            try:
+                _open_directory(target_dir)
+                self._send_json(HTTPStatus.OK, {"ok": True, "path": target_dir})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {path}"})
+
+    def _handle_save_data(self, body: dict[str, Any]) -> None:
+        cfg = self.server.config
+        category = str(body.get("category") or "image").strip().lower()
+        out_dir = Path(cfg.resolve_output_dir(category, str(body.get("output_dir") or "")))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = sanitize_filename(str(body.get("filename") or body.get("title") or "capture"), max_len=64, fallback="capture")
+
+        svg_text = body.get("svg_text")
+        data_url = body.get("data_url")
+        raw_bytes: bytes | None = None
+        ext = "png"
+
+        if isinstance(svg_text, str) and svg_text.strip():
+            raw_bytes = svg_text.encode("utf-8")
+            ext = "svg"
+        elif isinstance(data_url, str) and data_url.startswith("data:"):
+            m = re.match(r"^data:image/([a-z0-9+.-]+);base64,(.+)$", data_url, re.I | re.S)
+            if not m:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Unsupported data URL payload"})
+                return
+            raw_ext = m.group(1).lower()
+            ext = "jpg" if raw_ext == "jpeg" else "svg" if raw_ext == "svg+xml" else raw_ext
+            try:
+                raw_bytes = base64.b64decode(m.group(2))
+            except Exception:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid base64 payload"})
+                return
+        else:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing svg_text or data_url"})
+            return
+
+        dest = unique_path(out_dir / f"{stem}.{ext}")
+        dest.write_bytes(raw_bytes)
+        self._send_json(HTTPStatus.OK, {"ok": True, "path": str(dest), "filename": dest.name})
 
     def _handle_download(self, body: dict[str, Any]) -> None:
         cfg = self.server.config
@@ -268,7 +424,6 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid engine '{engine}'"})
             return
 
-        output_dir = str(body.get("output_dir") or cfg.download_dir).strip() or cfg.download_dir
         quality = str(body.get("quality") or cfg.quality).strip()
         audio_only = bool(body.get("audio_only", False))
         as_gif = bool(body.get("as_gif", False))
@@ -276,6 +431,15 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         user_agent = str(body.get("user_agent") or "").strip()
         title_hint = str(body.get("title_hint") or "").strip()
         media_hint = str(body.get("media_hint") or "").strip().lower()
+        category = str(body.get("category") or "").strip().lower()
+        if not category:
+            if audio_only or media_hint == "audio":
+                category = "audio"
+            elif as_gif or media_hint == "image":
+                category = "image"
+            else:
+                category = "video"
+        output_dir = cfg.resolve_output_dir(category, str(body.get("output_dir") or ""))
         cookies = body.get("cookies") if isinstance(body.get("cookies"), list) else []
         proxy = cfg.effective_proxy(str(body.get("proxy") or ""))
 
@@ -310,7 +474,11 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "count": len(created), "tasks": created})
 
 
-def create_server(config: Config, queue_mgr: QueueManager | None = None) -> UniDLHTTPServer:
+def create_server(
+    config: Config,
+    queue_mgr: QueueManager | None = None,
+    config_path: Path | None = CONFIG_FILE,
+) -> UniDLHTTPServer:
     config.ensure_dirs()
     qm = queue_mgr or QueueManager(max_workers=config.jobs)
-    return UniDLHTTPServer((config.host, config.port), config, qm)
+    return UniDLHTTPServer((config.host, config.port), config, qm, config_path=config_path)

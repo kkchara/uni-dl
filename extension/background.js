@@ -22,21 +22,45 @@ const DEFAULT_SETTINGS = {
   modePref: "auto", // auto (local boost if online, else standalone) | standalone | local
   sendCookies: true,
   theme: "auto",
-  dockPinned: false
+  dockPinned: false,
+  standaloneVideoDir: "uni-dl/video",
+  standaloneAudioDir: "uni-dl/audio",
+  standaloneImageDir: "uni-dl/image"
 };
 
 const MAX_SNIFFED_PER_TAB = 30;
 const MAX_LOCAL_TASKS = 30;
+const STATIC_ICONS = { 16: "icons/icon16.png", 48: "icons/icon48.png", 128: "icons/icon128.png" };
 
 // In-memory runtime caches (lightweight, bounded)
 const tabStreams = new Map(); // tabId -> Array<StreamInfo>
 const pendingReferers = new Map(); // requestId -> referer
 const activeBlobUrls = new Map(); // downloadId -> blobUrl
+const activeDownloadIds = new Set(); // active chrome.downloads IDs
 const dnrCleanupByDownload = new Map(); // downloadId -> ruleId
 let nextDnrRuleId = 3000;
 let offscreenIdleTimer = null;
-let daemonCache = { checkedAt: 0, online: false, autoAuth: false, version: "", needsToken: false, downloadDir: "" };
+let daemonCache = {
+  checkedAt: 0,
+  online: false,
+  autoAuth: false,
+  version: "",
+  needsToken: false,
+  downloadDir: "",
+  videoDir: "",
+  audioDir: "",
+  imageDir: ""
+};
 let standaloneTasks = [];
+
+// Toolbar Icon Animation State (0% CPU when idle)
+let inFlightStandaloneJobs = 0;
+let localDaemonActiveCount = 0;
+let lastActiveMode = "standalone"; // standalone | boost
+let iconAnimTimer = null;
+let iconAnimFrame = 0;
+let iconResetTimer = null;
+let localWatchTimer = null;
 
 // Load persisted standalone history lazily on startup
 chrome.storage.local.get({ standaloneTasks: [] }).then((d) => {
@@ -66,6 +90,17 @@ chrome.action.onClicked.addListener((tab) => {
   });
 });
 
+function sanitizeRelativeSubdir(raw, fallback) {
+  let clean = String(raw || "")
+    .replace(/^[a-zA-Z]:/, "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((seg) => seg.replace(/[<>:"|?*\x00-\x1f]/g, "").trim())
+    .filter((seg) => seg && seg !== "." && seg !== "..")
+    .join("/");
+  return clean || fallback;
+}
+
 async function getSettings() {
   const s = await chrome.storage.local.get(DEFAULT_SETTINGS);
   return {
@@ -74,8 +109,17 @@ async function getSettings() {
     modePref: ["auto", "standalone", "local"].includes(s.modePref) ? s.modePref : "auto",
     sendCookies: s.sendCookies !== false,
     theme: s.theme || "auto",
-    dockPinned: Boolean(s.dockPinned)
+    dockPinned: Boolean(s.dockPinned),
+    standaloneVideoDir: sanitizeRelativeSubdir(s.standaloneVideoDir, DEFAULT_SETTINGS.standaloneVideoDir),
+    standaloneAudioDir: sanitizeRelativeSubdir(s.standaloneAudioDir, DEFAULT_SETTINGS.standaloneAudioDir),
+    standaloneImageDir: sanitizeRelativeSubdir(s.standaloneImageDir, DEFAULT_SETTINGS.standaloneImageDir)
   };
+}
+
+function getStandaloneSubdir(settings, mode) {
+  if (mode === "audio") return settings.standaloneAudioDir || "uni-dl/audio";
+  if (mode === "image") return settings.standaloneImageDir || "uni-dl/image";
+  return settings.standaloneVideoDir || "uni-dl/video";
 }
 
 function saveStandaloneTasks() {
@@ -111,12 +155,192 @@ function updateStandaloneTask(id, patch) {
   saveStandaloneTasks();
 }
 
-function flashBadge(text, color) {
-  chrome.action.setBadgeBackgroundColor({ color }).catch(() => {});
-  chrome.action.setBadgeText({ text }).catch(() => {});
-  setTimeout(() => {
-    chrome.action.setBadgeText({ text: "" }).catch(() => {});
-  }, 3200);
+// ---------------------------------------------------------------------------
+// Animated Toolbar Icon Controller (OffscreenCanvas -> 16/32 HiDPI ImageData)
+// ---------------------------------------------------------------------------
+
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function renderDynamicIcon(kind, frameIdx = 0) {
+  if (typeof OffscreenCanvas === "undefined") return null;
+  const out = {};
+  for (const size of [16, 32]) {
+    const canvas = new OffscreenCanvas(size, size);
+    const ctx = canvas.getContext("2d");
+    const s = size / 32;
+    ctx.clearRect(0, 0, size, size);
+
+    const bgColor =
+      kind === "done"
+        ? "#059669"
+        : kind === "error"
+          ? "#dc2626"
+          : lastActiveMode === "boost"
+            ? "#059669"
+            : "#2563eb";
+
+    // Crisp rounded tile background
+    drawRoundedRect(ctx, 2 * s, 2 * s, 28 * s, 28 * s, 7 * s);
+    ctx.fillStyle = bgColor;
+    ctx.fill();
+
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "#ffffff";
+
+    if (kind === "downloading") {
+      // Subtle rotating progress ring around the inner perimeter
+      const angle = (frameIdx % 12) * ((Math.PI * 2) / 12) - Math.PI / 2;
+      ctx.beginPath();
+      ctx.strokeStyle = "rgba(255,255,255,0.28)";
+      ctx.lineWidth = 2.2 * s;
+      ctx.arc(16 * s, 16 * s, 11.2 * s, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 2.4 * s;
+      ctx.arc(16 * s, 16 * s, 11.2 * s, angle, angle + Math.PI * 0.72);
+      ctx.stroke();
+
+      // Animated gliding downward download arrow inside the ring
+      const phase = (frameIdx % 8) / 8;
+      const dy = (Math.sin(phase * Math.PI * 2) * 2.2) * s;
+      ctx.beginPath();
+      ctx.lineWidth = 2.6 * s;
+      ctx.moveTo(16 * s, 9.5 * s + dy);
+      ctx.lineTo(16 * s, 18.8 * s + dy);
+      ctx.moveTo(11.6 * s, 14.8 * s + dy);
+      ctx.lineTo(16 * s, 19.4 * s + dy);
+      ctx.lineTo(20.4 * s, 14.8 * s + dy);
+      ctx.stroke();
+
+      // Solid tray bar at bottom
+      ctx.beginPath();
+      ctx.lineWidth = 2.4 * s;
+      ctx.moveTo(11 * s, 22.8 * s);
+      ctx.lineTo(21 * s, 22.8 * s);
+      ctx.stroke();
+    } else if (kind === "done") {
+      // Crisp white checkmark
+      ctx.beginPath();
+      ctx.lineWidth = 3.2 * s;
+      ctx.moveTo(9.5 * s, 16.5 * s);
+      ctx.lineTo(14.2 * s, 21.2 * s);
+      ctx.lineTo(22.8 * s, 11.2 * s);
+      ctx.stroke();
+    } else if (kind === "error") {
+      // Crisp white exclamation mark
+      ctx.beginPath();
+      ctx.lineWidth = 3.2 * s;
+      ctx.moveTo(16 * s, 9.5 * s);
+      ctx.lineTo(16 * s, 17.8 * s);
+      ctx.stroke();
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(16 * s, 22.4 * s, 1.9 * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    out[size] = ctx.getImageData(0, 0, size, size);
+  }
+  return out;
+}
+
+function getTotalActiveDownloads() {
+  return inFlightStandaloneJobs + activeDownloadIds.size + localDaemonActiveCount;
+}
+
+function restoreStaticIcon() {
+  if (iconResetTimer) {
+    clearTimeout(iconResetTimer);
+    iconResetTimer = null;
+  }
+  chrome.action.setIcon({ path: STATIC_ICONS }).catch(() => {});
+  chrome.action.setBadgeText({ text: "" }).catch(() => {});
+}
+
+function stopIconAnimation() {
+  if (iconAnimTimer) {
+    clearInterval(iconAnimTimer);
+    iconAnimTimer = null;
+  }
+}
+
+function flashToolbarOutcome(ok) {
+  if (getTotalActiveDownloads() > 0) return;
+  stopIconAnimation();
+  if (iconResetTimer) clearTimeout(iconResetTimer);
+  const imageData = renderDynamicIcon(ok ? "done" : "error");
+  if (imageData) chrome.action.setIcon({ imageData }).catch(() => {});
+  chrome.action.setBadgeBackgroundColor({ color: ok ? "#059669" : "#dc2626" }).catch(() => {});
+  chrome.action.setBadgeText({ text: ok ? "✓" : "!" }).catch(() => {});
+  iconResetTimer = setTimeout(() => {
+    iconResetTimer = null;
+    if (getTotalActiveDownloads() === 0) restoreStaticIcon();
+  }, ok ? 2400 : 3000);
+}
+
+function syncToolbarAnimation(modeHint = "") {
+  if (modeHint) lastActiveMode = modeHint;
+  const total = getTotalActiveDownloads();
+  if (total > 0) {
+    if (iconResetTimer) {
+      clearTimeout(iconResetTimer);
+      iconResetTimer = null;
+    }
+    chrome.action.setBadgeBackgroundColor({ color: "#111827" }).catch(() => {});
+    chrome.action.setBadgeText({ text: String(Math.min(99, total)) }).catch(() => {});
+    if (!iconAnimTimer) {
+      const tick = () => {
+        const imageData = renderDynamicIcon("downloading", iconAnimFrame++);
+        if (imageData) chrome.action.setIcon({ imageData }).catch(() => {});
+      };
+      tick();
+      iconAnimTimer = setInterval(tick, 130);
+    }
+  } else {
+    stopIconAnimation();
+  }
+}
+
+function startLocalTaskWatcher() {
+  if (localWatchTimer) return;
+  localWatchTimer = setInterval(async () => {
+    try {
+      const settings = await getSettings();
+      const r = await fetch(`${settings.endpoint}/api/tasks`, { headers: buildLocalHeaders(settings) });
+      if (!r.ok) throw new Error("poll failed");
+      const td = await r.json();
+      const prev = localDaemonActiveCount;
+      localDaemonActiveCount = td.active_count || 0;
+      if (localDaemonActiveCount > 0) {
+        syncToolbarAnimation("boost");
+      } else {
+        clearInterval(localWatchTimer);
+        localWatchTimer = null;
+        syncToolbarAnimation();
+        if (prev > 0) {
+          const latest = td.tasks?.[0];
+          flashToolbarOutcome(!latest || latest.status !== "failed");
+        }
+      }
+    } catch {
+      clearInterval(localWatchTimer);
+      localWatchTimer = null;
+      localDaemonActiveCount = 0;
+      syncToolbarAnimation();
+      if (getTotalActiveDownloads() === 0) restoreStaticIcon();
+    }
+  }, 1200);
 }
 
 // ---------------------------------------------------------------------------
@@ -470,6 +694,7 @@ chrome.downloads.onChanged.addListener((delta) => {
   const task = standaloneTasks.find((t) => t.downloadId === id);
 
   if (delta.state?.current === "complete") {
+    const wasTracked = activeDownloadIds.delete(id);
     if (task) updateStandaloneTask(task.id, { status: "done", progress: 100, message: "浏览器下载完成" });
     const blobUrl = activeBlobUrls.get(id);
     if (blobUrl) {
@@ -482,10 +707,16 @@ chrome.downloads.onChanged.addListener((delta) => {
       dnrCleanupByDownload.delete(id);
       removeHeaderRule(ruleId);
     }
+    if (wasTracked) {
+      syncToolbarAnimation();
+      if (getTotalActiveDownloads() === 0) flashToolbarOutcome(true);
+    }
   } else if (delta.state?.current === "interrupted") {
+    const wasTracked = activeDownloadIds.delete(id);
+    const canceled = delta.error?.current === "USER_CANCELED";
     if (task) {
       updateStandaloneTask(task.id, {
-        status: delta.error?.current === "USER_CANCELED" ? "canceled" : "failed",
+        status: canceled ? "canceled" : "failed",
         error: delta.error?.current || "下载中断"
       });
     }
@@ -499,11 +730,20 @@ chrome.downloads.onChanged.addListener((delta) => {
       dnrCleanupByDownload.delete(id);
       removeHeaderRule(ruleId);
     }
+    if (wasTracked) {
+      syncToolbarAnimation();
+      if (getTotalActiveDownloads() === 0) {
+        if (canceled) restoreStaticIcon();
+        else flashToolbarOutcome(false);
+      }
+    }
   }
 });
 
-async function triggerBrowserDownload({ url, filename, referer, userAgent, blobUrl, taskId }) {
-  const safePath = `uni-dl/${filename}`;
+async function triggerBrowserDownload({ url, filename, referer, userAgent, blobUrl, taskId, mode = "video" }) {
+  const settings = await getSettings();
+  const subdir = getStandaloneSubdir(settings, mode);
+  const safePath = `${subdir}/${filename}`;
   let ruleId = null;
   if (!blobUrl && isHttpUrl(url)) {
     const hdrs = {};
@@ -521,6 +761,8 @@ async function triggerBrowserDownload({ url, filename, referer, userAgent, blobU
       conflictAction: "uniquify",
       saveAs: false
     });
+    activeDownloadIds.add(downloadId);
+    syncToolbarAnimation("standalone");
     if (blobUrl) activeBlobUrls.set(downloadId, blobUrl);
     if (ruleId) {
       dnrCleanupByDownload.set(downloadId, ruleId);
@@ -532,7 +774,7 @@ async function triggerBrowserDownload({ url, filename, referer, userAgent, blobU
       }, 90000);
     }
     if (taskId) {
-      updateStandaloneTask(taskId, { downloadId, status: "running", message: `已交给浏览器下载 · ${filename}` });
+      updateStandaloneTask(taskId, { downloadId, status: "running", message: `下载中 · ${safePath}` });
     }
     return downloadId;
   } catch (err) {
@@ -599,8 +841,30 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl)
     try {
       const merged = await callOffscreen({ action: "mergeHls", url: item.url });
       const filename = `${titleBase}${numSuffix}.${merged.ext || "ts"}`;
-      await triggerBrowserDownload({ blobUrl: merged.blobUrl, filename, taskId: task.id });
+      await triggerBrowserDownload({ blobUrl: merged.blobUrl, filename, taskId: task.id, mode });
       return { ok: true, count: 1, engine: "standalone-hls", detail: `${merged.segmentCount} 分片合并完成` };
+    } catch (err) {
+      updateStandaloneTask(task.id, { status: "failed", error: err.message });
+      throw err;
+    } finally {
+      await removeHeaderRule(ruleId);
+    }
+  }
+
+  if (item.convertToGif) {
+    const task = recordStandaloneTask({
+      title: `${titleBase}${numSuffix}.gif`,
+      url: item.url,
+      engine: "standalone-gif",
+      mode: "image",
+      message: "正在浏览器内编码为真实 GIF 动图..."
+    });
+    const ruleId = await addTempHeaderRule(item.url, { referer, "user-agent": item.userAgent });
+    try {
+      const converted = await callOffscreen({ action: "convertToGif", url: item.url });
+      const filename = `${titleBase}${numSuffix}.gif`;
+      await triggerBrowserDownload({ blobUrl: converted.blobUrl, filename, taskId: task.id, mode: "image" });
+      return { ok: true, count: 1, engine: "standalone-gif", detail: `${filename} (${converted.frameCount} 帧)` };
     } catch (err) {
       updateStandaloneTask(task.id, { status: "failed", error: err.message });
       throw err;
@@ -621,13 +885,13 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl)
     try {
       const extracted = await callOffscreen({ action: "extractAudio", url: item.url });
       const filename = `${titleBase}${numSuffix}.${extracted.ext || "aac"}`;
-      await triggerBrowserDownload({ blobUrl: extracted.blobUrl, filename, taskId: task.id });
+      await triggerBrowserDownload({ blobUrl: extracted.blobUrl, filename, taskId: task.id, mode: "audio" });
       return { ok: true, count: 1, engine: "standalone-aac", detail: `已无损提取 .${extracted.ext} 音轨` };
     } catch (err) {
       if (item.fallbackAudioUrl && isHttpUrl(item.fallbackAudioUrl)) {
         const ext = guessExtFromUrl(item.fallbackAudioUrl, "mp3");
         const filename = `${titleBase}${numSuffix}.${ext}`;
-        await triggerBrowserDownload({ url: item.fallbackAudioUrl, filename, referer, taskId: task.id });
+        await triggerBrowserDownload({ url: item.fallbackAudioUrl, filename, referer, taskId: task.id, mode: "audio" });
         return { ok: true, count: 1, engine: "standalone-audio", detail: `已下载背景音乐 (.${ext})` };
       }
       updateStandaloneTask(task.id, { status: "failed", error: err.message });
@@ -653,7 +917,8 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl)
       filename,
       referer,
       userAgent: item.userAgent,
-      taskId: task.id
+      taskId: task.id,
+      mode
     });
     return { ok: true, count: 1, engine: "standalone", detail: filename };
   } catch (err) {
@@ -663,6 +928,17 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl)
 }
 
 async function runStandaloneDownload(payload, tabId) {
+  inFlightStandaloneJobs++;
+  syncToolbarAnimation("standalone");
+  try {
+    return await _runStandaloneDownloadInner(payload, tabId);
+  } finally {
+    inFlightStandaloneJobs = Math.max(0, inFlightStandaloneJobs - 1);
+    syncToolbarAnimation();
+  }
+}
+
+async function _runStandaloneDownloadInner(payload, tabId) {
   const mode = payload.mode || "video"; // video | audio | image
   const pageUrl = payload.pageUrl || "";
   const titleBase = sanitizeFilename(payload.filenameHint || payload.title || "media", 56, "media");
@@ -671,7 +947,7 @@ async function runStandaloneDownload(payload, tabId) {
   if (payload.targetKind === "svg" && payload.svgText) {
     const task = recordStandaloneTask({ title: `${titleBase}.svg`, url: pageUrl, engine: "standalone-svg", mode: "image" });
     const blobRes = await callOffscreen({ action: "createBlob", text: payload.svgText, mime: "image/svg+xml;charset=utf-8" });
-    await triggerBrowserDownload({ blobUrl: blobRes.blobUrl, filename: `${titleBase}.svg`, taskId: task.id });
+    await triggerBrowserDownload({ blobUrl: blobRes.blobUrl, filename: `${titleBase}.svg`, taskId: task.id, mode: "image" });
     return { ok: true, modeUsed: "standalone", count: 1, label: "SVG 矢量图", detail: `${titleBase}.svg` };
   }
 
@@ -680,7 +956,7 @@ async function runStandaloneDownload(payload, tabId) {
     const ext = extMatch ? extMatch[1].toLowerCase().replace("jpeg", "jpg").replace("svg+xml", "svg") : "png";
     const task = recordStandaloneTask({ title: `${titleBase}.${ext}`, url: pageUrl, engine: "standalone-dom", mode: "image" });
     const blobRes = await callOffscreen({ action: "createBlob", dataUrl: payload.dataUrl });
-    await triggerBrowserDownload({ blobUrl: blobRes.blobUrl, filename: `${titleBase}.${ext}`, taskId: task.id });
+    await triggerBrowserDownload({ blobUrl: blobRes.blobUrl, filename: `${titleBase}.${ext}`, taskId: task.id, mode: "image" });
     return { ok: true, modeUsed: "standalone", count: 1, label: payload.targetKind === "canvas" ? "Canvas 图像" : "内嵌图片", detail: `${titleBase}.${ext}` };
   }
 
@@ -695,7 +971,7 @@ async function runStandaloneDownload(payload, tabId) {
       "image",
       pageUrl
     );
-    return { ok: true, modeUsed: "standalone", count: 1, label: "原图 / 动图", detail: res.detail };
+    return { ok: true, modeUsed: "standalone", count: 1, label: "单图原图", detail: res.detail };
   }
 
   if (payload.targetKind === "gallery-urls" && Array.isArray(payload.urls) && payload.urls.length) {
@@ -713,6 +989,26 @@ async function runStandaloneDownload(payload, tabId) {
     return { ok: true, modeUsed: "standalone", count: cleanUrls.length, label: `图集 ${cleanUrls.length} 张`, detail: "已通过浏览器独立下载" };
   }
 
+  // 2b. Single direct GIF <video> (e.g. Twitter tweet_video/*.mp4) -> convert ONLY this clip to real .gif!
+  if (payload.targetKind === "gif-video" && payload.isSingleDirect && isHttpUrl(payload.url)) {
+    const isAlreadyGif = /\.gif(?:[?#]|$)/i.test(payload.url);
+    const res = await executeStandaloneItem(
+      {
+        url: payload.url,
+        ext: "gif",
+        kind: isAlreadyGif ? "image" : "video",
+        convertToGif: !isAlreadyGif,
+        referer: pageUrl
+      },
+      titleBase,
+      0,
+      1,
+      "image",
+      pageUrl
+    );
+    return { ok: true, modeUsed: "standalone", count: 1, label: "独立动图 GIF", detail: res.detail };
+  }
+
   // 3. Direct non-blob <video>/<audio> URL resolved from element
   if (payload.targetKind === "media-url" && isHttpUrl(payload.url)) {
     const isHls = /\.m3u8(?:[?#]|$)/i.test(payload.url);
@@ -723,6 +1019,7 @@ async function runStandaloneDownload(payload, tabId) {
         ext: isHls ? "ts" : guessExtFromUrl(payload.url, isAud ? "m4a" : "mp4"),
         kind: isHls ? "hls" : isAud ? "audio" : "video",
         extractAudio: mode === "audio" && !isAud,
+        convertToGif: mode === "image" && !isHls && !isAud,
         referer: pageUrl
       },
       titleBase,
@@ -803,55 +1100,125 @@ async function runStandaloneDownload(payload, tabId) {
 // Unified Dual-Mode Drop Dispatcher
 // ---------------------------------------------------------------------------
 
+async function saveDomDataToLocalDaemon(payload, settings) {
+  const resp = await fetch(`${settings.endpoint}/api/save-data`, {
+    method: "POST",
+    headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      category: "image",
+      title: payload.filenameHint || payload.title || "capture",
+      svg_text: payload.svgText || "",
+      data_url: payload.dataUrl || ""
+    })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
 async function handleDropAction(payload, tabId) {
   const settings = await getSettings();
   const mode = payload.mode || "video"; // video | audio | image
-
-  // Pure DOM captures (canvas / inline svg / data: image) always execute instantly in browser
-  if (["canvas", "svg", "data-url"].includes(payload.targetKind)) {
-    return runStandaloneDownload(payload, tabId);
-  }
-
   const localReady = await canUseLocalBoost(settings);
 
-  // Direct single image or multi-image DOM capture: instant in standalone unless user forced local-only
-  if (
-    (payload.targetKind === "direct-image" || payload.targetKind === "gallery-urls") &&
-    settings.modePref !== "local"
-  ) {
-    // Unless user wants local daemon to unify storage dir? Even better: direct images go straight to Downloads/uni-dl/ with zero delay!
+  // Pure DOM captures (canvas / inline svg / data: image):
+  // If local daemon is connected, save directly into custom image_dir; else save via Chrome Downloads.
+  if (["canvas", "svg", "data-url"].includes(payload.targetKind)) {
+    if (localReady && settings.modePref !== "standalone") {
+      try {
+        const saved = await saveDomDataToLocalDaemon(payload, settings);
+        flashToolbarOutcome(true);
+        return {
+          ok: true,
+          modeUsed: "boost",
+          count: 1,
+          label: payload.targetKind === "svg" ? "SVG 已保存" : "图像已保存",
+          detail: saved.filename || saved.path
+        };
+      } catch {
+        // Fallback to browser download seamlessly
+      }
+    }
     return runStandaloneDownload(payload, tabId);
   }
 
   // Decide whether to route to Local Boost (`udl-daemon`)
   if (localReady) {
-    const targetUrl = isHttpUrl(payload.url) ? payload.url : payload.pageUrl;
+    // Multi-image DOM gallery capture -> submit upgraded URLs directly to image_dir
+    if (payload.targetKind === "gallery-urls" && Array.isArray(payload.urls) && payload.urls.length) {
+      const cleanUrls = [...new Set(payload.urls.filter(isHttpUrl).map(upgradeImageUrl))].slice(0, 30);
+      try {
+        const res = await sendToLocalDaemon({
+          urls: cleanUrls,
+          referer: payload.pageUrl || "",
+          media_hint: "image",
+          category: "image",
+          as_gif: true
+        });
+        localDaemonActiveCount = Math.max(localDaemonActiveCount, res.count || cleanUrls.length);
+        syncToolbarAnimation("boost");
+        startLocalTaskWatcher();
+        return {
+          ok: true,
+          modeUsed: "boost",
+          count: res.count || cleanUrls.length,
+          label: `本地加速 · 区域图集 ${cleanUrls.length} 张`,
+          detail: "已加入图片目录队列"
+        };
+      } catch (localErr) {
+        if (settings.modePref === "local") throw localErr;
+      }
+    }
+
+    const rawTargetUrl = isHttpUrl(payload.url) ? payload.url : payload.pageUrl;
+    const targetUrl = payload.targetKind === "direct-image" ? upgradeImageUrl(rawTargetUrl) : rawTargetUrl;
     if (isHttpUrl(targetUrl)) {
-      const asGif = mode === "image" && Boolean(payload.isGifHint || payload.targetKind === "gif-video");
+      // Whenever user dragged「泛图片」(mode === "image"), ALWAYS enable as_gif=true so
+      // Twitter/X GIFs, Pixiv Ugoira, Imgur, Tenor, Giphy, and LivePhotos save as genuine .gif (never .mp4)
+      // while static JPG/PNG/WebP images pass through untouched!
+      const asGif = mode === "image";
       const mediaHint =
         payload.targetKind === "direct-image"
           ? "image"
-          : payload.targetKind === "media-url"
-            ? mode === "audio"
-              ? "audio"
-              : "video"
-            : "page";
+          : payload.targetKind === "gif-video" && payload.isSingleDirect
+            ? "video"
+            : payload.targetKind === "media-url"
+              ? mode === "audio"
+                ? "audio"
+                : "video"
+              : "page";
       try {
         const res = await sendToLocalDaemon({
           url: targetUrl,
           referer: payload.pageUrl || targetUrl,
           title_hint: mediaHint === "page" ? payload.title || "" : "",
           media_hint: mediaHint,
+          category: mode,
           quality: payload.quality || "best",
           audio_only: mode === "audio",
           as_gif: asGif
         });
+        localDaemonActiveCount = Math.max(localDaemonActiveCount, res.count || 1);
+        syncToolbarAnimation("boost");
+        startLocalTaskWatcher();
         const plan = res.tasks?.[0]?.engine_plan?.join(" → ") || "auto";
+        const kindTag =
+          mode === "audio"
+            ? "MP3 音频"
+            : payload.targetKind === "direct-image"
+              ? "单图原图"
+              : payload.targetKind === "gif-video"
+                ? "动图 GIF"
+                : mode === "image"
+                  ? "图集 / GIF"
+                  : "视频";
         return {
           ok: true,
           modeUsed: "boost",
           count: res.count || 1,
-          label: `本地加速 · ${mode === "audio" ? "MP3 音频" : asGif ? "转 GIF" : mode === "image" ? "泛图片" : "视频"}`,
+          label: `本地加速 · ${kindTag}`,
           detail: `路由 ${plan}`
         };
       } catch (localErr) {
@@ -875,13 +1242,19 @@ async function handleBatchAction(payload, tabId) {
   if (!text) throw new Error("请先粘贴至少一条链接或分享文案");
 
   if (localReady) {
+    const mode = payload.mode || "video";
+    const category = mode === "audio" ? "audio" : mode === "gif" || mode === "image" ? "image" : "video";
     const res = await sendToLocalDaemon({
       text,
+      category,
       quality: payload.quality || "best",
-      audio_only: payload.mode === "audio",
-      as_gif: payload.mode === "gif",
+      audio_only: mode === "audio",
+      as_gif: mode === "gif" || mode === "image",
       skipCookies: true
     });
+    localDaemonActiveCount = Math.max(localDaemonActiveCount, res.count || 1);
+    syncToolbarAnimation("boost");
+    startLocalTaskWatcher();
     return { ok: true, modeUsed: "boost", count: res.count || 0, detail: `已提交 ${res.count || 0} 条到本机队列` };
   }
 
@@ -975,7 +1348,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             const td = await r.json();
             localTasks = (td.tasks || []).map((t) => ({ ...t, source: "boost" }));
             activeCount = td.active_count || 0;
+            localDaemonActiveCount = activeCount;
             daemon.downloadDir = td.download_dir || "";
+            daemon.videoDir = td.video_dir || "";
+            daemon.audioDir = td.audio_dir || "";
+            daemon.imageDir = td.image_dir || "";
+            if (activeCount > 0) {
+              syncToolbarAnimation("boost");
+              startLocalTaskWatcher();
+            }
           }
         } catch {
           // Ignore transient poll failure
@@ -1003,11 +1384,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "UNIDL_DROP_DOWNLOAD") {
     handleDropAction(msg.payload || {}, tabId)
       .then((res) => {
-        flashBadge(`+${res.count || 1}`, res.modeUsed === "boost" ? "#10b981" : "#2563eb");
         sendResponse(res);
       })
       .catch((err) => {
-        flashBadge("!", "#ef4444");
+        flashToolbarOutcome(false);
         sendResponse({ ok: false, error: err?.message || "下载失败" });
       });
     return true;
@@ -1016,11 +1396,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "UNIDL_BATCH") {
     handleBatchAction(msg.payload || {}, tabId)
       .then((res) => {
-        flashBadge(`+${res.count || 1}`, res.modeUsed === "boost" ? "#10b981" : "#2563eb");
         sendResponse(res);
       })
       .catch((err) => {
-        flashBadge("!", "#ef4444");
+        flashToolbarOutcome(false);
         sendResponse({ ok: false, error: err?.message || "批量下载失败" });
       });
     return true;
@@ -1036,6 +1415,44 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "UNIDL_SAVE_LOCAL_DIRS") {
+    (async () => {
+      const settings = await getSettings();
+      const resp = await fetch(`${settings.endpoint}/api/config`, {
+        method: "POST",
+        headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
+        body: JSON.stringify(msg.dirs || {})
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `保存本机目录失败 (HTTP ${resp.status})`);
+      }
+      daemonCache.downloadDir = data.download_dir || "";
+      daemonCache.videoDir = data.video_dir || "";
+      daemonCache.audioDir = data.audio_dir || "";
+      daemonCache.imageDir = data.image_dir || "";
+      sendResponse({ ok: true, dirs: data });
+    })().catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "UNIDL_PICK_LOCAL_DIR") {
+    (async () => {
+      const settings = await getSettings();
+      const resp = await fetch(`${settings.endpoint}/api/pick-dir`, {
+        method: "POST",
+        headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ category: msg.category || "" })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `打开目录选择器失败 (HTTP ${resp.status})`);
+      }
+      sendResponse({ ok: true, path: data.path || "", canceled: Boolean(data.canceled) });
+    })().catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
   if (msg.type === "UNIDL_OPEN_DIR") {
     (async () => {
       const settings = await getSettings();
@@ -1043,7 +1460,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (daemon.online && !daemon.needsToken) {
         const r = await fetch(`${settings.endpoint}/api/open-dir`, {
           method: "POST",
-          headers: buildLocalHeaders(settings)
+          headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
+          body: JSON.stringify({ category: msg.category || "" })
         });
         if (r.ok) {
           sendResponse({ ok: true });

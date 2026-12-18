@@ -2,6 +2,13 @@ const $ = (id) => document.getElementById(id);
 
 let batchMode = "video";
 let pollTimer = null;
+let dirsInitialized = false;
+
+function showDirFeedback(text, kind = "ok") {
+  const el = $("dir-feedback");
+  el.textContent = text;
+  el.className = `feedback ${kind}`;
+}
 
 function sendMsg(msg) {
   return new Promise((resolve) => {
@@ -49,6 +56,33 @@ function renderState(state) {
   document.querySelectorAll("#pref-group .seg").forEach((b) => {
     b.classList.toggle("active", b.dataset.pref === pref);
   });
+
+  // Update per-category download directory surface
+  const localBox = $("local-dirs-box");
+  const extBox = $("standalone-dirs-box");
+  if (isBoost) {
+    localBox.classList.remove("hidden");
+    extBox.classList.add("hidden");
+    $("dir-mode-hint").textContent = "本地加速模式 · 支持任意硬盘绝对路径";
+    const defRoot = state.daemon?.downloadDir || "";
+    $("dir-default-root").textContent = defRoot ? `未单独填写时存入：${defRoot}` : "留空则存入默认下载目录";
+    if (!dirsInitialized) {
+      $("dir-local-video").value = state.daemon?.videoDir || "";
+      $("dir-local-audio").value = state.daemon?.audioDir || "";
+      $("dir-local-image").value = state.daemon?.imageDir || "";
+      dirsInitialized = true;
+    }
+  } else {
+    localBox.classList.add("hidden");
+    extBox.classList.remove("hidden");
+    $("dir-mode-hint").textContent = "纯浏览器独立模式 · 相对下载子目录";
+    if (!dirsInitialized) {
+      $("dir-ext-video").value = state.settings?.standaloneVideoDir || "uni-dl/video";
+      $("dir-ext-audio").value = state.settings?.standaloneAudioDir || "uni-dl/audio";
+      $("dir-ext-image").value = state.settings?.standaloneImageDir || "uni-dl/image";
+      dirsInitialized = true;
+    }
+  }
 
   const badge = $("active-badge");
   if (state.activeCount > 0) {
@@ -152,9 +186,69 @@ async function init() {
   $("pref-group").addEventListener("click", async (ev) => {
     const btn = ev.target.closest("button[data-pref]");
     if (!btn) return;
+    dirsInitialized = false;
     await sendMsg({ type: "UNIDL_SAVE_SETTINGS", settings: { modePref: btn.dataset.pref } });
     refresh(true);
   });
+
+  // Per-category local directory pickers & open buttons
+  $("local-dirs-box").addEventListener("click", async (ev) => {
+    const pickBtn = ev.target.closest("button[data-pick]");
+    if (pickBtn) {
+      const cat = pickBtn.dataset.pick;
+      showDirFeedback("正在打开系统文件夹选择器...", "ok");
+      const res = await sendMsg({ type: "UNIDL_PICK_LOCAL_DIR", category: cat });
+      if (res.ok && res.path) {
+        $(`dir-local-${cat}`).value = res.path;
+        showDirFeedback("已选中目录，点击「保存下载位置」生效", "ok");
+      } else if (!res.ok) {
+        showDirFeedback(res.error || "无法打开目录选择器，可直接手动输入路径", "err");
+      } else {
+        $("dir-feedback").classList.add("hidden");
+      }
+      return;
+    }
+    const openBtn = ev.target.closest("button[data-open]");
+    if (openBtn) {
+      await sendMsg({ type: "UNIDL_OPEN_DIR", category: openBtn.dataset.open });
+    }
+  });
+
+  $("btn-save-local-dirs").onclick = async () => {
+    const res = await sendMsg({
+      type: "UNIDL_SAVE_LOCAL_DIRS",
+      dirs: {
+        video_dir: $("dir-local-video").value.trim(),
+        audio_dir: $("dir-local-audio").value.trim(),
+        image_dir: $("dir-local-image").value.trim()
+      }
+    });
+    if (res.ok) {
+      showDirFeedback("已保存视频 / 音频 / 泛图片默认下载目录", "ok");
+      refresh(true);
+    } else {
+      showDirFeedback(res.error || "保存失败，请确认本机 udl 服务已重启到最新版", "err");
+    }
+  };
+
+  $("btn-save-ext-dirs").onclick = async () => {
+    const res = await sendMsg({
+      type: "UNIDL_SAVE_SETTINGS",
+      settings: {
+        standaloneVideoDir: $("dir-ext-video").value.trim() || "uni-dl/video",
+        standaloneAudioDir: $("dir-ext-audio").value.trim() || "uni-dl/audio",
+        standaloneImageDir: $("dir-ext-image").value.trim() || "uni-dl/image"
+      }
+    });
+    if (res.ok) {
+      $("dir-ext-video").value = res.settings.standaloneVideoDir;
+      $("dir-ext-audio").value = res.settings.standaloneAudioDir;
+      $("dir-ext-image").value = res.settings.standaloneImageDir;
+      showDirFeedback("已保存浏览器独立模式分类子目录", "ok");
+    } else {
+      showDirFeedback(res.error || "保存失败", "err");
+    }
+  };
 
   $("batch-mode-group").addEventListener("click", (ev) => {
     const btn = ev.target.closest("button[data-mode]");

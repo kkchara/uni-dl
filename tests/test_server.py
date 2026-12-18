@@ -160,3 +160,76 @@ def test_server_strict_token_when_extension_auto_auth_disabled(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         qm.shutdown(wait=False)
+
+
+def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
+    seen_dirs: list[tuple[str, str]] = []
+
+    def fake_execute(req, on_progress=None, cancel=None):
+        seen_dirs.append((req.url, req.output_dir))
+        return DownloadResult(ok=True, url=req.url, engine="direct", files=[str(Path(req.output_dir) / "ok.bin")])
+
+    monkeypatch.setattr("uni_dl.router.execute", fake_execute)
+
+    vdir = tmp_path / "videos"
+    adir = tmp_path / "audios"
+    idir = tmp_path / "images"
+    cfg_file = tmp_path / "config.json"
+
+    cfg = Config(download_dir=str(tmp_path / "default"), host="127.0.0.1", port=0, token="tok", jobs=2)
+    qm = QueueManager(max_workers=2, history_path=tmp_path / "history.json")
+    srv = create_server(cfg, qm, config_path=cfg_file)
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        hdrs = {"Origin": "chrome-extension://testext", "X-UniDL-Client": "uni-dl-extension"}
+        # Save custom per-category directories
+        st, _, data = _req(
+            f"{base}/api/config",
+            method="POST",
+            headers=hdrs,
+            body={"video_dir": str(vdir), "audio_dir": str(adir), "image_dir": str(idir)},
+        )
+        assert st == 200
+        assert data["video_dir"] == str(vdir)
+        assert data["audio_dir"] == str(adir)
+        assert data["image_dir"] == str(idir)
+        assert cfg_file.is_file()
+
+        # Verify GET /api/config reflects persisted values
+        st, _, got = _req(f"{base}/api/config", headers=hdrs)
+        assert st == 200
+        assert got["image_dir"] == str(idir)
+
+        # Submit one download per category and confirm each routes to its custom folder
+        _req(f"{base}/api/download", method="POST", headers=hdrs, body={"url": "https://ex.test/v.mp4", "category": "video"})
+        _req(f"{base}/api/download", method="POST", headers=hdrs, body={"url": "https://ex.test/a.mp3", "category": "audio", "audio_only": True})
+        _req(f"{base}/api/download", method="POST", headers=hdrs, body={"url": "https://ex.test/i.jpg", "category": "image", "as_gif": True})
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and len(seen_dirs) < 3:
+            time.sleep(0.05)
+        mapping = dict(seen_dirs)
+        assert mapping["https://ex.test/v.mp4"] == str(vdir)
+        assert mapping["https://ex.test/a.mp3"] == str(adir)
+        assert mapping["https://ex.test/i.jpg"] == str(idir)
+
+        # Verify /api/save-data writes SVG straight into custom image_dir
+        st, _, saved = _req(
+            f"{base}/api/save-data",
+            method="POST",
+            headers=hdrs,
+            body={"category": "image", "title": "logo", "svg_text": "<svg xmlns='http://www.w3.org/2000/svg'/>"},
+        )
+        assert st == 200
+        saved_path = Path(saved["path"])
+        assert saved_path.parent == idir
+        assert saved_path.suffix == ".svg"
+        assert saved_path.is_file()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        qm.shutdown(wait=False)

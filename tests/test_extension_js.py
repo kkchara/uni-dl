@@ -29,6 +29,7 @@ def test_extension_manifest_and_files():
         "dock.js",
         "standalone.js",
         "mp4_audio.js",
+        "gif_encoder.js",
         "offscreen.html",
         "offscreen.js",
         "panel.html",
@@ -177,3 +178,67 @@ console.log('MP4_AUDIO_EXTRACT_OK');
         assert streams[0]["codec_name"] == "aac"
         assert str(streams[0]["sample_rate"]) == "44100"
         assert int(streams[0]["channels"]) == 2
+
+
+@pytest.mark.skipif(
+    not (shutil.which("node") and shutil.which("ffprobe")),
+    reason="Node.js + FFprobe required",
+)
+def test_pure_js_gif89a_encoder_produces_valid_animated_gif(tmp_path: Path):
+    out_gif = tmp_path / "anim.gif"
+    gif_enc_url = (EXT_DIR / "gif_encoder.js").resolve().as_uri()
+    script = f"""
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {{ encodeGif }} from {json.dumps(gif_enc_url)};
+
+const w = 48, h = 32;
+const frames = [];
+for (let f = 0; f < 4; f++) {{
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {{
+    for (let x = 0; x < w; x++) {{
+      const i = (y * w + x) * 4;
+      rgba[i] = (x * 5 + f * 40) & 255;
+      rgba[i + 1] = (y * 7 + f * 20) & 255;
+      rgba[i + 2] = 180;
+      rgba[i + 3] = 255;
+    }}
+  }}
+  frames.push(rgba);
+}}
+const bytes = encodeGif({{ width: w, height: h, frames, delayCs: 10 }});
+assert.equal(Buffer.from(bytes.subarray(0, 6)).toString('ascii'), 'GIF89a');
+assert.equal(bytes[bytes.length - 1], 0x3b);
+fs.writeFileSync({json.dumps(str(out_gif))}, bytes);
+console.log('GIF89A_OK', bytes.length);
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"GIF encoder test failed:\n{proc.stderr}\n{proc.stdout}"
+    assert "GIF89A_OK" in proc.stdout
+
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v", "error",
+            "-count_frames",
+            "-show_entries", "stream=codec_name,width,height,nb_read_frames",
+            "-of", "json",
+            str(out_gif),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = json.loads(probe.stdout)
+    streams = info.get("streams") or []
+    assert len(streams) == 1
+    assert streams[0]["codec_name"] == "gif"
+    assert int(streams[0]["width"]) == 48
+    assert int(streams[0]["height"]) == 32
+    assert int(streams[0]["nb_read_frames"]) == 4
