@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>uni-dl 拖放下载器</title>
+  <link rel="stylesheet" href="panel.css" />
+</head>
+<body>
+  <main class="page">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4v11" />
+            <path d="M7.5 11.5 12 16l4.5-4.5" />
+            <path d="M5 19.5h14" />
+          </svg>
+        </span>
+        <span class="brand-name">uni-dl</span>
+        <span id="status-pill" class="status-pill standalone">
+          <span class="status-dot"></span>
+          <span id="status-text">检测引擎中...</span>
+        </span>
+      </div>
+      <div class="top-actions">
+        <button id="btn-open-dir" class="icon-btn" title="打开下载目录" aria-label="打开下载目录">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+          </svg>
+        </button>
+        <button id="btn-theme" class="icon-btn" title="切换明暗主题" aria-label="切换明暗主题">
+          <svg id="icon-theme" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <section class="surface intro-card">
+      <div class="intro-copy">
+        <div class="intro-title">网页拖放即下 · 零配置双模引擎</div>
+        <p class="intro-desc">
+          在任意普通网页点击工具栏 <strong>uni-dl</strong> 图标（或按 <kbd>Alt</kbd>+<kbd>D</kbd>）呼出悬浮条，按住
+          <span class="pill-chip video">视频</span>
+          <span class="pill-chip audio">音频</span>
+          <span class="pill-chip image">泛图片</span>
+          任意按钮拖到目标元素上松手，即可自动下载。
+        </p>
+      </div>
+      <div class="mode-bar">
+        <span class="mode-label">运行模式</span>
+        <div class="seg-group" id="pref-group">
+          <button type="button" class="seg active" data-pref="auto">自动（有本机服务自动加速）</button>
+          <button type="button" class="seg" data-pref="standalone">纯浏览器独立</button>
+          <button type="button" class="seg" data-pref="local">仅本机加速</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="surface batch-card">
+      <div class="card-head">
+        <span class="section-label inline">批量链接 / 分享文案下载</span>
+        <div class="seg-group sm" id="batch-mode-group">
+          <button type="button" class="seg active" data-mode="video">视频/图集</button>
+          <button type="button" class="seg" data-mode="audio">仅音频</button>
+          <button type="button" class="seg" data-mode="gif">转 GIF</button>
+        </div>
+      </div>
+      <textarea id="batch-input" rows="3" placeholder="每行一条链接，或直接粘贴整段抖音 / 小红书 / X / B站分享文案..."></textarea>
+      <div class="batch-actions">
+        <span id="batch-hint" class="hint-text">无需配置 Token，独立模式与本机加速无缝切换</span>
+        <button id="btn-submit-batch" class="btn primary" type="button">开始下载</button>
+      </div>
+      <div id="feedback" class="feedback hidden"></div>
+    </section>
+
+    <section class="queue-section">
+      <div class="queue-head">
+        <div class="queue-title-wrap">
+          <span class="section-label inline">下载队列</span>
+          <span id="active-badge" class="count-pill hidden">0</span>
+        </div>
+        <button id="btn-clear-done" class="ghost-btn" type="button">清空已完成</button>
+      </div>
+      <div id="task-list" class="task-list">
+        <div class="empty-state">暂无下载任务</div>
+      </div>
+    </section>
+
+    <details class="surface adv-card">
+      <summary class="adv-summary">可选：本机 udl 加速高级设置（默认零配置自动连接）</summary>
+      <div class="adv-body">
+        <div class="field-row">
+          <div class="field">
+            <label for="input-endpoint">本机服务地址</label>
+            <input id="input-endpoint" type="text" placeholder="http://127.0.0.1:17890" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="input-token">手动 Token（仅在关闭自动信任时需要）</label>
+            <input id="input-token" type="password" placeholder="留空即自动免密连接" spellcheck="false" />
+          </div>
+        </div>
+        <label class="switch-row">
+          <span class="switch-copy">
+            <span class="switch-title">透传浏览器 Cookie 与 Referer 到本机加速</span>
+            <span class="switch-sub">解决需登录或防盗链站点（仅本机临时读取，用完即删）</span>
+          </span>
+          <span class="switch">
+            <input id="input-cookies" type="checkbox" checked />
+            <span class="slider"></span>
+          </span>
+        </label>
+        <div class="adv-footer">
+          <span class="hint-text">安装可选本机加速：<code>uv tool install git+https://github.com/kkchara/uni-dl.git</code> → <code>udl autostart enable</code></span>
+          <button id="btn-save-settings" class="btn secondary sm" type="button">保存并重测</button>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <script src="panel.js"></script>
+</body>
+</html>

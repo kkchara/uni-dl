@@ -415,7 +415,8 @@ def _cmd_serve(argv: list[str]) -> int:
     info = (
         f"[bold green]服务已启动（前台模式）[/bold green]\n"
         f"监听地址: [cyan]{api_url}[/cyan]\n"
-        f"鉴权 Token: [bold yellow]{cfg.token}[/bold yellow]\n"
+        f"扩展免密自动连接: [green]{'已开启（无需手动填 Token）' if cfg.allow_extension_origin else '已关闭（强制 Token）'}[/green]\n"
+        f"脚本/API Token: [bold yellow]{cfg.token}[/bold yellow]\n"
         f"下载目录: {cfg.download_dir}\n"
         f"并发数: {cfg.jobs} | 代理: {cfg.effective_proxy() or '未设置'}\n"
         f"配套浏览器扩展目录: [dim]{ext_dir}[/dim]\n"

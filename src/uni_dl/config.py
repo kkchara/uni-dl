@@ -31,6 +31,7 @@ class Config:
     host: str = "127.0.0.1"
     port: int = 17890
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
+    allow_extension_origin: bool = True
     proxy: str = ""
     cookies_browser: str = ""  # e.g. "edge", "chrome", "firefox"
     cookies_file: str = ""

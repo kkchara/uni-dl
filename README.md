@@ -1,59 +1,59 @@
 # uni-dl (`udl`)
 
-> 万能无头命令行媒体下载路由器 + Chrome / Edge 右键联动插件  
-> 一条命令（或一次右键）自动路由并下载全网视频、图集、动图（GIF）与音频（MP3）。
+> 免配置拖放下载浏览器插件（独立模式 + 本机自动加速双模引擎） + 万能无头命令行媒体下载路由器  
+> 装好 Chrome / Edge 插件即可开箱即用；按住「视频 / 音频 / 泛图片」拖到网页任意元素上松手即下。
 
-## 特性亮点
+## 核心亮点
 
-- **五层智能路由 + 自动兜底**：
-  1. **直链媒体（`direct`）**：图片、GIF、MP4、音频直链，自动按文件头魔数校验并修正错误后缀。
-  2. **国内社媒无水印解析（`cn`）**：内置抖音（视频 / 图文 / 实况）、小红书（无水印原图 / 实况 / 视频）、快手（视频 / 图集）定制解析，失败自动回退。
-  3. **图集与社交混合平台（`gallery`）**：集成 `gallery-dl` 并默认打通内嵌 `yt-dlp` 与 Pixiv Ugoira 转码，覆盖 X / Twitter（多图 + GIF + 视频）、Pixiv、微博、Instagram、Reddit、Danbooru、Imgur、Tenor 等数百站点。
-  4. **千站视频与流媒体（`ytdlp`）**：集成 `yt-dlp[default,curl-cffi]` + Node / Deno JS 运行时 + FFmpeg 自动混流，支持 YouTube、B站、TikTok、Twitch、Vimeo、HLS/DASH（`.m3u8` / `.mpd`）等上千站点。
-  5. **未知小站静态嗅探（`sniff`）**：前序引擎均不支持时，自动以 `curl_cffi` 抓取 HTML 与同源 `<iframe>`，识别 `<video>`、`og:video`、播放器 JSON 配置与流媒体地址并回流下载（遇到 DRM 仅提示，不做破解）。
-- **保证格式纯净**：
-  - `-a` / 仅音频：全平台统一保证输出纯音频（`.mp3` / `.m4a`），自动提取完整音轨并清理临时视频与附带图片；
-  - `-g` / 转 GIF：调用 FFmpeg 调色板算法生成高清 GIF，并自动删除中间 `.mp4` 文件。
-- **开箱即用的批量与分享文案解析**：直接粘贴整段抖音/小红书/B站分享文案、裸 `BV` 号、`thunder://` 链接、文本文件（`-f`）、管道 stdin 或剪贴板（`udl clip`）。
-- **现代平面设计 Chrome / Edge 配套插件**：
-  - 右键网页 / 视频 / 链接 / 图片 / 选中文本直接唤起下载，自动穿透透明遮罩并绕过 MSE `blob:` 链接反查真实作品链接，右下角无侵入浮层提示；
-  - 弹窗支持明暗双主题、实时路由预览、批量粘贴与实时队列管理；
-  - 自动透传浏览器实时 Cookie 与 `Referer`，轻松应对需登录或防盗链站点。
-- **极低内存的 Windows 无窗口后台守护进程**：`udl-daemon` 闲置仅占约 **16–18 MB 专用内存**，支持 Windows 开机静默自启动，下载全程零黑框弹窗。
+### 1. 网页拖放即下（告别繁琐右键菜单）
+- 点击工具栏 **uni-dl** 图标或按 `Alt + D`，页面右上角立即呼出轻量平面悬浮工具条（Shadow DOM 隔离，收起时零页面侵入、零常驻内存）。
+- 三个直觉化拖放按钮，**拖动哪个就下载哪个**：
+  - **视频**：拖到任意播放器、信息流卡片、嵌入框架或链接上松手即下；自动穿透透明遮罩、绕过 MSE `blob:` 地址反查真实作品链接或匹配页面嗅探流。
+  - **音频**：拖到任意视频/音频元素上直接提取纯音轨（独立模式内置纯 JS 零 WASM 的 MP4→AAC 无损分离 + B站 DASH 纯音轨直下；连接本机 `udl` 后自动以 FFmpeg 提取 MP3）。
+  - **泛图片**：拖到 `<img>`、`srcset` 高清图、CSS 背景图、`<canvas>`（导出 PNG）、内嵌 `<svg>`（导出矢量图）、动图/GIF 或多图卡片（小红书 / 抖音图文 / X / 微博 / 快手 / 区域图集）上自动下载原图或整组图集，并自动将 X / 微博 / B站 / 小红书缩略图升级为无水印原图。
+- 单击任意按钮也可作为快捷方式直接下载当前标签页媒体；拖回工具条或按 `Esc` 即可取消。
+
+### 2. 方案 C 双模架构：独立可用 + 本机零配置自动加速
+- **纯浏览器独立模式（零依赖，仅装插件即用，整包 < 40 KB）**：
+  - 内置非阻塞 `webRequest` 实时媒体流嗅探、`declarativeNetRequest` 自动防盗链 `Referer` / UA 注入、纯 JS 抖音/小红书/快手/X/B站解析器、纯 JS MP4 无损音轨分离（`.aac`）与未加密 HLS (`.m3u8`) 分片合并，以及按需创建/自动销毁的 Offscreen Worker。
+- **本机自动加速模式（免复制 Token，即插即用）**：
+  - 若本机同时运行 `udl serve` / `udl-daemon`，插件自动探测 `127.0.0.1:17890` 并通过浏览器强制校验的扩展来源头（`Origin: chrome-extension://...` + `X-UniDL-Client`）**零配置自动握手**（外部网页仍被 CORS 与鉴权严格拦截），自动解锁：
+    - `yt-dlp` + `gallery-dl` **1300+ 全网站点**（YouTube 4K、B站 4K/杜比混流、TikTok、Instagram、Pixiv Ugoira、Reddit、Twitch 等）；
+    - 原生 **FFmpeg** MP3 音频提取与高清调色板 **GIF** 转换（自动清理中间 `.mp4`）。
+
+### 3. 五层无头命令行路由（`udl`）
+1. **直链媒体（`direct`）**：图片、GIF、MP4、音频直链，按文件头魔数自动修正错误后缀。
+2. **国内社媒无水印解析（`cn`）**：内置抖音、小红书、快手定制解析，失败自动回退。
+3. **图集与社交混合平台（`gallery`）**：集成 `gallery-dl` + 内嵌 `yt-dlp` + Pixiv Ugoira 转码。
+4. **千站视频与流媒体（`ytdlp`）**：集成 `yt-dlp[default,curl-cffi]` + Node / Deno JS 运行时 + FFmpeg 混流。
+5. **未知小站静态嗅探（`sniff`）**：自动抓取 HTML 与同源 `<iframe>` 识别直链与流媒体（遇 DRM 仅提示，不做破解）。
 
 ---
 
-## 快速安装
+## 快速上手
 
-### 前置依赖
-- **Python 3.11+**
-- **FFmpeg**（用于音视频混流、MP3 提取与 GIF 转换，请确保在 `PATH` 中）
-- **Node.js 或 Deno**（可选，建议安装，用于 YouTube JS 验证）
+### 方式 A：只安装浏览器插件（推荐，零依赖开箱即用）
+1. 前往 [Releases](https://github.com/kkchara/uni-dl/releases) 下载最新 `uni-dl-extension-v*.zip` 并解压（或直接克隆本仓库使用 `extension/` 目录）。
+2. 打开 Chrome / Edge 的 `chrome://extensions`（或 `edge://extensions`）→ 开启右上角**开发者模式** → 点击**加载已解压的扩展程序** → 选择解压后的目录。
+3. 打开任意网页，点击工具栏 **uni-dl** 图标（或按 `Alt + D`），按住 **视频 / 音频 / 泛图片** 拖到网页元素上松手即可开始下载！
 
-### 方式一：使用 `uv` 一键全局安装（推荐）
+### 方式 B：加装本机 CLI 守护进程（解锁 1300+ 站点与原生 FFmpeg）
+
+前置依赖：**Python 3.11+**、**FFmpeg**（在 `PATH` 中）、可选 **Node.js / Deno**。
 
 ```bash
-# 无需手动克隆，直接从 GitHub 安装全局命令 udl 与无窗口守护进程 udl-daemon
+# 使用 uv 一键全局安装 udl 与无窗口守护进程 udl-daemon
 uv tool install git+https://github.com/kkchara/uni-dl.git
 uv tool update-shell
 ```
 
-或者从源码目录以可编辑模式安装：
+Windows 一键开启无窗口开机自启动（闲置仅约 16–18 MB 专用内存，全程零黑框弹窗）：
 
-```bash
-git clone https://github.com/kkchara/uni-dl.git
-cd uni-dl
-uv tool install --editable .
-uv tool update-shell
+```powershell
+udl autostart enable
 ```
 
-安装完成后重开终端，运行 `udl doctor` 检查依赖状态。
-
-### 方式二：使用 `pip` 安装
-
-```bash
-pip install git+https://github.com/kkchara/uni-dl.git
-```
+启动后**无需复制粘贴 Token**，浏览器插件会自动切换为绿色 **「本地加速」** 状态。
 
 ---
 
@@ -75,51 +75,20 @@ udl -f urls.txt -j 4
 cat urls.txt | udl
 udl clip
 
-# 4. 预览链接路由方案（不实际下载）
+# 4. 预览路由方案、服务控制与环境体检
 udl probe "https://x.com/user/status/123" "https://v.douyin.com/abc/"
-
-# 5. 环境体检与配置管理
+udl serve --bg | --status | --stop
 udl doctor
 udl config show
-udl config set download_dir "/path/to/downloads"
-udl config set proxy "http://127.0.0.1:7890"
 ```
-
----
-
-## 浏览器插件联动（Chrome / Edge）
-
-1. **启动本地队列服务**（仅监听 `127.0.0.1`，默认端口 `17890`，强制 Bearer Token 鉴权）：
-   ```powershell
-   # Windows 推荐：开启开机静默自启动并立即后台运行（无控制台窗口）
-   udl autostart enable
-
-   # 或手动控制后台服务 / 查看状态与内存占用
-   udl serve --bg
-   udl serve --status
-   udl serve --stop
-   ```
-   > macOS / Linux 可直接使用 `udl serve` 前台或配合 systemd / launchd 后台运行。
-
-2. **加载配套扩展程序**：
-   - 运行 `udl ext --open`（或直接打开仓库内的 `extension/` 目录）；
-   - 打开 `chrome://extensions` 或 `edge://extensions` → 开启**开发者模式** → 点击**加载已解压的扩展程序** → 选择 `extension` 目录。
-
-3. **填入本机 Token**：
-   - 在终端执行 `udl token` 查看本机自动生成的随机 Token；
-   - 点击浏览器工具栏 **uni-dl** 图标 → 右上角设置图标 → 粘贴 Token 保存即可。
-
-4. **开始使用**：
-   - 在任意网页、视频、链接、图片或框选文本上**右键 → uni-dl 快捷下载**，即可直接选择画质、提取 MP3、转 GIF 或批量下载；
-   - 点击工具栏图标可查看实时队列、切换明暗主题或批量粘贴链接。
 
 ---
 
 ## 安全与隐私说明
 
-- 本地服务默认只绑定 `127.0.0.1`，且严格校验 `Authorization: Bearer <token>` 与扩展来源（`chrome-extension://` / `moz-extension://` / `localhost`），外部网页无法跨域调用。
-- 插件透传的 Cookie 仅临时写入用户目录 `~/.uni-dl/tmp_cookies/` 供当次任务读取，任务结束即自动删除，不会写入历史记录或上传至任何第三方服务器。
-- 本项目仅供个人学习、备份与技术研究使用，请遵守各平台服务条款与当地法律法规，切勿用于侵权用途。
+- 本地服务仅绑定 `127.0.0.1`，对浏览器扩展通过不可伪造的 `Origin: chrome-extension://` + 自定义预检头 `X-UniDL-Client` 实现免密安全握手；非扩展来源（脚本、外部网页、curl）一律严格要求 `Authorization: Bearer <token>`。如需强制扩展也使用 Token，可执行 `udl config set allow_extension_origin false`。
+- 透传的浏览器 Cookie 仅在当次任务期间临时写入 `~/.uni-dl/tmp_cookies/`，完成后立即删除，绝不上传第三方服务器。
+- 本项目仅供个人学习、备份与技术研究使用，请遵守各平台服务条款与当地法律法规。
 
 ## 许可证
 

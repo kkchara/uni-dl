@@ -61,10 +61,28 @@ def test_server_auth_cors_and_queue(tmp_path: Path, monkeypatch):
         assert status == 200
         assert "Access-Control-Allow-Origin" not in hdrs
 
-        # Protected endpoint rejects missing token
+        # Protected endpoint rejects missing token from plain/non-extension caller
         status, _, data = _req(f"{base}/api/tasks")
         assert status == 401
         assert data["ok"] is False
+
+        # Untrusted web origin cannot bypass auth even with X-UniDL-Client header
+        status, hdrs, data = _req(
+            f"{base}/api/tasks",
+            headers={"Origin": "https://evil.example", "X-UniDL-Client": "uni-dl-extension"},
+        )
+        assert status == 401
+        assert data["ok"] is False
+        assert "Access-Control-Allow-Origin" not in hdrs
+
+        # Trusted browser extension origin + custom header auto-authenticates without manual token
+        status, hdrs, data = _req(
+            f"{base}/api/tasks",
+            headers={"Origin": "chrome-extension://abcdef", "X-UniDL-Client": "uni-dl-extension"},
+        )
+        assert status == 200
+        assert data["ok"] is True
+        assert hdrs.get("Access-Control-Allow-Origin") == "chrome-extension://abcdef"
 
         auth = {"Authorization": "Bearer secret-test-token"}
 
@@ -102,6 +120,42 @@ def test_server_auth_cors_and_queue(tmp_path: Path, monkeypatch):
         assert len(tasks) == 2
         assert all(item["status"] == "done" for item in tasks)
         assert all(item["title"] == "Demo Video" for item in tasks)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        qm.shutdown(wait=False)
+
+
+def test_server_strict_token_when_extension_auto_auth_disabled(tmp_path: Path):
+    cfg = Config(
+        download_dir=str(tmp_path),
+        host="127.0.0.1",
+        port=0,
+        token="strict-token",
+        allow_extension_origin=False,
+        jobs=1,
+    )
+    qm = QueueManager(max_workers=1, history_path=tmp_path / "history.json")
+    srv = create_server(cfg, qm)
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        status, _, health = _req(f"{base}/api/health")
+        assert status == 200
+        assert health["extension_auto_auth"] is False
+
+        status, _, data = _req(
+            f"{base}/api/tasks",
+            headers={"Origin": "chrome-extension://abcdef", "X-UniDL-Client": "uni-dl-extension"},
+        )
+        assert status == 401
+        assert data["ok"] is False
+
+        status, _, data = _req(f"{base}/api/tasks", headers={"Authorization": "Bearer strict-token"})
+        assert status == 200
+        assert data["ok"] is True
     finally:
         srv.shutdown()
         srv.server_close()

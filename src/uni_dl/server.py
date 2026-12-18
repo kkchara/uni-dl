@@ -22,14 +22,21 @@ from .queue_mgr import QueueManager
 from .router import VALID_ENGINES
 from .urls import extract_urls
 
-_ALLOWED_ORIGIN_PREFIXES = (
+_EXTENSION_ORIGIN_PREFIXES = (
     "chrome-extension://",
     "moz-extension://",
     "extension://",
+)
+_ALLOWED_ORIGIN_PREFIXES = _EXTENSION_ORIGIN_PREFIXES + (
     "http://127.0.0.1",
     "http://localhost",
 )
+_EXTENSION_CLIENT_HEADER = "uni-dl-extension"
 _MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB (plenty for batch URLs + cookies)
+
+
+def _is_extension_origin(origin: str) -> bool:
+    return bool(origin) and any(origin.startswith(prefix) for prefix in _EXTENSION_ORIGIN_PREFIXES)
 
 
 def _is_allowed_origin(origin: str) -> bool:
@@ -70,7 +77,10 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         if _is_allowed_origin(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-UniDL-Token")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type, X-UniDL-Token, X-UniDL-Client",
+            )
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -92,10 +102,18 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             provided = auth[7:].strip()
         if not provided:
             provided = (self.headers.get("X-UniDL-Token") or "").strip()
-        if not provided or not hmac.compare_digest(provided, expected):
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid or missing token"})
-            return False
-        return True
+        if provided and hmac.compare_digest(provided, expected):
+            return True
+        # Zero-friction auto-connect for local browser extensions:
+        # Web pages cannot forge the forbidden `Origin: chrome-extension://...` header
+        # and custom headers trigger CORS preflight blocked for non-extension origins.
+        if self.server.config.allow_extension_origin:
+            origin = (self.headers.get("Origin") or "").strip()
+            client = (self.headers.get("X-UniDL-Client") or "").strip()
+            if _is_extension_origin(origin) and client == _EXTENSION_CLIENT_HEADER:
+                return True
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid or missing token"})
+        return False
 
     def _read_json_body(self) -> dict[str, Any] | None:
         length_raw = self.headers.get("Content-Length") or "0"
@@ -136,6 +154,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                     "app": APP_NAME,
                     "version": __version__,
                     "auth_required": bool(self.server.config.token),
+                    "extension_auto_auth": bool(self.server.config.allow_extension_origin),
                     "pid": os.getpid(),
                     "uptime_sec": round(max(0.0, time.time() - self.server.started_at), 1),
                 },

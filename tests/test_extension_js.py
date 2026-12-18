@@ -1,0 +1,179 @@
+"""Verification tests for the Chrome/Edge extension manifest and pure-JS standalone modules."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from uni_dl import __version__
+
+EXT_DIR = Path(__file__).resolve().parent.parent / "extension"
+
+
+def test_extension_manifest_and_files():
+    manifest_path = EXT_DIR / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert data["manifest_version"] == 3
+    assert data["version"] == __version__
+    assert "contextMenus" not in data.get("permissions", [])
+    assert "downloads" in data["permissions"]
+    assert "webRequest" in data["permissions"]
+    assert "offscreen" in data["permissions"]
+    assert "default_popup" not in data.get("action", {})
+    for rel in (
+        "background.js",
+        "dock.js",
+        "standalone.js",
+        "mp4_audio.js",
+        "offscreen.html",
+        "offscreen.js",
+        "panel.html",
+        "panel.css",
+        "panel.js",
+    ):
+        assert (EXT_DIR / rel).is_file(), f"Missing extension file: {rel}"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js not installed")
+def test_standalone_js_parsers_and_upgraders():
+    standalone_url = (EXT_DIR / "standalone.js").resolve().as_uri()
+    script = f"""
+import assert from 'node:assert/strict';
+import {{
+  upgradeImageUrl,
+  extractJsonAssignment,
+  parseDouyinRouterData,
+  parseXhsNoteFromState,
+  pickSniffedStream
+}} from {json.dumps(standalone_url)};
+
+// Image URL upgrades
+assert.equal(
+  upgradeImageUrl('https://pbs.twimg.com/media/ABC123?format=jpg&name=small'),
+  'https://pbs.twimg.com/media/ABC123?format=jpg&name=orig'
+);
+assert.equal(
+  upgradeImageUrl('https://wx1.sinaimg.cn/orj360/006demo.jpg'),
+  'https://wx1.sinaimg.cn/large/006demo.jpg'
+);
+assert.equal(
+  upgradeImageUrl('https://i0.hdslb.com/bfs/archive/demo.jpg@672w_378h_1c.webp'),
+  'https://i0.hdslb.com/bfs/archive/demo.jpg'
+);
+assert.equal(
+  upgradeImageUrl('https://sns-webpic-qc.xhscdn.com/20250101/abc/1040g00831234567890!nd_dft_wlteh_webp_3'),
+  'https://sns-img-bd.xhscdn.com/1040g00831234567890?imageView2/format/jpg'
+);
+
+// Balanced JSON assignment with nested strings and undefined values
+const html = '<script>window.__INITIAL_STATE__={{"note":{{"noteDetailMap":{{"abc123":{{"note":{{"title":"a }} b","type":"normal","extra":undefined}}}}}}}}}};</script>';
+const st = extractJsonAssignment(html, /window\\.__INITIAL_STATE__\\s*=/, true);
+assert.equal(parseXhsNoteFromState(st, 'abc123').title, 'a }} b');
+
+// Douyin router data
+const dyHtml = '<script>window._ROUTER_DATA={{"loaderData":{{"video_(id)/page":{{"videoInfoRes":{{"item_list":[{{"aweme_id":"73001","desc":"hello"}}]}}}}}}}};</script>';
+assert.equal(parseDouyinRouterData(dyHtml, '73001').desc, 'hello');
+
+// Sniffed stream picker
+const streams = [
+  {{ url: 'https://cdn.test/a.m3u8', kind: 'hls', size: 0, ts: 2 }},
+  {{ url: 'https://cdn.test/small.mp4', kind: 'video', size: 100000, ts: 3 }},
+  {{ url: 'https://cdn.test/hd.mp4', kind: 'video', size: 5000000, ts: 1 }}
+];
+assert.equal(pickSniffedStream(streams, 'video').url, 'https://cdn.test/hd.mp4');
+const audPick = pickSniffedStream(streams, 'audio');
+assert.equal(audPick.url, 'https://cdn.test/small.mp4');
+assert.equal(audPick.extractAudio, true);
+console.log('STANDALONE_JS_TESTS_OK');
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node test failed:\n{proc.stderr}\n{proc.stdout}"
+    assert "STANDALONE_JS_TESTS_OK" in proc.stdout
+
+
+@pytest.mark.skipif(
+    not (shutil.which("node") and shutil.which("ffmpeg") and shutil.which("ffprobe")),
+    reason="Node.js + FFmpeg/FFprobe required",
+)
+def test_pure_js_mp4_to_aac_extraction_classic_and_fragmented(tmp_path: Path):
+    classic_mp4 = tmp_path / "classic.mp4"
+    frag_mp4 = tmp_path / "frag.mp4"
+    classic_aac = tmp_path / "classic.aac"
+    frag_aac = tmp_path / "frag.aac"
+
+    # Generate real 1s video + 44.1kHz stereo AAC audio in both classic MP4 and fragmented fMP4
+    base_cmd = [
+        "ffmpeg",
+        "-y",
+        "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=1",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k",
+        "-shortest",
+    ]
+    subprocess.run([*base_cmd, str(classic_mp4)], check=True, capture_output=True)
+    subprocess.run(
+        [*base_cmd, "-movflags", "frag_keyframe+empty_moov", str(frag_mp4)],
+        check=True,
+        capture_output=True,
+    )
+
+    mp4_audio_url = (EXT_DIR / "mp4_audio.js").resolve().as_uri()
+    script = f"""
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {{ extractAudioFromMp4 }} from {json.dumps(mp4_audio_url)};
+
+for (const [inp, outp] of [
+  [{json.dumps(str(classic_mp4))}, {json.dumps(str(classic_aac))}],
+  [{json.dumps(str(frag_mp4))}, {json.dumps(str(frag_aac))}]
+]) {{
+  const buf = fs.readFileSync(inp);
+  const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+  const res = extractAudioFromMp4(ab);
+  assert.ok(res && res.bytes && res.bytes.byteLength > 1000, 'Extraction returned empty for ' + inp);
+  assert.equal(res.ext, 'aac');
+  assert.equal(res.sampleRate, 44100);
+  assert.equal(res.channels, 2);
+  fs.writeFileSync(outp, res.bytes);
+}}
+console.log('MP4_AUDIO_EXTRACT_OK');
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"MP4->AAC JS test failed:\n{proc.stderr}\n{proc.stdout}"
+    assert "MP4_AUDIO_EXTRACT_OK" in proc.stdout
+
+    # Verify both extracted .aac files are genuinely valid, decodable AAC streams via ffprobe
+    for aac_file in (classic_aac, frag_aac):
+        probe = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-show_entries", "stream=codec_name,sample_rate,channels",
+                "-of", "json",
+                str(aac_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        info = json.loads(probe.stdout)
+        streams = info.get("streams") or []
+        assert len(streams) == 1
+        assert streams[0]["codec_name"] == "aac"
+        assert str(streams[0]["sample_rate"]) == "44100"
+        assert int(streams[0]["channels"]) == 2
