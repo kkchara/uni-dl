@@ -8,14 +8,13 @@ import threading
 from dataclasses import dataclass, replace
 from urllib.parse import urljoin, urlparse
 
-from ..cookies import cookies_for_url, load_netscape_cookies
+from ..cookies import get_with_cookies, load_netscape_cookies
 from . import direct_engine, ytdlp_engine
 from .base import (
     DESKTOP_UA,
     DownloadRequest,
     DownloadResult,
     ProgressCallback,
-    build_cookie_header,
     make_http_session,
 )
 
@@ -156,13 +155,15 @@ def sniff_html_media(html_text: str, page_url: str) -> list[SniffedMedia]:
     return found
 
 
-def _same_registrable_host(a: str, b: str) -> bool:
-    ha = (urlparse(a).hostname or "").lower()
-    hb = (urlparse(b).hostname or "").lower()
-    if not ha or not hb:
+def _same_origin(a: str, b: str) -> bool:
+    def origin(url: str) -> tuple[str, str | None, int]:
+        u = urlparse(url)
+        return u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80)
+
+    try:
+        return origin(a) == origin(b)
+    except ValueError:
         return False
-    pa, pb = ha.split("."), hb.split(".")
-    return pa[-2:] == pb[-2:]
 
 
 def run(
@@ -183,14 +184,11 @@ def run(
     cookie_list = list(req.cookies)
     if not cookie_list and req.cookies_file:
         cookie_list = load_netscape_cookies(req.cookies_file)
-    matched = cookies_for_url(cookie_list, req.url)
-    if matched:
-        headers["Cookie"] = build_cookie_header(matched)
 
     try:
         if on_progress:
             on_progress(10.0, "Sniffing webpage HTML for media...")
-        resp = session.get(req.url, headers=headers, timeout=20, allow_redirects=True)
+        resp = get_with_cookies(session, req.url, headers=headers, cookies=cookie_list, timeout=20)
         if resp.status_code >= 400:
             return DownloadResult(ok=False, url=req.url, engine="sniff", error=f"Webpage returned HTTP {resp.status_code}")
 
@@ -209,12 +207,13 @@ def run(
         # Follow up to 3 same-site iframes if main page had no video/stream
         if not any(c.kind in ("hls", "dash", "file") for c in candidates):
             iframes = [urljoin(page_url, html.unescape(u)) for u in _IFRAME_RE.findall(text)]
-            same_site = [u for u in iframes if u.startswith("http") and _same_registrable_host(u, page_url)][:3]
+            same_site = [u for u in iframes if _same_origin(u, page_url)][:3]
             for frame_url in same_site:
                 if cancel and cancel.is_set():
                     return DownloadResult(ok=False, url=req.url, engine="sniff", error="Download cancelled")
                 try:
-                    fr = session.get(frame_url, headers={**headers, "Referer": page_url}, timeout=15)
+                    fr = get_with_cookies(session, frame_url, cookies=cookie_list,
+                                          headers={**headers, "Referer": page_url}, timeout=15)
                     if fr.status_code < 400:
                         candidates.extend(sniff_html_media(fr.text[:3_000_000], str(fr.url)))
                 except Exception:

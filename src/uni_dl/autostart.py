@@ -50,19 +50,19 @@ def _has_user_systemd() -> bool:
         return False
     try:
         proc = subprocess.run(
-            ["systemctl", "--user", "--version"],
+            ["systemctl", "--user", "show", "--property=Version"],
             capture_output=True,
             timeout=3,
             check=False,
         )
         return proc.returncode == 0
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
 def _format_command(cmd_parts: list[str]) -> str:
     if sys.platform == "win32":
-        return " ".join(f'"{p}"' if " " in p else p for p in cmd_parts)
+        return subprocess.list2cmdline(cmd_parts)
     return shlex.join(cmd_parts)
 
 
@@ -103,6 +103,8 @@ def build_macos_plist(cmd_parts: list[str], log_file: Path = LOG_FILE) -> bytes:
         "Label": MAC_LAUNCH_AGENT_LABEL,
         "ProgramArguments": cmd_parts,
         "RunAtLoad": True,
+        # Login agents don't inherit the shell's search path for uv, FFmpeg or Node.
+        "EnvironmentVariables": {"PATH": f"{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
         "KeepAlive": False,
         "ProcessType": "Background",
         "StandardOutPath": str(log_file),
@@ -113,13 +115,14 @@ def build_macos_plist(cmd_parts: list[str], log_file: Path = LOG_FILE) -> bytes:
 
 def build_linux_systemd_unit(cmd_parts: list[str]) -> str:
     """Build a systemd --user unit file launching `udl-daemon`."""
-    exec_start = shlex.join(cmd_parts)
+    exec_start = shlex.join(cmd_parts).replace("%", "%%")
     return (
         "[Unit]\n"
         "Description=uni-dl local download bridge daemon\n"
         "After=network-online.target\n\n"
         "[Service]\n"
         "Type=simple\n"
+        "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
         f"ExecStart={exec_start}\n"
         "Restart=on-failure\n"
         "RestartSec=3\n\n"
@@ -130,7 +133,11 @@ def build_linux_systemd_unit(cmd_parts: list[str]) -> str:
 
 def build_linux_desktop_entry(cmd_parts: list[str]) -> str:
     """Build an XDG autostart .desktop entry for Linux desktop environments."""
-    exec_cmd = shlex.join(cmd_parts)
+    def quote(arg: str) -> str:
+        escaped = "".join("\\" + c if c in '`"$\\' else c for c in arg)
+        return '"' + escaped.replace("\\", "\\\\").replace("%", "%%") + '"'
+
+    exec_cmd = " ".join(quote(arg) for arg in cmd_parts)
     return (
         "[Desktop Entry]\n"
         "Type=Application\n"
@@ -150,8 +157,10 @@ def enable_autostart() -> str:
     if sys.platform == "win32":
         import winreg
 
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, command_line)
+        if get_autostart_info() != (True, command_line):
+            raise RuntimeError("无法确认 Windows 登录自启动项，请检查启动应用设置")
         return command_line
 
     if sys.platform == "darwin":
@@ -161,7 +170,7 @@ def enable_autostart() -> str:
         plist_path.write_bytes(build_macos_plist(cmd_parts, LOG_FILE))
         if shutil.which("launchctl"):
             subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, check=False)
-            subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True, check=False)
+            subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True, check=True)
         return f"{command_line} ({plist_path})"
 
     # Linux: prefer systemd --user when available, otherwise XDG autostart .desktop
@@ -169,9 +178,14 @@ def enable_autostart() -> str:
         unit_path = _linux_systemd_unit_path()
         unit_path.parent.mkdir(parents=True, exist_ok=True)
         unit_path.write_text(build_linux_systemd_unit(cmd_parts), encoding="utf-8")
-        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
-        subprocess.run(["systemctl", "--user", "enable", LINUX_SERVICE_NAME], capture_output=True, check=False)
-        return f"{command_line} ({unit_path})"
+        try:
+            for action in (["daemon-reload"], ["enable", LINUX_SERVICE_NAME], ["is-enabled", LINUX_SERVICE_NAME]):
+                subprocess.run(["systemctl", "--user", *action], capture_output=True, check=True, timeout=8)
+        except (OSError, subprocess.SubprocessError):
+            pass  # No working user manager. Install the desktop login entry below.
+        else:
+            _linux_desktop_path().unlink(missing_ok=True)
+            return f"{command_line} ({unit_path})"
 
     desktop_path = _linux_desktop_path()
     desktop_path.parent.mkdir(parents=True, exist_ok=True)
@@ -241,8 +255,14 @@ def get_autostart_info() -> tuple[bool, str]:
         return False, ""
 
     unit_path = _linux_systemd_unit_path()
-    if unit_path.is_file():
-        return True, str(unit_path)
+    if unit_path.is_file() and shutil.which("systemctl"):
+        try:
+            status = subprocess.run(["systemctl", "--user", "is-enabled", LINUX_SERVICE_NAME],
+                                    capture_output=True, timeout=3, check=False)
+            if status.returncode == 0:
+                return True, str(unit_path)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     desktop_path = _linux_desktop_path()
     if desktop_path.is_file():
         return True, str(desktop_path)
@@ -363,6 +383,10 @@ def daemon_status(cfg: Config) -> dict[str, Any]:
                 hd = json.loads(resp.read().decode("utf-8"))
                 if hd.get("ok") and hd.get("app") == "uni-dl":
                     info["running"] = True
+                    info["version"] = hd.get("version", "")
+                    if "update_status" in hd:
+                        info["update_status"] = hd["update_status"]
+                        info["auto_update_on_start"] = bool(hd.get("auto_update_on_start"))
                     if isinstance(hd.get("pid"), int):
                         info["pid"] = hd["pid"]
                     if isinstance(hd.get("uptime_sec"), (int, float)):
@@ -394,13 +418,15 @@ def daemon_status(cfg: Config) -> dict[str, Any]:
     return info
 
 
-def start_background_daemon(cfg: Config, wait_sec: float = 4.0) -> dict[str, Any]:
+def start_background_daemon(
+    cfg: Config, wait_sec: float = 4.0, *, overrides: list[str] | None = None,
+) -> dict[str, Any]:
     """Spawn detached `udl-daemon` if not already running and wait until healthy."""
     st = daemon_status(cfg)
     if st["running"]:
         return st
 
-    cmd = resolve_daemon_command()
+    cmd = [*resolve_daemon_command(), *(overrides or [])]
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,

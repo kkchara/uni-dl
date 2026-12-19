@@ -42,7 +42,7 @@ def _iter_source_files(src_dir: Path, exclude_names: set[str]) -> list[tuple[Pat
         rel = path.relative_to(src_dir)
         if any(part in {".git", "__pycache__"} for part in rel.parts):
             continue
-        if rel.name in {".DS_Store", "Thumbs.db"} or rel.name.endswith(".tmp"):
+        if rel.name in {".DS_Store", "Thumbs.db", ".uni-dl-files.json"} or rel.name.endswith(".tmp"):
             continue
         rel_posix = rel.as_posix()
         if rel_posix in exclude_names or rel.name in exclude_names:

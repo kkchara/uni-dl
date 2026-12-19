@@ -2,12 +2,13 @@ const $ = (id) => document.getElementById(id);
 
 let batchMode = "video";
 let pollTimer = null;
-let dirsInitialized = false;
+let dirsInitializedFor = "";
 let latestTasks = [];
 let latestSniffTabId = 0;
 let latestSniffTabUrl = "";
 let latestSniffTabTitle = "";
 let currentThemePref = "auto";
+let updatePageHint = null;
 const cancelArmUntil = new Map();
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -162,6 +163,7 @@ function renderSniffedStreams(state) {
         pageUrl: latestSniffTabUrl || s.referer || "",
         title: latestSniffTabTitle || ""
       });
+      if (res?.canceled) return showFeedback("已取消任务", "ok");
       if (res?.ok) {
         showFeedback(res.detail || "已加入下载队列", "ok");
         refresh(false);
@@ -186,6 +188,7 @@ function renderSniffedStreams(state) {
           pageUrl: latestSniffTabUrl || s.referer || "",
           title: latestSniffTabTitle || ""
         });
+        if (res?.canceled) return showFeedback("已取消任务", "ok");
         if (res?.ok) {
           showFeedback(res.detail || "已开始提取音频", "ok");
           refresh(false);
@@ -217,7 +220,6 @@ function renderSniffedStreams(state) {
 
 function renderState(state) {
   if (!state?.ok) return;
-  applyTheme(state.settings?.theme || "auto");
 
   const banner = $("version-banner");
   const bannerTxt = $("version-banner-text");
@@ -226,24 +228,29 @@ function renderState(state) {
   if (banner && bannerTxt && bannerLink) {
     if (alertInfo) {
       banner.classList.remove("hidden");
-      bannerTxt.textContent = alertInfo.message || "检测到版本更新";
-      if (alertInfo.url) {
-        bannerLink.href = alertInfo.url;
-        bannerLink.classList.remove("hidden");
-      } else {
-        bannerLink.classList.add("hidden");
-      }
+      bannerTxt.textContent = updatePageHint && updatePageHint.key === alertInfo.key
+        ? updatePageHint.text : alertInfo.message || "检测到版本更新";
+      bannerLink.classList.toggle("hidden", !alertInfo.action);
+      bannerLink.textContent = alertInfo.label;
+      bannerLink.onclick = async () => {
+        const result = await sendMsg({ type: "UNIDL_OPEN_UPDATE", action: alertInfo.action });
+        if (!result.ok) {
+          updatePageHint = { key: alertInfo.key, text: result.error + "。" + alertInfo.message };
+          bannerTxt.textContent = updatePageHint.text;
+        }
+      };
     } else {
       banner.classList.add("hidden");
     }
   }
 
   const isBoost = state.engineMode === "boost";
+  const unavailable = state.engineMode === "unavailable";
   const pill = $("status-pill");
   pill.className = `status-pill ${isBoost ? "boost" : "standalone"}`;
   $("status-text").textContent = isBoost
     ? `本地加速已自动连接 v${state.daemon?.version || ""}`
-    : "纯浏览器独立模式（免配置可用）";
+    : unavailable ? state.connectionError : "纯浏览器独立模式（免配置可用）";
 
   const pref = state.settings?.modePref || "auto";
   document.querySelectorAll("#pref-group .seg").forEach((b) => {
@@ -257,27 +264,32 @@ function renderState(state) {
   // Update per-category download directory surface
   const localBox = $("local-dirs-box");
   const extBox = $("standalone-dirs-box");
-  if (isBoost) {
+  const dirSource = isBoost ? state.settings.endpoint : state.engineMode;
+  if (unavailable) {
+    localBox.classList.add("hidden");
+    extBox.classList.add("hidden");
+    $("dir-mode-hint").textContent = state.connectionError;
+  } else if (isBoost) {
     localBox.classList.remove("hidden");
     extBox.classList.add("hidden");
     $("dir-mode-hint").textContent = "本地加速模式 · 支持任意硬盘绝对路径";
     const defRoot = state.daemon?.downloadDir || "";
     $("dir-default-root").textContent = defRoot ? `未单独填写时存入：${defRoot}` : "留空则存入默认下载目录";
-    if (!dirsInitialized) {
+    if (dirsInitializedFor !== dirSource) {
       $("dir-local-video").value = state.daemon?.videoDir || "";
       $("dir-local-audio").value = state.daemon?.audioDir || "";
       $("dir-local-image").value = state.daemon?.imageDir || "";
-      dirsInitialized = true;
+      dirsInitializedFor = dirSource;
     }
   } else {
     localBox.classList.add("hidden");
     extBox.classList.remove("hidden");
     $("dir-mode-hint").textContent = "纯浏览器独立模式 · 相对下载子目录";
-    if (!dirsInitialized) {
+    if (dirsInitializedFor !== dirSource) {
       $("dir-ext-video").value = state.settings?.standaloneVideoDir || "uni-dl/video";
       $("dir-ext-audio").value = state.settings?.standaloneAudioDir || "uni-dl/audio";
       $("dir-ext-image").value = state.settings?.standaloneImageDir || "uni-dl/image";
-      dirsInitialized = true;
+      dirsInitializedFor = dirSource;
     }
   }
 
@@ -339,8 +351,9 @@ function renderTasks(tasks) {
       const until = cancelArmUntil.get(t.id) || 0;
       if (until > Date.now()) {
         cancelArmUntil.delete(t.id);
-        await sendMsg({ type: "UNIDL_CANCEL_TASK", id: t.id, source: t.source, downloadId: t.downloadId });
-        showFeedback(`已取消任务：${t.title || t.url || ""}`, "ok");
+        const res = await sendMsg({ type: "UNIDL_CANCEL_TASK", id: t.id, source: t.source });
+        if (res.ok) showFeedback(`已取消任务：${t.title || t.url || ""}`, "ok");
+        else showFeedback(res.error || "未能取消任务", "err");
         refresh(false);
       } else {
         cancelArmUntil.set(t.id, Date.now() + 2600);
@@ -428,7 +441,7 @@ async function init() {
     const stored = await chrome.storage.local.get({ theme: "auto" });
     applyTheme(stored.theme || "auto");
   } catch {
-    applyTheme("auto");
+    applyTheme();
   }
   if (window.matchMedia) {
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => {
@@ -451,7 +464,7 @@ async function init() {
   $("pref-group").addEventListener("click", async (ev) => {
     const btn = ev.target.closest("button[data-pref]");
     if (!btn) return;
-    dirsInitialized = false;
+    dirsInitializedFor = "";
     await sendMsg({ type: "UNIDL_SAVE_SETTINGS", settings: { modePref: btn.dataset.pref } });
     refresh(true);
   });
@@ -556,7 +569,8 @@ async function init() {
     }
   };
   $("btn-clear-done").onclick = async () => {
-    await sendMsg({ type: "UNIDL_CLEAR_TASKS" });
+    const res = await sendMsg({ type: "UNIDL_CLEAR_TASKS" });
+    if (!res.ok) showFeedback(res.error, "err");
     refresh(false);
   };
   $("btn-clear-sniff").onclick = async () => {
@@ -572,6 +586,7 @@ async function init() {
     }
     showFeedback("正在解析并提交下载...", "ok");
     const res = await sendMsg({ type: "UNIDL_BATCH", payload: { text, mode: batchMode } });
+    if (res.canceled) return showFeedback("已取消任务", "ok");
     if (res.ok) {
       $("batch-input").value = "";
       showFeedback(res.detail || `已提交 ${res.count || 1} 条任务`, "ok");
@@ -582,7 +597,7 @@ async function init() {
   };
 
   $("btn-save-settings").onclick = async () => {
-    await sendMsg({
+    const res = await sendMsg({
       type: "UNIDL_SAVE_SETTINGS",
       settings: {
         endpoint: $("input-endpoint").value.trim() || "http://127.0.0.1:17890",
@@ -590,6 +605,7 @@ async function init() {
         sendCookies: $("input-cookies").checked
       }
     });
+    if (!res.ok) return showFeedback(res.error || "保存设置失败", "err");
     showFeedback("配置已保存，已重新检测本机服务", "ok");
     refresh(true);
   };
@@ -601,4 +617,11 @@ window.addEventListener("unload", () => {
   if (pollTimer) clearInterval(pollTimer);
 });
 
-init();
+// Runs in <head>. Apply the opener's preference before CSS is painted, then
+// let storage (not possibly stale task responses) own future theme changes.
+const openingTheme = location.hash.slice(1);
+if (["auto", "dark", "light"].includes(openingTheme)) {
+  applyTheme(openingTheme);
+  history.replaceState(null, "", location.pathname);
+}
+document.addEventListener("DOMContentLoaded", init, { once: true });

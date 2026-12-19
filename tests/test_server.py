@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from uni_dl.config import Config
+from uni_dl.config import Config, load_config, save_config, set_config_value
 from uni_dl.engines.base import DownloadResult
 from uni_dl.queue_mgr import QueueManager
 from uni_dl.server import create_server
@@ -60,6 +60,9 @@ def test_server_auth_cors_and_queue(tmp_path: Path, monkeypatch):
         status, hdrs, _ = _req(f"{base}/api/health", headers={"Origin": "https://evil.example"})
         assert status == 200
         assert "Access-Control-Allow-Origin" not in hdrs
+
+        status, hdrs, _ = _req(f"{base}/api/health", headers={"Origin": "http://localhost.example"})
+        assert status == 200 and "Access-Control-Allow-Origin" not in hdrs
 
         # Protected endpoint rejects missing token from plain/non-extension caller
         status, _, data = _req(f"{base}/api/tasks")
@@ -162,6 +165,35 @@ def test_server_strict_token_when_extension_auto_auth_disabled(tmp_path: Path):
         qm.shutdown(wait=False)
 
 
+def test_health_and_admission_during_silent_update(tmp_path, monkeypatch):
+    cfg = Config(download_dir=str(tmp_path), port=0, token="local")
+    qm = QueueManager(max_workers=1, history_path=None)
+    srv = create_server(cfg, qm, config_path=tmp_path / "config.json")
+    srv.update_status = {"latest_version": "0.5.4", "checked_at": 1234, "restart_pending": True}
+    base = f"http://127.0.0.1:{srv.server_port}/api"
+    headers = {"Authorization": "Bearer local"}
+    threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+    try:
+        srv.updating = True
+        status, _, info = _req(f"{base}/health")
+        assert status == 200 and info["updating"] is True
+        assert info["update_status"] == srv.update_status
+        for endpoint, body in [
+            ("download", {"url": "https://example.test/post.jpg"}),
+            ("save-data", {"title": "image", "svg_text": "<svg/>"}),
+        ]:
+            status, _, result = _req(f"{base}/{endpoint}", "POST", headers, body)
+            assert status == 503 and not result["ok"]
+        assert not (tmp_path / "image.svg").exists() and not qm.list_tasks()
+        srv.updating = False
+        status, _, result = _req(f"{base}/save-data", "POST", headers, {"title": "image", "svg_text": "<svg/>"})
+        assert status == 200 and result["ok"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        qm.shutdown(wait=True)
+
+
 def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
     seen_dirs: list[tuple[str, str]] = []
 
@@ -177,6 +209,7 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
     cfg_file = tmp_path / "config.json"
 
     cfg = Config(download_dir=str(tmp_path / "default"), host="127.0.0.1", port=0, token="tok", jobs=2)
+    save_config(cfg, cfg_file)
     qm = QueueManager(max_workers=2, history_path=tmp_path / "history.json")
     srv = create_server(cfg, qm, config_path=cfg_file)
     port = srv.server_address[1]
@@ -186,6 +219,7 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
 
     try:
         hdrs = {"Origin": "chrome-extension://testext", "X-UniDL-Client": "uni-dl-extension"}
+        set_config_value("auto_update_on_start", "false", cfg_file)
         # Save custom per-category directories
         st, _, data = _req(
             f"{base}/api/config",
@@ -198,6 +232,14 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
         assert data["audio_dir"] == str(adir)
         assert data["image_dir"] == str(idir)
         assert cfg_file.is_file()
+        assert not load_config(cfg_file).auto_update_on_start
+        assert not srv.config.auto_update_on_start
+
+        invalid = tmp_path / "file"
+        invalid.touch()
+        st, _, _ = _req(f"{base}/api/config", method="POST", headers=hdrs, body={"video_dir": str(invalid)})
+        assert st == 400
+        assert srv.config.video_dir == load_config(cfg_file).video_dir == str(vdir)
 
         # Verify GET /api/config reflects persisted values
         st, _, got = _req(f"{base}/api/config", headers=hdrs)
@@ -216,6 +258,14 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
         assert mapping["https://ex.test/v.mp4"] == str(vdir)
         assert mapping["https://ex.test/a.mp3"] == str(adir)
         assert mapping["https://ex.test/i.jpg"] == str(idir)
+
+        st, _, batch = _req(
+            f"{base}/api/download", method="POST", headers=hdrs,
+            body={"urls": ["https://ex.test/a?format=jpg", "https://ex.test/b?format=png"],
+                  "category": "image", "media_hint": "image", "as_gif": True},
+        )
+        assert st == 202
+        assert [t["engine_plan"] for t in batch["tasks"]] == [["direct"], ["direct"]]
 
         # Verify /api/save-data writes SVG straight into custom image_dir
         st, _, saved = _req(

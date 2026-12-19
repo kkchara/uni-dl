@@ -8,9 +8,12 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
-import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 from typing import Any, Callable
 
@@ -101,16 +104,34 @@ def sanitize_filename(name: str, max_len: int = 100, fallback: str = "media") ->
     return cleaned or fallback
 
 
-def unique_path(path: Path) -> Path:
-    """Avoid clobbering an existing file by appending ' (2)', ' (3)', etc."""
-    if not path.exists():
-        return path
-    stem, suffix = path.stem, path.suffix
-    for idx in range(2, 10000):
-        candidate = path.with_name(f"{stem} ({idx}){suffix}")
-        if not candidate.exists():
-            return candidate
-    return path.with_name(f"{stem}_{int(time.time())}{suffix}")
+@contextmanager
+def _reserve_path(path: Path) -> Iterator[Path]:
+    """Claim a filename across threads and processes before writing or replacing it."""
+    for index in count(1):
+        candidate = path if index == 1 else path.with_name(f"{path.stem} ({index}){path.suffix}")
+        try:
+            candidate.touch(exist_ok=False)
+        except FileExistsError:
+            continue
+        try:
+            yield candidate
+        except BaseException:
+            candidate.unlink(missing_ok=True)
+            raise
+        return
+
+
+def publish_file(source: Path, target: Path) -> Path:
+    """Move a completed file on the same volume, preserving existing files."""
+    with _reserve_path(target) as dest:
+        source.replace(dest)
+        return dest
+
+
+def write_unique_bytes(path: Path, data: bytes) -> Path:
+    with _reserve_path(path) as dest:
+        dest.write_bytes(data)
+        return dest
 
 
 def sniff_magic_ext(head: bytes) -> str:
@@ -145,7 +166,12 @@ def sniff_magic_ext(head: bytes) -> str:
         return "webm"
     if head[:3] == b"FLV":
         return "flv"
-    if head[:3] == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+    # ADTS and MPEG audio share the sync prefix. ADTS has zero layer bits.
+    if head[0] == 0xFF and (head[1] & 0xF6) == 0xF0 and ((head[2] >> 2) & 15) <= 12:
+        return "aac"
+    if head[:3] == b"ID3" or (
+        head[0] == 0xFF and (head[1] & 0xE6) == 0xE2 and (head[1] & 0x18) != 0x08
+    ):
         return "mp3"
     if head[:4] == b"fLaC":
         return "flac"
@@ -225,43 +251,42 @@ def make_http_session(proxy: str = "", impersonate: str = "chrome"):
         return sess
 
 
-def extract_audio_mp3(video_path: Path) -> Path:
-    """Extract audio track from a video/media file into high-quality MP3 via FFmpeg."""
+def _transcode(
+    source: Path,
+    suffix: str,
+    args: list[str],
+    cancel: threading.Event | None,
+) -> Path:
+    """Write only to a task-owned file. Remove incomplete output on error/cancel."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
-        raise RuntimeError("FFmpeg not found in PATH; cannot extract audio")
-    out_path = unique_path(video_path.with_suffix(".mp3"))
-    cmd = [
-        ffmpeg, "-y", "-v", "error",
-        "-i", str(video_path),
-        "-vn", "-c:a", "libmp3lame", "-q:a", "0",
-        str(out_path),
-    ]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=NO_WINDOW_FLAGS,
-    )
-    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
-        out_path.unlink(missing_ok=True)
-        detail = proc.stderr.strip() or "source may have no audio stream"
-        raise RuntimeError(f"FFmpeg audio extraction failed: {detail}")
-    return out_path
+        raise RuntimeError(f"FFmpeg not found in PATH; cannot convert to {suffix}")
+    if cancel and cancel.is_set():
+        raise InterruptedError("Download cancelled")
+    with _reserve_path(source.with_suffix(suffix)) as out:
+        cmd = [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(source), *args, str(out)]
+        with media_process(cmd, cancel, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+            _, err = proc.communicate()
+        if cancel and cancel.is_set():
+            raise InterruptedError("Download cancelled")
+        if proc.returncode != 0 or not out.is_file() or not out.stat().st_size:
+            raise RuntimeError(f"FFmpeg {suffix} conversion failed: {err.strip() or 'empty output'}")
+        return out
 
 
-def maybe_extract_audio(files: list[str], req: DownloadRequest) -> list[str]:
-    """Guarantee audio-only output when req.audio_only is True across every engine.
+def extract_audio_mp3(video_path: Path, cancel: threading.Event | None = None) -> Path:
+    """Extract audio track from a video/media file into high-quality MP3 via FFmpeg."""
+    return _transcode(video_path, ".mp3", ["-vn", "-c:a", "libmp3lame", "-q:a", "0"], cancel)
 
-    - Audio files (.mp3/.m4a/...) are kept as-is.
-    - Video files (.mp4/.webm/...) are transcoded to .mp3 and the temp video is removed.
-    - Non-audio images downloaded incidentally are removed so audio-only never leaves stray images.
-    """
+
+def maybe_extract_audio(
+    files: list[str], req: DownloadRequest, cancel: threading.Event | None = None
+) -> list[str]:
+    """Extract audio from task-owned inputs, cleaning intermediates only on success."""
     if not req.audio_only or not files:
         return files
     out: list[str] = []
+    cleanup: list[Path] = []
     last_err: Exception | None = None
     for f in files:
         p = Path(f)
@@ -272,100 +297,131 @@ def maybe_extract_audio(files: list[str], req: DownloadRequest) -> list[str]:
             out.append(str(p))
         elif ext in _VIDEO_EXTS:
             try:
-                mp3_path = extract_audio_mp3(p)
-                p.unlink(missing_ok=True)
-                out.append(str(mp3_path))
-            except Exception as exc:
+                mp3_path = extract_audio_mp3(p, cancel)
+            except RuntimeError as exc:
                 last_err = exc
-                p.unlink(missing_ok=True)
+                continue
+            cleanup.append(p)
+            out.append(str(mp3_path))
         elif ext in _IMAGE_EXTS:
-            p.unlink(missing_ok=True)
+            cleanup.append(p)
     if not out:
         if last_err:
             raise last_err
         raise RuntimeError("No extractable audio track found for this link")
+    for p in cleanup:
+        p.unlink(missing_ok=True)
     return out
 
 
-def convert_to_gif(video_path: Path, fps: int = 15, width: int = 720) -> Path:
+def convert_to_gif(
+    video_path: Path, fps: int = 15, width: int = 720, cancel: threading.Event | None = None
+) -> Path:
     """Convert a video file into a palette-optimized high-quality GIF via FFmpeg."""
-    ffmpeg = find_ffmpeg()
-    if not ffmpeg:
-        raise RuntimeError("FFmpeg not found in PATH; cannot convert to GIF")
-    out_path = unique_path(video_path.with_suffix(".gif"))
     vf = (
         f"fps={max(5, min(fps, 30))},"
         f"scale='min({max(160, width)},iw)':-1:flags=lanczos,"
         "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer"
     )
-    cmd = [ffmpeg, "-y", "-v", "error", "-i", str(video_path), "-vf", vf, "-loop", "0", str(out_path)]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=NO_WINDOW_FLAGS,
-    )
-    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
-        out_path.unlink(missing_ok=True)
-        raise RuntimeError(f"FFmpeg GIF conversion failed: {proc.stderr.strip()}")
-    return out_path
+    return _transcode(video_path, ".gif", ["-vf", vf, "-loop", "0"], cancel)
 
 
-def maybe_convert_videos_to_gif(files: list[str], req: DownloadRequest) -> list[str]:
-    """If req.as_gif is enabled, convert downloaded video files to GIF and remove intermediate source videos."""
+def maybe_convert_videos_to_gif(
+    files: list[str], req: DownloadRequest, cancel: threading.Event | None = None
+) -> list[str]:
+    """A requested GIF must be a GIF. Static images are left untouched."""
     if not req.as_gif or not files:
         return files
     out: list[str] = []
     for f in files:
         p = Path(f)
         if p.is_file() and p.suffix.lower() in _VIDEO_EXTS:
-            try:
-                gif_path = convert_to_gif(p, fps=req.gif_fps, width=req.gif_width)
-                p.unlink(missing_ok=True)
-                out.append(str(gif_path))
-                continue
-            except Exception:
-                out.append(f)
-                continue
-        out.append(f)
+            gif_path = convert_to_gif(p, fps=req.gif_fps, width=req.gif_width, cancel=cancel)
+            p.unlink()
+            out.append(str(gif_path))
+        else:
+            out.append(f)
     return out
 
 
-def snapshot_files(root: Path) -> dict[Path, int]:
-    """Snapshot file mtimes under root so we can identify newly written files."""
-    if not root.exists():
-        return {}
-    snap: dict[Path, int] = {}
-    for p in root.rglob("*"):
-        if p.is_file():
-            try:
-                snap[p] = p.stat().st_mtime_ns
-            except OSError:
-                pass
-    return snap
+@contextmanager
+def download_workspace(req: DownloadRequest) -> Iterator[Path]:
+    """Isolate destructive conversions. Ordinary downloads keep native skip/resume."""
+    root = ensure_output_dir(req.output_dir)
+    if req.audio_only or req.as_gif:
+        with tempfile.TemporaryDirectory(prefix=".udl-", dir=root) as private:
+            yield Path(private)
+    else:
+        yield root
 
 
-def diff_new_files(before: dict[Path, int], root: Path) -> list[str]:
-    """Return paths created or modified since snapshot (excluding .part/.ytdl temp files)."""
-    if not root.exists():
-        return []
-    new_files: list[str] = []
-    for p in root.rglob("*"):
-        if not p.is_file():
-            continue
-        name_low = p.name.lower()
-        if name_low.endswith((".part", ".ytdl", ".tmp")):
-            continue
+def finish_download(
+    files: list[str], req: DownloadRequest, workspace: Path, cancel: threading.Event | None = None,
+) -> list[str]:
+    """Convert only private task files, then publish with the engine's directory structure."""
+    if cancel and cancel.is_set():
+        raise InterruptedError("Download cancelled")
+    if not (req.audio_only or req.as_gif):
+        return list(dict.fromkeys(files))
+
+    # Tool stdout can include skipped paths or omit embedded media. Only the private
+    # directory is authoritative; never infer ownership from changes under output_dir.
+    staging = workspace.resolve()
+    root = Path(req.output_dir).resolve()
+    if staging.parent != root or not staging.name.startswith(".udl-"):
+        raise ValueError("Expected a private conversion directory")
+    owned = [
+        p for p in sorted(staging.rglob("*"))
+        if not p.name.lower().endswith((".part", ".ytdl", ".tmp"))
+        and p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(staging)
+    ]
+    if not owned:
+        raise RuntimeError("No downloadable media found in the task directory")
+    # Preserve the gallery's display order for reveal-file, then append unreported clips.
+    order = {Path(f).absolute(): index for index, f in enumerate(files)}
+    owned.sort(key=lambda p: order.get(p, len(files)))
+    converted = maybe_extract_audio([str(p) for p in owned], req, cancel)
+    converted = maybe_convert_videos_to_gif(converted, req, cancel)
+    saved = []
+    for name in converted:
+        if cancel and cancel.is_set():
+            raise InterruptedError("Download cancelled")
+        source = Path(name)
+        target = Path(req.output_dir) / source.relative_to(staging)
+        if not target.parent.resolve().is_relative_to(root):
+            raise ValueError("Output directory escapes the configured download folder")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        saved.append(str(publish_file(source, target)))
+    return saved
+
+
+@contextmanager
+def media_process(
+    cmd: list[str], cancel: threading.Event | None, *,
+    stdout: int = subprocess.PIPE, stderr: int = subprocess.STDOUT,
+) -> Iterator[subprocess.Popen[str]]:
+    """Run a tool with UTF-8 pipes and stop it before unwinding its workspace."""
+    if cancel and cancel.is_set():
+        raise InterruptedError("Download cancelled")
+    with subprocess.Popen(
+        cmd,
+        stdout=stdout,
+        stderr=stderr,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=pop_env_no_color(),
+        creationflags=NO_WINDOW_FLAGS,
+    ) as proc:
         try:
-            mtime = p.stat().st_mtime_ns
-        except OSError:
-            continue
-        if p not in before or before[p] != mtime:
-            new_files.append(str(p))
-    new_files.sort()
-    return new_files
+            watch_cancel(proc, cancel)
+            yield proc
+            proc.wait()
+        except BaseException:
+            # A single-file CLI interrupt reaches this point before the caller can
+            # set its cancellation event. Popen.__exit__ otherwise waits for the tool.
+            terminate_process(proc)
+            raise
 
 
 def terminate_process(proc: subprocess.Popen[Any]) -> None:
@@ -404,10 +460,6 @@ def ensure_output_dir(path: str | Path) -> Path:
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
     return p
-
-
-def build_cookie_header(cookies: dict[str, str]) -> str:
-    return "; ".join(f"{k}={v}" for k, v in cookies.items())
 
 
 def parse_content_disposition_filename(header: str) -> str:

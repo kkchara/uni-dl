@@ -1,4 +1,4 @@
 """uni-dl: Universal headless CLI media downloader & router."""
 
-__version__ = "0.5.1"
+__version__ = "0.5.4"
 APP_NAME = "uni-dl"

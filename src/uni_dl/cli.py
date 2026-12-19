@@ -18,7 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from . import APP_NAME, __version__, autostart, router, updater
-from .config import CONFIG_FILE, LOG_FILE, Config, load_config, save_config, set_config_value
+from .config import CONFIG_FILE, LOG_FILE, Config, load_config, set_config_value, update_config
 from .engines.base import DownloadRequest, DownloadResult, find_ffmpeg, find_js_runtime
 from .queue_mgr import QueueManager
 from .server import create_server
@@ -187,8 +187,8 @@ def _run_downloads(reqs: list[DownloadRequest], jobs: int) -> int:
         results.append(res)
     else:
         console.print(f"[bold cyan]▶ 批量下载开始[/bold cyan] 共 {total} 条链接（并发 {workers}）")
-        try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            try:
                 future_map = {}
                 for idx, req in enumerate(reqs, 1):
                     def _task(i: int, r: DownloadRequest) -> tuple[int, DownloadResult]:
@@ -211,10 +211,13 @@ def _run_downloads(reqs: list[DownloadRequest], jobs: int) -> int:
                     i, res = fut.result()
                     indexed[i] = res
                 results = [indexed[i] for i in sorted(indexed)]
-        except KeyboardInterrupt:
-            cancel_ev.set()
-            console.print("\n[yellow]收到中断信号，正在停止剩余任务...[/yellow]")
-            return 130
+            except KeyboardInterrupt:
+                # Signal running downloads before the executor waits for them in __exit__.
+                cancel_ev.set()
+                for future in future_map:
+                    future.cancel()
+                console.print("\n[yellow]收到中断信号，正在停止剩余任务...[/yellow]")
+                return 130
 
     # Summary table
     table = Table(title="下载结果汇总", show_lines=False)
@@ -376,6 +379,26 @@ def _print_daemon_status(st: dict) -> None:
     else:
         table.add_row("内存占用", "[dim]-[/dim]")
     table.add_row("当前活动任务", str(st.get("active_tasks", 0)))
+    if st.get("version"):
+        table.add_row("服务版本", f"v{st['version']}")
+    if "auto_update_on_start" in st:
+        status = st.get("update_status") or {}
+        policy = "每 30 分钟检查 GitHub" if st["auto_update_on_start"] else "已禁用"
+        table.add_row("自动更新", policy)
+        if status.get("checked_at"):
+            when = time.strftime("%m-%d %H:%M:%S", time.localtime(status["checked_at"]))
+            detail = {
+                "check_failed": "检查失败，将自动重试",
+                "dirty_checkout": "源码有未提交改动或处于开发分支，已跳过自动更新",
+                "dependency_failed": "依赖更新失败，下次启动时重试",
+                "upgrade_failed": "更新失败，请查看日志",
+                "extension_failed": "插件同步失败，请查看日志",
+            }.get(status.get("error"), status.get("error", ""))
+            if not detail and status.get("restart_pending"):
+                detail = "等待空闲更新并重启"
+            elif not detail and status.get("latest_version"):
+                detail = f"最新发布 v{status['latest_version']}"
+            table.add_row("上次检查", f"{when}  {detail}")
     table.add_row(
         f"{autostart.platform_label()} 开机自启动",
         f"[green]已开启[/green]\n[dim]{st['autostart_command']}[/dim]"
@@ -417,13 +440,20 @@ def _cmd_serve(argv: list[str]) -> int:
         console.print("[yellow]当前没有正在运行的 uni-dl 服务。[/yellow]")
         return 0
     if args.bg:
-        st = autostart.start_background_daemon(cfg)
+        overrides = []
+        for flag in ("host", "port", "jobs", "out"):
+            value = getattr(args, flag)
+            if value and (flag != "jobs" or value > 0):
+                overrides.append(f"--{flag}={value}")
+        st = autostart.start_background_daemon(cfg, overrides=overrides)
         if st["running"]:
             console.print("[green]已在后台无窗口启动 uni-dl 服务。[/green]")
             _print_daemon_status(st)
             return 0
         console.print("[red]后台启动失败，请查看日志：[/red]" + str(LOG_FILE))
         return 1
+
+    from .daemon import start_update_monitor
 
     qm = QueueManager(max_workers=cfg.jobs)
     srv = create_server(cfg, qm)
@@ -433,7 +463,7 @@ def _cmd_serve(argv: list[str]) -> int:
     info = (
         f"[bold green]服务已启动（前台模式）[/bold green]\n"
         f"监听地址: [cyan]{api_url}[/cyan]\n"
-        f"扩展免密自动连接: [green]{'已开启（无需手动填 Token）' if cfg.allow_extension_origin else '已关闭（强制 Token）'}[/green]\n"
+        f"扩展免密自动连接: [green]{'已开启（无需手动填 Token）' if srv.extension_auto_auth else '已关闭（强制 Token）'}[/green]\n"
         f"脚本/API Token: [bold yellow]{cfg.token}[/bold yellow]\n"
         f"下载目录: {cfg.download_dir}\n"
         f"并发数: {cfg.jobs} | 代理: {cfg.effective_proxy() or '未设置'}\n"
@@ -442,11 +472,14 @@ def _cmd_serve(argv: list[str]) -> int:
     )
     console.print(Panel(info, title=f"{APP_NAME} {__version__} · Local Bridge Server", expand=False))
 
+    stop_event = threading.Event()
+    start_update_monitor(srv, stop_event)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         console.print("\n[yellow]正在停止本地服务与下载队列...[/yellow]")
     finally:
+        stop_event.set()
         srv.shutdown()
         srv.server_close()
         qm.shutdown(wait=False)
@@ -463,7 +496,13 @@ def _cmd_autostart(argv: list[str]) -> int:
 
     cfg = load_config()
     if args.action == "enable":
-        cmd = autostart.enable_autostart()
+        import subprocess
+
+        try:
+            cmd = autostart.enable_autostart()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            console.print(f"[red]配置 {os_name} 开机自启动失败，{exc}[/red]")
+            return 1
         console.print(f"[green]已开启 {os_name} 开机自启动[/green]\n  [dim]{cmd}[/dim]")
         if not args.no_start:
             st = autostart.start_background_daemon(cfg)
@@ -471,12 +510,13 @@ def _cmd_autostart(argv: list[str]) -> int:
                 console.print("[green]后台服务已同步启动并就绪。[/green]")
             else:
                 console.print("[yellow]已写入启动项，但后台服务未能立即拉起，请检查日志。[/yellow]")
+                return 1
         _print_daemon_status(autostart.daemon_status(cfg))
         return 0
 
     if args.action == "disable":
         removed = autostart.disable_autostart()
-        console.print("[green]已移除 Windows 开机自启动项。[/green]" if removed else "[dim]开机自启动项原本未开启。[/dim]")
+        console.print(f"[green]已移除 {os_name} 开机自启动项。[/green]" if removed else "[dim]开机自启动项原本未开启。[/dim]")
         if args.stop:
             if autostart.stop_background_daemon(cfg):
                 console.print("[green]已同时停止后台服务。[/green]")
@@ -558,8 +598,7 @@ def _cmd_token(argv: list[str]) -> int:
     args = p.parse_args(argv)
     cfg = load_config()
     if args.reset:
-        cfg.token = secrets.token_urlsafe(24)
-        save_config(cfg)
+        cfg = update_config({"token": secrets.token_urlsafe(24)})
         console.print("[green]已重置 Token。请同步更新浏览器插件中的 Token 设置。[/green]")
     console.print(f"API 地址: [cyan]http://{cfg.host}:{cfg.port}[/cyan]")
     console.print(f"Token:    [bold yellow]{cfg.token}[/bold yellow]")
@@ -584,8 +623,7 @@ def _cmd_update(argv: list[str]) -> int:
     cfg = load_config()
     if args.ext_dir.strip():
         resolved_ext = str(Path(args.ext_dir).expanduser().resolve())
-        cfg.extension_dir = resolved_ext
-        save_config(cfg)
+        cfg = update_config({"extension_dir": resolved_ext})
         console.print(f"[green]已记住浏览器插件同步目录：[/green][cyan]{resolved_ext}[/cyan]")
 
     if args.check:

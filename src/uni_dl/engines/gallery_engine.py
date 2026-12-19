@@ -3,26 +3,19 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 import tempfile
 import threading
 from pathlib import Path
 
 from .base import (
-    NO_WINDOW_FLAGS,
     DownloadRequest,
     DownloadResult,
     ProgressCallback,
     console_python_executable,
-    diff_new_files,
-    ensure_output_dir,
+    download_workspace,
+    finish_download,
     find_ffmpeg,
-    maybe_convert_videos_to_gif,
-    maybe_extract_audio,
-    pop_env_no_color,
-    snapshot_files,
-    watch_cancel,
+    media_process,
 )
 
 
@@ -116,79 +109,55 @@ def run(
     on_progress: ProgressCallback | None = None,
     cancel: threading.Event | None = None,
 ) -> DownloadResult:
-    out_dir = ensure_output_dir(req.output_dir)
-    before = snapshot_files(out_dir)
-    cfg_path = _write_temp_config(req, out_dir)
-    cmd = build_command(req, cfg_path)
-
     try:
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=pop_env_no_color(),
-                creationflags=NO_WINDOW_FLAGS,
-            )
-        except Exception as exc:
-            return DownloadResult(ok=False, url=req.url, engine="gallery", error=f"Failed to start gallery-dl: {exc}")
+        with download_workspace(req) as out_dir:
+            reported = _download(req, out_dir, on_progress, cancel)
+            files = finish_download(reported, req, out_dir, cancel)
+        if not files:
+            raise RuntimeError("gallery-dl found no downloadable media")
+        return DownloadResult(
+            ok=True,
+            url=req.url,
+            engine="gallery",
+            files=files,
+            title=Path(files[0]).stem,
+            message=f"Downloaded {len(files)} file(s) via gallery-dl",
+        )
+    except Exception as exc:
+        return DownloadResult(ok=False, url=req.url, engine="gallery", error=str(exc))
 
-        watch_cancel(proc, cancel)
-        stdout_files: list[str] = []
-        error_lines: list[str] = []
-        last_line = ""
-        count = 0
 
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
-            if not line:
-                continue
-            last_line = line
-            # gallery-dl prints downloaded file paths (prefixed with "# " if already exists)
-            candidate = line[2:].strip() if line.startswith("# ") else line
-            if Path(candidate).is_file():
-                stdout_files.append(candidate)
-                count += 1
-                if on_progress:
-                    on_progress(None, f"gallery-dl: saved {count} item(s)")
-            elif "[error]" in line.lower() or "error:" in line.lower() or "unsupported url" in line.lower():
-                error_lines.append(line)
+def _download(
+    req: DownloadRequest,
+    out_dir: Path,
+    on_progress: ProgressCallback | None,
+    cancel: threading.Event | None,
+) -> list[str]:
+    cfg_path = _write_temp_config(req, out_dir)
+    try:
+        with media_process(build_command(req, cfg_path), cancel) as proc:
+            files = []
+            error = last_line = ""
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                last_line = line
+                # Skipped files are still valid results for a normal download. For
+                # conversions finish_download only uses files in the private directory.
+                candidate = line.removeprefix("# ").strip()
+                if Path(candidate).is_file():
+                    files.append(candidate)
+                    if on_progress:
+                        on_progress(None, f"gallery-dl: saved {len(files)} item(s)")
+                elif any(marker in line.lower() for marker in ("[error]", "error:", "unsupported url")):
+                    error = line
 
-        rc = proc.wait()
         if cancel and cancel.is_set():
-            return DownloadResult(ok=False, url=req.url, engine="gallery", error="Download cancelled")
-
-        # Merge stdout-reported paths and filesystem diff so embedded yt-dlp outputs
-        # (such as Twitter GIF MP4s alongside static images) are never missed by post-processors.
-        files = list(dict.fromkeys([*stdout_files, *diff_new_files(before, out_dir)]))
-        if rc == 0 and files:
-            try:
-                files = maybe_extract_audio(files, req)
-            except Exception as exc:
-                return DownloadResult(ok=False, url=req.url, engine="gallery", error=str(exc))
-            files = maybe_convert_videos_to_gif(files, req)
-            return DownloadResult(
-                ok=True,
-                url=req.url,
-                engine="gallery",
-                files=files,
-                title=Path(files[0]).stem,
-                message=f"Downloaded {len(files)} file(s) via gallery-dl",
-            )
-
-        if rc == 0 and not files:
-            return DownloadResult(
-                ok=False,
-                url=req.url,
-                engine="gallery",
-                error="gallery-dl found no downloadable media",
-            )
-
-        err_msg = error_lines[-1] if error_lines else (last_line or f"gallery-dl exited with code {rc}")
-        return DownloadResult(ok=False, url=req.url, engine="gallery", error=err_msg)
+            raise InterruptedError("Download cancelled")
+        if proc.returncode != 0:
+            raise RuntimeError(error or last_line or f"gallery-dl exited with code {proc.returncode}")
+        return files
     finally:
         cfg_path.unlink(missing_ok=True)

@@ -12,6 +12,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   runMediaAction(msg)
     .then((res) => sendResponse(res))
-    .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    .catch((err) => sendResponse({
+      ok: false,
+      error: err?.message || String(err),
+      canceled: err?.name === "AbortError"
+    }));
   return true;
 });

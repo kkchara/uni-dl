@@ -206,12 +206,6 @@ def execute(
     temp_cookie_path = None
     effective_req = req
 
-    # If cookies were pushed from the browser extension, serialize them once to a temp Netscape jar
-    if req.cookies and not req.cookies_file:
-        temp_cookie_path = write_netscape_cookies(req.cookies)
-        if temp_cookie_path is not None:
-            effective_req = replace(req, cookies_file=str(temp_cookie_path))
-
     attempted: list[str] = []
     errors: list[str] = []
     try:
@@ -228,6 +222,12 @@ def execute(
             if on_progress:
                 step_note = f"Routing -> {eng}" if idx == 0 else f"Fallback -> {eng}"
                 on_progress(0.0, step_note)
+            # Direct and CN downloads can keep browser cookies in memory. Sniff may
+            # dispatch yt-dlp for a manifest and therefore also needs a cookie jar.
+            if eng in ("gallery", "ytdlp", "sniff") and req.cookies and not effective_req.cookies_file:
+                temp_cookie_path = write_netscape_cookies(req.cookies)
+                if temp_cookie_path is not None:
+                    effective_req = replace(req, cookies_file=str(temp_cookie_path))
             res = _dispatch_engine(eng, effective_req, on_progress=on_progress, cancel=cancel)
             res.attempted = list(attempted)
             if res.ok:

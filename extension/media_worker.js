@@ -1,280 +1,385 @@
-/* Shared browser media processing worker (used by Chrome Offscreen Document
- * AND directly inside Firefox MV3 background page where chrome.offscreen does not exist).
- * Supports Blob URL creation, lossless MP4->AAC extraction, unencrypted HLS (.m3u8) merge,
- * and pure-JS GIF89a conversion without bundling heavy WASM binaries.
- */
-import { encodeGif } from "./gif_encoder.js";
+/* Media actions shared by the Chrome offscreen document and Firefox background page. */
+import { createGifEncoder } from "./gif_encoder.js";
 import { extractAudioFromMp4 } from "./mp4_audio.js";
 
-const MAX_BYTES = 260 * 1024 * 1024; // 260 MiB safety cap in browser RAM
-const activeUrls = new Set();
+const MAX_BYTES = 260 * 1024 * 1024;
+const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
+const jobs = new Map(); // taskId -> AbortController
+const activeUrls = new Map(); // blob URL -> bytes retained until the browser download ends
+let bufferedBytes = 0;
 
-function resolveUrl(ref, base) {
-  try {
-    return new URL(ref, base).href;
-  } catch {
-    return ref;
+function checkBudget(bytes) {
+  if (bufferedBytes + bytes > MAX_BYTES) {
+    throw new Error("浏览器媒体处理缓冲区已达到 260 MiB 上限，请稍后重试或启动本机 udl 后台");
   }
+}
+
+function reserve(job, bytes) {
+  checkBudget(bytes);
+  bufferedBytes += bytes;
+  job.bytes += bytes;
+}
+
+// Charge bytes as the network delivers them. Concurrent HLS readers and media
+// jobs share this budget, including when the server omits Content-Length.
+async function readMedia(url, job, range = null, limit = Infinity) {
+  const signal = job.controller.signal;
+  signal.throwIfAborted();
+  const headers = range ? { Range: "bytes=" + range.start + "-" + range.end } : {};
+  const resp = await fetch(url, { credentials: "include", signal, headers });
+  signal.throwIfAborted();
+  if (!resp.ok || !resp.body) throw new Error("拉取媒体失败 (HTTP " + resp.status + ")");
+  const expected = range ? range.end - range.start + 1 : 0;
+  if (range) {
+    const cr = (resp.headers.get("content-range") || "").match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/i);
+    if (resp.status !== 206 || !cr || Number(cr[1]) !== range.start || Number(cr[2]) !== range.end ||
+        (cr[3] !== "*" && Number(cr[3]) <= range.end)) {
+      throw new Error("服务器未返回指定的 HLS 字节范围，请启动本机 udl 后台下载");
+    }
+  }
+
+  const length = Number(resp.headers.get("content-length") || 0);
+  checkBudget(Math.max(length, expected));
+  if (length > limit) throw new Error("媒体播放列表过大");
+  const chunks = [];
+  const reader = resp.body.getReader();
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) throw new Error("媒体播放列表过大");
+      if (range && size > expected) throw new Error("HLS 分片超出指定字节范围");
+      reserve(job, value.byteLength);
+      chunks.push(value);
+    }
+  } catch (err) {
+    reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+  if (!size || (range && size !== expected)) throw new Error("媒体数据为空或分片缺失");
+  return { chunks, url: resp.url || url, mime: resp.headers.get("content-type") || "" };
+}
+
+function joinChunks(chunks) {
+  if (chunks.length === 1) return chunks[0];
+  const bytes = new Uint8Array(chunks.reduce((n, chunk) => n + chunk.byteLength, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 }
 
 function parseAttributes(str) {
   const attrs = {};
   const re = /([A-Z0-9-]+)=("([^"]*)"|([^,]*))/g;
   let m;
-  while ((m = re.exec(str))) {
-    attrs[m[1]] = m[3] !== undefined ? m[3] : m[4];
-  }
+  while ((m = re.exec(str))) attrs[m[1]] = m[3] !== undefined ? m[3] : m[4];
   return attrs;
 }
 
-async function fetchBuffer(url) {
-  const resp = await fetch(url, { credentials: "include" });
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status} while fetching stream`);
+async function loadPlaylist(url, job) {
+  const data = await readMedia(url, job, null, MAX_PLAYLIST_BYTES);
+  const text = new TextDecoder().decode(joinChunks(data.chunks)).trim();
+  if (!/^#EXTM3U\b/.test(text)) throw new Error("未找到有效的 M3U8 播放列表");
+  for (const match of text.matchAll(/#EXT-X-(?:SESSION-)?KEY:([^\r\n]+)/gi)) {
+    const method = (parseAttributes(match[1]).METHOD || "").toUpperCase();
+    if (method === "NONE") continue;
+    if (method.includes("SAMPLE-AES") || /widevine|fairplay|playready|urn:uuid:/i.test(text)) {
+      throw new Error("检测到受 DRM 版权保护的视频流，uni-dl 不支持破解加密流");
+    }
+    throw new Error("该 HLS 流采用加密分片，浏览器独立模式暂不支持合并，请启动本机 udl 后台下载");
   }
-  const len = Number(resp.headers.get("content-length") || 0);
-  if (len > MAX_BYTES) {
-    throw new Error("媒体体积超过浏览器独立模式上限（260MB），建议启动本机 udl 后台加速下载");
-  }
-  return resp.arrayBuffer();
+  return { lines: text.split(/\r?\n/).map(s => s.trim()).filter(Boolean), url: data.url };
 }
 
-async function handleExtractAudio(msg) {
-  const buf = await fetchBuffer(msg.url);
-  const extracted = extractAudioFromMp4(buf);
-  if (!extracted) {
-    throw new Error("未能从该视频流中无损分离 AAC/MP3 音轨（可能为 WebM/Opus 或加密流），启动本机 udl 可自动转码 MP3");
+function selectVariant(lines, audioOnly) {
+  let best = null;
+  const tracks = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith("#EXT-X-MEDIA:")) {
+      const track = parseAttributes(line);
+      if (track.TYPE === "AUDIO" && track.URI) tracks.push(track);
+    }
+    if (!line.startsWith("#EXT-X-STREAM-INF:")) continue;
+    const attrs = parseAttributes(line);
+    const bw = Number(attrs.BANDWIDTH || attrs["AVERAGE-BANDWIDTH"] || 0);
+    let j = i + 1;
+    while (lines[j]?.startsWith("#") && !lines[j].startsWith("#EXT")) j++;
+    if (!best || bw > best.bw) best = { bw, group: attrs.AUDIO, uri: lines[j] };
   }
-  const mime = extracted.ext === "mp3" ? "audio/mpeg" : "audio/aac";
-  const blobUrl = URL.createObjectURL(new Blob([extracted.bytes], { type: mime }));
-  activeUrls.add(blobUrl);
-  return {
-    ok: true,
-    blobUrl,
-    ext: extracted.ext,
-    size: extracted.bytes.byteLength,
-    sampleRate: extracted.sampleRate,
-    channels: extracted.channels
-  };
+  if (!best) return null;
+  if (!best.uri || best.uri.startsWith("#")) throw new Error("未在主 M3U8 中找到可用清晰度分支");
+  if (audioOnly && best.group) {
+    const group = tracks.filter(t => t["GROUP-ID"] === best.group);
+    const track = group.find(t => t.DEFAULT === "YES") || group[0];
+    if (track) return track.URI;
+  }
+  return best.uri;
 }
 
-async function handleMergeHls(msg) {
-  let playlistUrl = msg.url;
-  let resp = await fetch(playlistUrl, { credentials: "include" });
-  if (!resp.ok) throw new Error(`拉取 M3U8 失败 (HTTP ${resp.status})`);
-  let text = await resp.text();
-
-  // Master playlist -> pick highest bandwidth non-DRM variant
-  if (text.includes("#EXT-X-STREAM-INF")) {
-    const lines = text.split(/\r?\n/);
-    let bestUrl = "";
-    let bestBw = -1;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line.startsWith("#EXT-X-STREAM-INF:")) continue;
-      const attrs = parseAttributes(line.slice("#EXT-X-STREAM-INF:".length));
-      const bw = Number(attrs.BANDWIDTH || attrs["AVERAGE-BANDWIDTH"] || 0);
-      let j = i + 1;
-      while (j < lines.length && (!lines[j].trim() || lines[j].trim().startsWith("#"))) j++;
-      if (j < lines.length) {
-        const cand = resolveUrl(lines[j].trim(), playlistUrl);
-        if (bw >= bestBw) {
-          bestBw = bw;
-          bestUrl = cand;
-        }
-      }
-    }
-    if (!bestUrl) throw new Error("未在主 M3U8 中找到可用清晰度分支");
-    playlistUrl = bestUrl;
-    resp = await fetch(playlistUrl, { credentials: "include" });
-    if (!resp.ok) throw new Error(`拉取分片列表失败 (HTTP ${resp.status})`);
-    text = await resp.text();
+function parseRange(raw, url, previous) {
+  if (raw == null) return null;
+  const match = /^(\d+)(?:@(\d+))?$/.exec(raw);
+  const length = Number(match?.[1]);
+  const start = match?.[2] !== undefined ? Number(match[2])
+    : previous?.url === url ? previous.range?.end + 1 : NaN;
+  const end = start + length - 1;
+  if (!(length > 0) || !Number.isSafeInteger(length) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+    throw new Error("无法确定 HLS 分片字节范围，请启动本机 udl 后台下载");
   }
+  return { start, end };
+}
 
-  // Detect encrypted / DRM playlists cleanly without bypassing
-  const keyMatch = text.match(/#EXT-X-KEY:([^\r\n]+)/i);
-  if (keyMatch) {
-    const attrs = parseAttributes(keyMatch[1]);
-    const method = (attrs.METHOD || "").toUpperCase();
-    if (method && method !== "NONE") {
-      if (method.includes("SAMPLE-AES") || /widevine|fairplay|playready|urn:uuid:/i.test(text)) {
-        throw new Error("检测到受 DRM 版权保护的视频流，uni-dl 不支持破解加密流");
-      }
-      throw new Error("该 HLS 流采用加密分片，浏览器独立模式暂不支持合并，请启动本机 udl 后台下载");
+function parseSegments(playlist) {
+  let init = null;
+  const segments = [];
+  let pendingRange = null;
+  for (const line of playlist.lines) {
+    if (line.startsWith("#EXT-X-MAP:")) {
+      const attrs = parseAttributes(line);
+      if (!attrs.URI) throw new Error("M3U8 初始化段缺少地址");
+      const url = new URL(attrs.URI, playlist.url).href;
+      const range = parseRange(attrs.BYTERANGE, url);
+      if (init?.url === url && init.range?.start === range?.start && init.range?.end === range?.end) continue;
+      if (init || segments.length) throw new Error("无法合并含多个初始化段的 HLS 流，请启动本机 udl 后台下载");
+      init = { url, range };
+    } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
+      pendingRange = line.slice("#EXT-X-BYTERANGE:".length).trim();
+    } else if (!line.startsWith("#")) {
+      const url = new URL(line, playlist.url).href;
+      const range = parseRange(pendingRange, url, segments.at(-1));
+      segments.push({ url, range });
+      pendingRange = null;
+      if (segments.length > 600) throw new Error("分片数超过 600，建议启动本机 udl 后台用 FFmpeg 高速合并");
     }
   }
+  if (!segments.length || pendingRange != null) throw new Error("M3U8 列表为空或不完整");
+  return { init, segments };
+}
 
-  let initMapUrl = "";
-  const mapMatch = text.match(/#EXT-X-MAP:([^\r\n]+)/i);
-  if (mapMatch) {
-    const attrs = parseAttributes(mapMatch[1]);
-    if (attrs.URI) initMapUrl = resolveUrl(attrs.URI, playlistUrl);
+// Only accept a complete sequence of ADTS frames. Unsupported audio must never
+// silently yield a transport stream with video in the user's audio folder.
+function isAdts(bytes) {
+  if (!bytes.length) return false;
+  for (let i = 0; i < bytes.length;) {
+    if (i + 7 > bytes.length || bytes[i] !== 0xff || (bytes[i + 1] & 0xf6) !== 0xf0) return false;
+    if (((bytes[i + 2] >> 2) & 15) > 12) return false;
+    const size = ((bytes[i + 3] & 3) << 11) | (bytes[i + 4] << 3) | (bytes[i + 5] >> 5);
+    if (size <= 7 || i + size > bytes.length) return false;
+    i += size;
   }
+  return true;
+}
 
-  const segUrls = [];
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    segUrls.push(resolveUrl(line, playlistUrl));
+// Demux the first standard AAC audio PES stream in-place. Reject unsupported
+// framing, incomplete packets or discontinuities instead of returning partial audio.
+function extractTsAac(bytes) {
+  if (bytes.length % 188 !== 0) return null;
+  let pid = -1, remaining = 0, count = 0, lastCounter = -1;
+  for (let p = 0; p < bytes.length; p += 188) {
+    const end = p + 188;
+    if (bytes[p] !== 0x47) return null;
+    const packetId = ((bytes[p + 1] & 31) << 8) | bytes[p + 2];
+    if (pid !== -1 && packetId !== pid) continue;
+    const flags = bytes[p + 3];
+    if (!(flags & 0x10)) continue;
+    let pos = p + 4;
+    if (flags & 0x20) pos += 1 + bytes[pos];
+    if (pos >= end) return null;
+    if (bytes[p + 1] & 0x40) {
+      const audioStart = pos + 9 <= end && bytes[pos] === 0 && bytes[pos + 1] === 0 &&
+        bytes[pos + 2] === 1 && (bytes[pos + 3] & 0xe0) === 0xc0;
+      if (!audioStart && pid === -1) continue;
+      if (!audioStart || remaining !== 0) return null;
+      pid = packetId;
+      const headerSize = 3 + bytes[pos + 8];
+      remaining = (bytes[pos + 4] << 8 | bytes[pos + 5]) - headerSize;
+      pos += 6 + headerSize;
+      if (remaining <= 0 || pos > end) return null;
+    }
+    if (pid === -1) continue;
+    if ((bytes[p + 1] & 0x80) || (flags & 0xc0)) return null;
+    const counter = flags & 15;
+    if (lastCounter !== -1 && counter !== (lastCounter + 1) % 16) return null;
+    lastCounter = counter;
+    const length = Math.min(remaining, end - pos);
+    bytes.copyWithin(count, pos, pos + length);
+    count += length;
+    remaining -= length;
   }
-  if (!segUrls.length) throw new Error("M3U8 列表中未包含媒体分片");
-  if (segUrls.length > 600) {
-    throw new Error(`分片数过多（${segUrls.length} 片），建议启动本机 udl 后台用 FFmpeg 高速合并`);
+  const audio = bytes.subarray(0, count);
+  return remaining === 0 && isAdts(audio) ? audio : null;
+}
+
+function audioFromChunks(chunks, hls = false) {
+  const bytes = joinChunks(chunks);
+  if (hls && (isAdts(bytes) || bytes[0] === 0x47)) {
+    const audio = bytes[0] === 0x47 ? extractTsAac(bytes) : bytes;
+    if (audio) return { blob: new Blob([audio], { type: "audio/aac" }), ext: "aac" };
+  } else {
+    const buf = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer : bytes.slice().buffer;
+    const track = extractAudioFromMp4(buf);
+    if (track) {
+      const { ext, sampleRate, channels } = track;
+      const blob = new Blob([track.bytes], { type: ext === "mp3" ? "audio/mpeg" : "audio/aac" });
+      return { blob, ext, sampleRate, channels };
+    }
   }
+  throw new Error("未能从该视频流中无损分离 AAC/MP3 音轨，启动本机 udl 可自动转码 MP3");
+}
 
-  const allUrls = initMapUrl ? [initMapUrl, ...segUrls] : segUrls;
-  const chunks = new Array(allUrls.length);
-  let totalBytes = 0;
-  let nextIdx = 0;
-
+async function handleMergeHls(msg, job) {
+  let playlist = await loadPlaylist(msg.url, job);
+  const variant = selectVariant(playlist.lines, msg.extractAudio);
+  if (variant) playlist = await loadPlaylist(new URL(variant, playlist.url).href, job);
+  const { init, segments } = parseSegments(playlist);
+  const parts = init ? [init, ...segments] : segments;
+  const chunks = new Array(parts.length);
+  let next = 0;
   async function worker() {
-    while (true) {
-      const idx = nextIdx++;
-      if (idx >= allUrls.length) return;
-      const r = await fetch(allUrls[idx], { credentials: "include" });
-      if (!r.ok) throw new Error(`分片 #${idx + 1} 下载失败 (HTTP ${r.status})`);
-      const ab = await r.arrayBuffer();
-      totalBytes += ab.byteLength;
-      if (totalBytes > MAX_BYTES) {
-        throw new Error("合并体积超过浏览器独立模式上限（260MB），建议启动本机 udl 后台下载");
-      }
-      chunks[idx] = new Uint8Array(ab);
+    while (next < parts.length) {
+      const index = next++;
+      const { url, range } = parts[index];
+      chunks[index] = (await readMedia(url, job, range)).chunks;
     }
   }
+  await Promise.all(Array.from({ length: Math.min(5, parts.length) }, worker));
+  job.controller.signal.throwIfAborted();
 
-  const concurrency = Math.min(5, allUrls.length);
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
-  const isMp4 = Boolean(initMapUrl) || /\.m4s(?:[?#]|$)/i.test(segUrls[0]);
-  const ext = isMp4 ? "mp4" : "ts";
-  const mime = isMp4 ? "video/mp4" : "video/mp2t";
-  const blobUrl = URL.createObjectURL(new Blob(chunks, { type: mime }));
-  activeUrls.add(blobUrl);
-
-  return {
-    ok: true,
-    blobUrl,
-    ext,
-    size: totalBytes,
-    segmentCount: segUrls.length
-  };
+  const segmentCount = segments.length;
+  if (msg.extractAudio) return { ...audioFromChunks(chunks.flat(), true), segmentCount };
+  const isMp4 = Boolean(init) || /\.m4s(?:[?#]|$)/i.test(segments[0].url);
+  const blob = new Blob(chunks.flat(), { type: isMp4 ? "video/mp4" : "video/mp2t" });
+  return { blob, ext: isMp4 ? "mp4" : "ts", segmentCount };
 }
 
-async function handleConvertToGif(msg) {
+function waitForVideo(video, event, signal, start) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => finish(new Error("加载动图视频或定位帧超时")), 15000);
+    const onReady = () => finish();
+    const onError = () => finish(new Error("浏览器无法解码该视频流为 GIF"));
+    const onAbort = () => finish(signal.reason);
+    function finish(error) {
+      clearTimeout(timer);
+      video.removeEventListener(event, onReady);
+      video.removeEventListener("error", onError);
+      signal.removeEventListener("abort", onAbort);
+      if (error) reject(error);
+      else resolve();
+    }
+    video.addEventListener(event, onReady);
+    video.addEventListener("error", onError);
+    signal.addEventListener("abort", onAbort);
+    try {
+      start();
+    } catch (err) {
+      finish(err);
+    }
+  });
+}
+
+async function handleConvertToGif(msg, job) {
   if (typeof document === "undefined") {
     throw new Error("当前浏览器上下文不支持离线 GIF 转码，请启动本机 udl 后台");
   }
-  const buf = await fetchBuffer(msg.url);
-  const srcBlobUrl = URL.createObjectURL(new Blob([buf], { type: "video/mp4" }));
+  const { signal } = job.controller;
+  const source = await readMedia(msg.url, job);
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
   video.preload = "auto";
-  video.src = srcBlobUrl;
-
+  const mime = /^video\//i.test(source.mime) ? source.mime : "video/mp4";
+  const src = URL.createObjectURL(new Blob(source.chunks, { type: mime }));
+  source.chunks.length = 0;
   try {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("加载动图视频超时")), 15000);
-      video.onloadeddata = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      video.onerror = () => {
-        clearTimeout(timer);
-        reject(new Error("浏览器无法解码该视频流为 GIF"));
-      };
-    });
-
+    await waitForVideo(video, "loadeddata", signal, () => { video.src = src; });
     const duration = Number.isFinite(video.duration) && video.duration > 0 ? Math.min(video.duration, 18) : 3;
-    const maxW = Math.min(480, video.videoWidth || 480);
-    const scale = video.videoWidth > 0 ? maxW / video.videoWidth : 1;
-    const width = Math.max(16, Math.round((video.videoWidth || 320) * scale));
-    const height = Math.max(16, Math.round((video.videoHeight || 240) * scale));
-
+    const scale = Math.min(1, 480 / video.videoWidth, 960 / video.videoHeight);
+    const width = Math.max(16, Math.round(video.videoWidth * scale));
+    const height = Math.max(16, Math.round(video.videoHeight * scale));
     const fps = duration > 8 ? 10 : 12;
     const frameCount = Math.max(2, Math.min(160, Math.round(duration * fps)));
-    const delayCs = Math.round(100 / fps);
+    const delayCs = Math.round(duration * 100 / frameCount);
 
     const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    const frames = [];
-
+    const encoder = createGifEncoder({ width, height, delayCs });
     for (let i = 0; i < frameCount; i++) {
-      const t = Math.min(Math.max(0, duration - 0.03), (i / frameCount) * duration);
-      await new Promise((resolve) => {
-        const done = () => {
-          video.onseeked = null;
-          resolve();
-        };
-        if (Math.abs(video.currentTime - t) < 0.005) {
-          resolve();
-          return;
-        }
-        video.onseeked = done;
-        video.currentTime = t;
-      });
+      signal.throwIfAborted();
+      const t = Math.min(Math.max(0, duration - 0.03), i / frameCount * duration);
+      if (Math.abs(video.currentTime - t) >= 0.005) {
+        await waitForVideo(video, "seeked", signal, () => { video.currentTime = t; });
+      }
       ctx.drawImage(video, 0, 0, width, height);
-      frames.push(ctx.getImageData(0, 0, width, height).data);
+      reserve(job, encoder.addFrame(ctx.getImageData(0, 0, width, height).data));
     }
-
-    const gifBytes = encodeGif({ width, height, frames, delayCs });
-    const blobUrl = URL.createObjectURL(new Blob([gifBytes], { type: "image/gif" }));
-    activeUrls.add(blobUrl);
-    return {
-      ok: true,
-      blobUrl,
-      ext: "gif",
-      size: gifBytes.byteLength,
-      width,
-      height,
-      frameCount: frames.length
-    };
+    const blob = new Blob(encoder.finish(), { type: "image/gif" });
+    return { blob, ext: "gif", width, height, frameCount };
   } finally {
-    video.src = "";
-    URL.revokeObjectURL(srcBlobUrl);
+    URL.revokeObjectURL(src);
+    video.removeAttribute("src");
+    video.load();
   }
 }
 
-async function handleCreateBlob(msg) {
-  if (msg.dataUrl) {
-    const r = await fetch(msg.dataUrl);
-    const blob = await r.blob();
-    const blobUrl = URL.createObjectURL(blob);
-    activeUrls.add(blobUrl);
-    return { ok: true, blobUrl, size: blob.size };
-  }
+async function handleCreateBlob(msg, job) {
   if (msg.text !== undefined) {
-    const blob = new Blob([msg.text], { type: msg.mime || "application/octet-stream" });
-    const blobUrl = URL.createObjectURL(blob);
-    activeUrls.add(blobUrl);
-    return { ok: true, blobUrl, size: blob.size };
+    return { blob: new Blob([msg.text], { type: msg.mime || "application/octet-stream" }) };
   }
-  if (msg.url) {
-    const ab = await fetchBuffer(msg.url);
-    const blob = new Blob([ab], { type: msg.mime || "application/octet-stream" });
-    const blobUrl = URL.createObjectURL(blob);
-    activeUrls.add(blobUrl);
-    return { ok: true, blobUrl, size: blob.size };
-  }
-  throw new Error("Invalid blob payload");
+  if (!msg.dataUrl && !msg.url) throw new Error("Invalid blob payload");
+  const media = await readMedia(msg.dataUrl || msg.url, job);
+  return { blob: new Blob(media.chunks, { type: msg.mime || media.mime || "application/octet-stream" }) };
 }
 
 export function revokeBlobUrl(blobUrl) {
   if (!blobUrl) return;
-  try {
-    URL.revokeObjectURL(blobUrl);
-    activeUrls.delete(blobUrl);
-  } catch {
-    // Ignore
-  }
+  bufferedBytes -= activeUrls.get(blobUrl) || 0;
+  activeUrls.delete(blobUrl);
+  URL.revokeObjectURL(blobUrl);
 }
 
 export async function runMediaAction(msg) {
-  if (msg.action === "extractAudio") return handleExtractAudio(msg);
-  if (msg.action === "convertToGif") return handleConvertToGif(msg);
-  if (msg.action === "mergeHls") return handleMergeHls(msg);
-  if (msg.action === "createBlob") return handleCreateBlob(msg);
-  throw new Error(`Unknown media action: ${msg.action}`);
+  if (msg.action === "cancel") {
+    const controller = jobs.get(msg.taskId);
+    controller?.abort(new DOMException("已取消", "AbortError"));
+    return { ok: true, canceled: !!controller };
+  }
+  const job = { controller: new AbortController(), bytes: 0 };
+  if (msg.taskId) jobs.set(msg.taskId, job.controller);
+  try {
+    let result;
+    switch (msg.action) {
+      case "mergeHls": result = await handleMergeHls(msg, job); break;
+      case "extractAudio": result = audioFromChunks((await readMedia(msg.url, job)).chunks); break;
+      case "convertToGif": result = await handleConvertToGif(msg, job); break;
+      case "createBlob": result = await handleCreateBlob(msg, job); break;
+      default: throw new Error("Unknown media action: " + msg.action);
+    }
+    job.controller.signal.throwIfAborted();
+    const { blob, ...info } = result;
+    checkBudget(blob.size - job.bytes);
+    const blobUrl = URL.createObjectURL(blob);
+    activeUrls.set(blobUrl, blob.size);
+    bufferedBytes += blob.size; // Replace input and encoder reservations in finally.
+    return { ok: true, blobUrl, size: blob.size, ...info };
+  } catch (err) {
+    // An error in one HLS reader must stop the other in-flight requests.
+    job.controller.abort();
+    throw err;
+  } finally {
+    bufferedBytes -= job.bytes;
+    if (msg.taskId) jobs.delete(msg.taskId);
+  }
 }

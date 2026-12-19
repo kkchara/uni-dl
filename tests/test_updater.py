@@ -57,14 +57,21 @@ def test_sync_extension_files_cleans_stale_and_protects_unrelated_dir(tmp_path: 
     (src / "icons" / "icon16.png").write_bytes(b"png")
 
     dest = tmp_path / "dest"
-    dest.mkdir()
-    (dest / "manifest.json").write_text(json.dumps({"name": "uni-dl 拖放下载器", "version": "0.4.0"}), encoding="utf-8")
-    (dest / "old_obsolete.js").write_text("stale", encoding="utf-8")
+    previous = tmp_path / "old"
+    previous.mkdir()
+    (previous / "manifest.json").write_text(json.dumps({"name": "uni-dl 拖放下载器", "version": "0.4.0"}), encoding="utf-8")
+    (previous / "old_obsolete.js").write_text("stale", encoding="utf-8")
+    (previous / "modified.js").write_text("old", encoding="utf-8")
+    updater.sync_extension_files(previous, dest)
+    (dest / "modified.js").write_text("edited", encoding="utf-8")
+    (dest / "user.js").write_text("mine", encoding="utf-8")
 
     copied = updater.sync_extension_files(src, dest)
     assert copied == 3
     assert updater.read_extension_version(dest) == "0.5.0"
     assert not (dest / "old_obsolete.js").exists()
+    assert (dest / "user.js").read_text(encoding="utf-8") == "mine"
+    assert (dest / "modified.js").read_text(encoding="utf-8") == "edited"
     assert (dest / "icons" / "icon16.png").is_file()
 
     # Refuse to overwrite an unrelated non-empty directory
@@ -114,6 +121,38 @@ def test_upgrade_extension_syncs_custom_dir_from_bundled(tmp_path: Path, monkeyp
     assert res.after == "0.4.9"
     assert Path(out_dir) == custom.resolve()
     assert updater.read_extension_version(custom) == "0.4.9"
+
+    # A bundled version that lags behind the separately installed extension must not replace it.
+    (bundled / "manifest.json").write_text(json.dumps({"name": "uni-dl", "version": "0.4.8"}))
+    res, changed, _ = updater.upgrade_extension(target_dir=str(custom))
+    assert res.ok and not changed
+    assert updater.read_extension_version(custom) == "0.4.9"
+
+
+def test_sync_preserves_legacy_user_files_and_rolls_back_failed_install(tmp_path, monkeypatch):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    for folder, ver in ((src, "2.0"), (dest, "1.0")):
+        folder.mkdir()
+        (folder / "manifest.json").write_text(json.dumps({"name": "uni-dl", "version": ver}))
+        (folder / "dock.js").write_text(ver)
+    (dest / "notes.txt").write_text("personal")
+    replace = Path.replace
+
+    def fail_manifest(self, target):
+        if target == dest / "manifest.json":
+            raise PermissionError("busy")
+        return replace(self, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_manifest)
+        with pytest.raises(PermissionError):
+            updater.sync_extension_files(src, dest)
+    assert (dest / "dock.js").read_text() == "1.0"
+    assert updater.read_extension_version(dest) == "1.0"
+    assert not (dest / updater._FILE_INDEX).exists()
+    updater.sync_extension_files(src, dest)
+    assert (dest / "notes.txt").read_text() == "personal"
+    assert (dest / "dock.js").read_text() == "2.0"
 
 
 def test_is_firefox_extension_dir_and_startup_auto_update(tmp_path: Path, monkeypatch):

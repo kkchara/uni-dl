@@ -149,6 +149,9 @@ if ($NoAutostart) {
 } else {
     & udl autostart enable
 }
+if ($LASTEXITCODE -ne 0) {
+    throw "后台启动或自启动配置失败，请运行 udl serve --status 检查。"
+}
 
 $extDir = (& udl ext --path 2>$null | Out-String).Trim()
 Write-Host ""

@@ -22,7 +22,9 @@ def test_extension_manifest_and_files():
     assert "contextMenus" not in data.get("permissions", [])
     assert "downloads" in data["permissions"]
     assert "webRequest" in data["permissions"]
+    assert "alarms" in data["permissions"]
     assert "offscreen" in data["permissions"]
+    assert "alarms" in data["permissions"]
     assert "default_popup" not in data.get("action", {})
     for rel in (
         "background.js",
@@ -311,7 +313,9 @@ def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Pa
         c_manifest = json.loads(cz.read("manifest.json").decode("utf-8"))
         assert c_manifest["version"] == __version__
         assert "offscreen" in c_manifest["permissions"]
+        assert "alarms" in c_manifest["permissions"]
         assert "downloads.ui" in c_manifest["permissions"]
+        assert "alarms" in c_manifest["permissions"]
         assert c_manifest["background"]["service_worker"] == "background.js"
 
     with zipfile.ZipFile(firefox_zip, "r") as fz:
@@ -323,7 +327,9 @@ def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Pa
         f_manifest = json.loads(fz.read("manifest.json").decode("utf-8"))
         assert f_manifest["version"] == __version__
         assert "offscreen" not in f_manifest["permissions"]
+        assert "alarms" in f_manifest["permissions"]
         assert "downloads.ui" not in f_manifest["permissions"]
+        assert "alarms" in f_manifest["permissions"]
         assert f_manifest["background"] == {"page": "background_firefox.html"}
         gecko = f_manifest["browser_specific_settings"]["gecko"]
         assert gecko["id"] == "uni-dl@kkchara.github.io"

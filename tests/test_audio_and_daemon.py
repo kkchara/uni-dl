@@ -113,4 +113,16 @@ def test_query_process_memory_mb_current_process():
         assert mem["working_set_mb"] > 1.0
         assert mem["private_mb"] > 1.0
     else:
-        assert mem is None
+        if mem is not None:
+            assert mem["working_set_mb"] > 0
+            assert mem["private_mb"] >= 0
+            assert mem["peak_ws_mb"] >= mem["working_set_mb"]
+
+
+def test_posix_memory_unavailable(monkeypatch):
+    import uni_dl.autostart as autostart
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "is_file", lambda _: False)
+    monkeypatch.setattr(autostart.shutil, "which", lambda _: None)
+    assert query_process_memory_mb(1234) is None

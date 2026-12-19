@@ -154,14 +154,10 @@ function pushU16(out, v) {
   out.push(v & 0xff, (v >> 8) & 0xff);
 }
 
-/**
- * Encode RGBA frames into a complete looping GIF89a Uint8Array.
- * @param {{ width: number, height: number, frames: Array<Uint8ClampedArray|Uint8Array>, delayCs?: number }} opts
- */
-export function encodeGif({ width, height, frames, delayCs = 8 }) {
-  if (!width || !height || !frames?.length) {
-    throw new Error("No frames to encode as GIF");
-  }
+// Encode each frame immediately. The browser can form a Blob directly from the
+// compressed chunks without retaining the RGBA frames or copying the entire GIF.
+export function createGifEncoder({ width, height, delayCs = 8 }) {
+  if (!width || !height) throw new Error("Invalid GIF dimensions");
   const chunks = [];
   const header = [];
   // Signature "GIF89a"
@@ -183,8 +179,10 @@ export function encodeGif({ width, height, frames, delayCs = 8 }) {
   );
 
   const safeDelay = Math.max(2, Math.min(65535, Math.round(delayCs)));
+  const headerCount = chunks.length;
 
-  for (const rgba of frames) {
+  function addFrame(rgba) {
+    if (rgba.length !== width * height * 4) throw new Error("Invalid RGBA frame size");
     const indexed = quantizeRgbaFrame(rgba, width, height);
     const lzw = lzwEncode(indexed);
 
@@ -216,11 +214,22 @@ export function encodeGif({ width, height, frames, delayCs = 8 }) {
     }
     blockBuf[p] = 0x00;
     chunks.push(blockBuf);
+    return frameHead.length + blockBuf.byteLength;
   }
 
-  // GIF Trailer
-  chunks.push(new Uint8Array([0x3b]));
+  function finish() {
+    if (chunks.length === headerCount) throw new Error("No frames to encode as GIF");
+    return [...chunks, new Uint8Array([0x3b])];
+  }
 
+  return { addFrame, finish };
+}
+
+/** Encode a list of RGBA frames into one GIF89a Uint8Array. */
+export function encodeGif({ width, height, frames, delayCs = 8 }) {
+  const encoder = createGifEncoder({ width, height, delayCs });
+  for (const rgba of frames) encoder.addFrame(rgba);
+  const chunks = encoder.finish();
   let total = 0;
   for (const c of chunks) total += c.byteLength;
   const out = new Uint8Array(total);

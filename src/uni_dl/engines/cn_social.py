@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ..cookies import cookies_for_url, load_netscape_cookies
+from ..cookies import get_with_cookies, load_netscape_cookies
 from .base import (
     ANDROID_UA,
     DESKTOP_UA,
@@ -19,11 +19,9 @@ from .base import (
     DownloadRequest,
     DownloadResult,
     ProgressCallback,
-    build_cookie_header,
-    ensure_output_dir,
+    download_workspace,
+    finish_download,
     make_http_session,
-    maybe_convert_videos_to_gif,
-    maybe_extract_audio,
     probe_mp4_header,
     sanitize_filename,
 )
@@ -114,11 +112,8 @@ def _guess_img_ext(url: str, default: str = "jpg") -> str:
     return default
 
 
-def _request_cookies(req: DownloadRequest, url: str) -> dict[str, str]:
-    cookie_list = list(req.cookies)
-    if not cookie_list and req.cookies_file:
-        cookie_list = load_netscape_cookies(req.cookies_file)
-    return cookies_for_url(cookie_list, url)
+def _request_cookies(req: DownloadRequest) -> list[dict]:
+    return req.cookies or (load_netscape_cookies(req.cookies_file) if req.cookies_file else [])
 
 
 # ---------------------------------------------------------------------------
@@ -158,13 +153,12 @@ def _extract_douyin(req: DownloadRequest) -> ExtractedPost:
     headers = {"User-Agent": MOBILE_UA, "Referer": "https://www.douyin.com/"}
     session = make_http_session(proxy=req.proxy)
     session.cookies.set("gfkadpd", "1243,16720", domain=".iesdouyin.com")
-    for k, v in _request_cookies(req, req.url).items():
-        session.cookies.set(k, v)
+    cookies = _request_cookies(req)
 
     aweme_id = _douyin_work_id(req.url)
     page_html = ""
     if not aweme_id:
-        resp = session.get(req.url, headers=headers, timeout=20, allow_redirects=True)
+        resp = get_with_cookies(session, req.url, headers=headers, cookies=cookies, timeout=20)
         final_url = str(resp.url)
         page_html = resp.text
         aweme_id = _douyin_work_id(final_url)
@@ -186,7 +180,7 @@ def _extract_douyin(req: DownloadRequest) -> ExtractedPost:
         if attempt > 0:
             time.sleep(0.5)
         share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
-        resp = session.get(share_url, headers=headers, timeout=20, allow_redirects=True)
+        resp = get_with_cookies(session, share_url, headers=headers, cookies=cookies, timeout=20)
         page_html = resp.text
 
     if not item:
@@ -343,25 +337,17 @@ def _extract_xiaohongshu(req: DownloadRequest) -> ExtractedPost:
     headers = {"User-Agent": req.user_agent or DESKTOP_UA, "Referer": "https://www.xiaohongshu.com/"}
     session = make_http_session(proxy=req.proxy)
     url = req.url
-    matched_cookies = _request_cookies(req, url)
-    if matched_cookies:
-        headers["Cookie"] = build_cookie_header(matched_cookies)
-
     m = _XHS_RE.match(url)
     note_id = m.group("id") if m else None
+    resp = get_with_cookies(session, url, headers=headers, cookies=_request_cookies(req), timeout=20)
     if not note_id:
-        resp = session.get(url, headers=headers, timeout=20, allow_redirects=True)
         url = str(resp.url)
         m2 = re.search(r"/(?:explore|discovery/item|user/profile/[\da-f]+)/([\da-f]{24})", url, re.I)
         if not m2:
             raise RuntimeError("Could not resolve Xiaohongshu note ID from shortlink")
         note_id = m2.group(1)
-        html_text = resp.text
-    else:
-        resp = session.get(url, headers=headers, timeout=20, allow_redirects=True)
-        html_text = resp.text
 
-    note = parse_xhs_initial_state(html_text, note_id)
+    note = parse_xhs_initial_state(resp.text, note_id)
     if not note:
         raise RuntimeError(
             "Xiaohongshu returned no note data (ensure share link includes xsec_token or pass browser cookies)"
@@ -620,45 +606,46 @@ def run(
         else:
             post = _extract_kuaishou(req)
 
-        out_root = ensure_output_dir(req.output_dir)
-        safe_title = sanitize_filename(post.title, max_len=80, fallback=f"{platform}_{post.post_id}")
-        multi = len(post.items) > 1
-        dest_dir = (out_root / f"{safe_title} [{post.post_id}]") if multi else out_root
+        with download_workspace(req) as out_root:
+            safe_title = sanitize_filename(post.title, max_len=80, fallback=f"{platform}_{post.post_id}")
+            multi = len(post.items) > 1
+            dest_dir = (out_root / f"{safe_title} [{post.post_id}]") if multi else out_root
 
-        saved: list[str] = []
-        total = len(post.items)
-        width = max(2, len(str(total)))
+            saved: list[str] = []
+            cookies = _request_cookies(req) if platform in ("xiaohongshu", "douyin") else []
+            total = len(post.items)
+            width = max(2, len(str(total)))
 
-        for idx, item in enumerate(post.items, 1):
-            if cancel and cancel.is_set():
-                raise InterruptedError("Download cancelled")
-            if multi:
-                tag = "_live" if item.kind == "live" else ""
-                fname = f"{safe_title[:40]}_{idx:0{width}d}{tag}.{item.ext or 'bin'}"
-            else:
-                fname = f"{safe_title} [{post.post_id}].{item.ext or 'mp4'}"
+            for idx, item in enumerate(post.items, 1):
+                if cancel and cancel.is_set():
+                    raise InterruptedError("Download cancelled")
+                if multi:
+                    tag = "_live" if item.kind == "live" else ""
+                    fname = f"{safe_title[:40]}_{idx:0{width}d}{tag}.{item.ext or 'bin'}"
+                else:
+                    fname = f"{safe_title} [{post.post_id}].{item.ext or 'mp4'}"
 
-            def _item_progress(pct: float | None, msg: str, i: int = idx) -> None:
-                if on_progress:
-                    overall = ((i - 1) + (pct / 100.0 if pct is not None else 0.5)) / total * 100.0
-                    on_progress(overall, f"[{i}/{total}] {msg}")
+                def _item_progress(pct: float | None, msg: str, i: int = idx) -> None:
+                    if on_progress:
+                        overall = ((i - 1) + (pct / 100.0 if pct is not None else 0.5)) / total * 100.0
+                        on_progress(overall, f"[{i}/{total}] {msg}")
 
-            path = download_file_url(
-                item.url,
-                dest_dir,
-                filename=fname,
-                headers=item.headers,
-                proxy=req.proxy,
-                on_progress=_item_progress,
-                cancel=cancel,
-                alt_urls=item.alt_urls,
-            )
-            saved.append(str(path))
+                path = download_file_url(
+                    item.url,
+                    dest_dir,
+                    filename=fname,
+                    headers=item.headers,
+                    cookies=cookies,
+                    proxy=req.proxy,
+                    on_progress=_item_progress,
+                    cancel=cancel,
+                    alt_urls=item.alt_urls,
+                )
+                saved.append(str(path))
 
-        if req.audio_only and on_progress:
-            on_progress(95.0, "Extracting MP3 audio via FFmpeg...")
-        saved = maybe_extract_audio(saved, req)
-        saved = maybe_convert_videos_to_gif(saved, req)
+            if req.audio_only and on_progress:
+                on_progress(95.0, "Extracting MP3 audio via FFmpeg...")
+            saved = finish_download(saved, req, out_root, cancel)
         return DownloadResult(
             ok=True,
             url=req.url,

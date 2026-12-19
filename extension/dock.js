@@ -1,5 +1,5 @@
-/* uni-dl v0.3.0 In-Page Drag-to-Element Floating Dock
- * Zero DOM footprint until toggled via toolbar click or Alt+D (or pinned).
+/* uni-dl In-Page Drag-to-Element Floating Dock
+ * Zero DOM footprint until toggled via toolbar click or Alt+Shift+D.
  * Three direct draggable pills: 视频 (video), 音频 (audio), 泛图片 (broad image/GIF/SVG/Canvas/gallery).
  */
 (() => {
@@ -27,9 +27,9 @@
   let storageChangeListener = null;
   let barResizeObserver = null;
   let resizeListener = null;
+  let cancelActiveDrag = null;
   let sniffExpanded = true;
   let dismissedAlertKey = "";
-  let toastedMismatchKey = "";
   const cancelArmUntil = new Map(); // taskId -> epoch ms until second click cancels
 
   // -------------------------------------------------------------------------
@@ -145,6 +145,78 @@
     );
   }
 
+  const PLAYER_SELECTOR =
+    'xg-video-container, .xgplayer, .bpx-player-container, .html5-video-player, .video-container, .player, [data-testid="videoPlayer"], [data-testid="videoComponent"], [data-testid="gifPlayer"]';
+  const GALLERY_SELECTOR =
+    'article, [role="article"], figure, .post, .card, [class$="-card"], [class*="-card "], [class*="gallery" i], [class*="album" i], .photo-grid, .image-grid';
+  const ACTION_NAME = /(?:^|[-_ ])(?:unlike|likes?|liked|dislike|digg|replies|reply|comments?|repost|retweet|share|bookmark|favorite|favourite|collect|follow|unfollow|subscribe|vote|upvote|downvote|donate|report|more-actions)(?:$| |[-_](?:btn|button|icon|action|count|control|trigger)(?:$|[-_ ]))/i;
+  const ACTION_LABEL = /^(?:赞|点赞|取消赞|取消点赞|点踩|评论|回复|转发|分享|收藏|关注|投币|举报|like|unlike|share|reply|follow|repost|comment|bookmark)(?:按钮)?(?:\s*[\d.,万k]+)?$/i;
+
+  // Inspect the topmost target before looking through a transparent media shield.
+  // A like icon may be inside a tweet AND directly over the playing video.
+  function isUnrelatedControl(start, gifRect) {
+    if (start.closest(
+      'input, textarea, select, option, label, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="slider"], [role="switch"], [role="checkbox"], [role="menuitem"], [role="tab"], [role="toolbar"]'
+    )) return true;
+    const control = start.closest('button, [role="button"], [aria-pressed]');
+    // Plain divs can be action buttons. Match local control names, not arbitrary
+    // words in a post title or a distant ancestor such as ".follow-feed".
+    let depth = 0;
+    for (let el = start; el && !el.matches("article, [role=article], main, body, html"); el = el.parentElement) {
+      if (depth++ >= 4 && !control) break;
+      const hint = ["id", "class", "data-testid", "data-e2e"]
+        .map((key) => el.getAttribute(key) || "").join(" ").replace(/([a-z])([A-Z])/g, "$1-$2");
+      const label = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+      if (ACTION_NAME.test(hint)) return true;
+      if (el.matches("video, audio, picture, canvas, img")) continue;
+      if (ACTION_LABEL.test(label)) return true;
+      if (el === start && !el.childElementCount && ACTION_LABEL.test(el.textContent.trim())) return true;
+      if (el === control) {
+        // X puts a transparent role=button layer over a GIF, often without
+        // a play label or a video descendant. Only exempt the media surface.
+        if (gifRect) {
+          const bounds = el.getBoundingClientRect();
+          if (/(?:\bgif\b|\bplay\b|\bpause\b|播放|暂停)/i.test(hint + " " + label) ||
+              (bounds.width >= gifRect.width * 0.8 && bounds.height >= gifRect.height * 0.8)) {
+            continue;
+          }
+        }
+        // A thumbnail wrapped in a button or a player's central play overlay
+        // still refers to the media. Other buttons are never drop targets.
+        const play = /(?:^|[^a-z])play(?:[^a-z]|$)|播放/i.test(hint + " " + label) && el.closest(PLAYER_SELECTOR);
+        const media = el.querySelector("video, audio, img, canvas")?.getBoundingClientRect();
+        return !play && !(media?.width >= 48 && media.height >= 36);
+      }
+      if (el.matches(PLAYER_SELECTOR)) break;
+    }
+    return false;
+  }
+
+  function dropLink(anchor, baseHref, mode, ox, oy) {
+    const raw = anchor.getAttribute("href")?.trim();
+    if (!raw || raw.startsWith("#")) return null;
+    const href = toAbsHttp(raw, baseHref);
+    if (!href) return null;
+    const { hostname, pathname, searchParams } = new URL(href);
+    const type = (anchor.getAttribute("type") || "").toLowerCase();
+    const image = /\.(?:jpe?g|png|gif|webp|avif|bmp|heic|svg)$/i.test(pathname) || type.startsWith("image/")
+      || /^(?:jpe?g|png|gif|webp|avif)$/i.test(searchParams.get("format"));
+    const video = /\.(?:mp4|webm|m4v|mov|flv|mkv|avi|m3u8|mpd)$/i.test(pathname) || type.startsWith("video/");
+    const audio = /\.(?:aac|mp3|m4a|opus|ogg|wav|flac)$/i.test(pathname) || type.startsWith("audio/");
+    const post = isSinglePostPage(href) || /^\/(?:embed|photo|live)\/[\w-]+/i.test(pathname)
+      || (/(?:^|\.)weibo\.(?:com|cn)$/i.test(hostname) && pathname.startsWith("/detail/"))
+      || (/(?:^|\.)vimeo\.com$/i.test(hostname) && /^\/\d+/.test(pathname))
+      || (pathname === "/watch" && searchParams.has("v"))
+      || (/^(?:youtu\.be|b23\.tv|v\.douyin\.com|v\.kuaishou\.com|xhslink\.(?:com|cn)|v[tm]\.tiktok\.com)$/i.test(hostname) && pathname.length > 1);
+    if ((image && mode !== "image") || (audio && mode !== "audio") || !(image || video || audio || post)) return null;
+    const targetKind = image ? "direct-image" : video || audio ? "media-url" : "permalink";
+    return {
+      rect: getRectWithOffset(anchor, ox, oy),
+      badge: "媒体链接 · " + hostname,
+      payload: { mode, targetKind, url: href, pageUrl: baseHref, title: anchor.textContent?.trim() || document.title }
+    };
+  }
+
   function resolveSocialCard(start, doc = document, loc = location) {
     const host = loc.hostname.toLowerCase();
     const baseHref = loc.href;
@@ -161,21 +233,18 @@
 
     // Douyin
     if (/(?:^|\.)(?:ies)?douyin\.com$/.test(host)) {
-      const vidNode =
-        (start && start.closest("[data-e2e-vid]")) ||
-        doc.querySelector('[data-e2e="feed-active-video"][data-e2e-vid]') ||
-        doc.querySelector('[data-e2e="feed-active-video"] [data-e2e-vid]');
+      const card = start?.closest('[data-e2e="feed-active-video"], [data-e2e="scroll-list"] li, .video-card, li');
+      const vidNode = start?.closest("[data-e2e-vid]") || card?.querySelector("[data-e2e-vid]");
       const vid = vidNode && vidNode.getAttribute("data-e2e-vid");
       if (vid && /^\d{15,22}$/.test(vid)) {
         return { url: `https://www.douyin.com/video/${vid}`, el: vidNode, tag: `抖音 #${vid.slice(-6)}` };
       }
-      if (start) {
-        const card = start.closest('[data-e2e="feed-active-video"], [data-e2e="scroll-list"] li, .video-card, li');
-        const u = findFirstHref(card, ['a[href*="/video/"]', 'a[href*="/note/"]'], /\/(?:video|note)\/\d+/, baseHref);
-        if (u) return { url: u, el: card, tag: "抖音作品" };
-      }
+      const u = findFirstHref(card, ['a[href*="/video/"]', 'a[href*="/note/"]'], /\/(?:video|note)\/\d+/, baseHref);
+      if (u) return { url: u, el: card, tag: "抖音作品" };
       const m = baseHref.match(/[?&](?:modal_id|aweme_id)=(\d{15,22})/);
-      if (m) return { url: `https://www.douyin.com/video/${m[1]}`, el: start, tag: `抖音 #${m[1].slice(-6)}` };
+      if (m && card?.matches('[data-e2e="feed-active-video"]')) {
+        return { url: "https://www.douyin.com/video/" + m[1], el: card, tag: "抖音 #" + m[1].slice(-6) };
+      }
     }
 
     // Xiaohongshu / RedNote
@@ -188,8 +257,8 @@
         baseHref
       );
       if (u) return { url: u, el: card, tag: "小红书笔记" };
-      if (/\/(?:explore|discovery\/item)\/[\da-f]{24}/i.test(baseHref)) {
-        return { url: baseHref, el: card || start, tag: "小红书笔记" };
+      if (card?.id === "noteContainer" && /\/(?:explore|discovery\/item)\/[\da-f]{24}/i.test(baseHref)) {
+        return { url: baseHref, el: card, tag: "小红书笔记" };
       }
     }
 
@@ -312,14 +381,76 @@
     return r && r.width > 0 && r.height > 0 && x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad;
   }
 
-  function deriveDirectGifVideoUrl(videoEl, baseHref) {
-    const direct = directMediaSrc(videoEl, baseHref);
-    if (direct) return direct;
-    // X / Twitter GIF players with preload="none" often expose poster tweet_video_thumb/<ID>.jpg before src loads
-    const poster = videoEl.poster || videoEl.getAttribute("poster") || "";
-    const m = poster.match(/pbs\.twimg\.com\/tweet_video_thumb\/([A-Za-z0-9_-]+)/i);
+  function tweetGifFromPoster(poster) {
+    const m = poster?.match(/^https?:\/\/pbs\.twimg\.com\/tweet_video_thumb\/([\w-]+)(?=[.?:#]|$)/i);
     if (m) return `https://video.twimg.com/tweet_video/${m[1]}.mp4`;
     return "";
+  }
+
+  function deriveDirectGifVideoUrl(videoEl, baseHref) {
+    return directMediaSrc(videoEl, baseHref) ||
+      tweetGifFromPoster(videoEl.poster || videoEl.getAttribute("poster"));
+  }
+
+  function singleGifResult(rect, url, pageUrl) {
+    return {
+      rect, badge: "单个动图 → GIF",
+      payload: { mode: "image", targetKind: "gif-video", isGifHint: true, isSingleDirect: true,
+                 url, pageUrl, title: document.title }
+    };
+  }
+
+  function tweetGifAtPoint(stack, doc, loc, ox, oy, x, y) {
+    if (!/(?:^|\.)(?:x|twitter)\.com$/i.test(loc.hostname)) return null;
+    // The poster, play button and video can be siblings. Never take the first
+    // video of a tweet: mixed-media posts can have several independent players.
+    const slot = stack[0].closest('[data-testid="videoComponent"], [data-testid="gifPlayer"], [data-testid="tweetPhoto"]') ||
+      stack[0].closest('[data-testid="videoPlayer"], a[href*="/video/"]');
+    const candidates = new Set(stack.filter(el => el.matches('video, img, [style*="tweet_video_thumb"]')));
+    if (slot) {
+      candidates.add(slot);
+      for (const el of slot.querySelectorAll('video, img, [style*="tweet_video_thumb"]')) candidates.add(el);
+    }
+    let posterHit = null;
+    let playerRect = null;
+    for (const el of candidates) {
+      const r = getRectWithOffset(el, ox, oy);
+      if (!pointInRect(r, x, y, 0)) continue;
+      if (el.tagName === "VIDEO") {
+        const url = deriveDirectGifVideoUrl(el, loc.href);
+        if (/^https?:\/\/video\.twimg\.com\/tweet_video\//i.test(url) ||
+            (url && slot?.matches('[data-testid="gifPlayer"]'))) {
+          return singleGifResult(r, url, loc.href);
+        }
+        if (!url) playerRect = r;
+      } else {
+        const poster = el.tagName === "IMG" ? el.currentSrc || el.src || bestFromSrcset(el.srcset, loc.href)
+                                             : extractBgImageUrl(el, loc.href);
+        const url = tweetGifFromPoster(poster);
+        if (url) posterHit = singleGifResult(r, url, loc.href);
+      }
+    }
+    if (posterHit) return posterHit;
+    if (!playerRect && slot && !slot.querySelector("video") &&
+        (slot.matches('[data-testid="gifPlayer"]') || stack[0].closest('a[href*="/status/"][href*="/video/"]'))) {
+      playerRect = getRectWithOffset(slot, ox, oy);
+    }
+    if (!playerRect) return null;
+
+    // An unstarted or blob-backed player may expose only the 1-based position
+    // in /status/<tweet>/video/<n>. Carry it through to the media resolver.
+    const link = stack[0].closest('a[href*="/video/"]') ||
+      Array.from(slot?.querySelectorAll('a[href*="/video/"]') || [])
+        .find(a => pointInRect(getRectWithOffset(a, ox, oy), x, y, 0));
+    const href = toAbsHttp(link?.getAttribute("href"), loc.href) ||
+      resolveSocialCard(stack[0], doc, loc)?.url || loc.href;
+    const match = href.match(/^(https?:\/\/(?:[\w-]+\.)*(?:x|twitter)\.com\/(?:[^/?#]+\/)*status\/\d+)(?:\/video\/(\d+))?(?:[/?#]|$)/i);
+    if (!match) return null;
+    return {
+      rect: playerRect, badge: "单个动图 → GIF",
+      payload: { mode: "image", targetKind: "gif-video", isGifHint: true, twitterMediaIndex: Number(match[2]) || undefined,
+                 url: match[1], pageUrl: loc.href, title: document.title }
+    };
   }
 
   function buildSingleImageResult(imgEl, ox, oy, baseHref, prefix = "单图") {
@@ -357,24 +488,8 @@
 
   function buildSingleGifVideoResult(videoEl, doc, loc, ox, oy, baseHref) {
     const r = getRectWithOffset(videoEl, ox, oy);
-    // CRITICAL: prefer the direct single video/GIF URL (e.g. video.twimg.com/tweet_video/xxx.mp4)
-    // BEFORE falling back to the whole post permalink, so dropping on 1 GIF never downloads the whole gallery!
     const direct = deriveDirectGifVideoUrl(videoEl, baseHref);
-    if (direct) {
-      return {
-        rect: r,
-        badge: "单个动图 → GIF",
-        payload: {
-          mode: "image",
-          targetKind: "gif-video",
-          isGifHint: true,
-          isSingleDirect: true,
-          url: direct,
-          pageUrl: baseHref,
-          title: document.title
-        }
-      };
-    }
+    if (direct) return singleGifResult(r, direct, baseHref);
     const card = resolveSocialCard(videoEl, doc, loc);
     const targetUrl = card?.url || baseHref;
     return {
@@ -397,14 +512,14 @@
     const videos = Array.from(root.querySelectorAll("video"));
     for (const v of videos) {
       const r = getRectWithOffset(v, ox, oy);
-      if (r.width >= 36 && r.height >= 36 && pointInRect(r, x, y, 6)) {
+      if (r.width >= 36 && r.height >= 36 && pointInRect(r, x, y, 0)) {
         return buildSingleGifVideoResult(v, doc, loc, ox, oy, baseHref);
       }
     }
     const imgs = Array.from(root.querySelectorAll("img"));
     for (const im of imgs) {
       const r = getRectWithOffset(im, ox, oy);
-      if (r.width >= 36 && r.height >= 36 && pointInRect(r, x, y, 4)) {
+      if (r.width >= 36 && r.height >= 36 && pointInRect(r, x, y, 0)) {
         const res = buildSingleImageResult(im, ox, oy, baseHref, "单图");
         if (res) return res;
       }
@@ -412,7 +527,7 @@
     return null;
   }
 
-  function inspectImageTarget(stack, doc, loc, ox, oy, x, y) {
+  function inspectImageTarget(stack, doc, loc, ox, oy, x, y, link = null) {
     const baseHref = loc.href;
     const start = stack[0] || null;
 
@@ -527,7 +642,7 @@
 
       // Check immediate child image or descendant media strictly containing pointer (x, y)
       const childImg = el.querySelector && el.querySelector(":scope > img, :scope > picture > img");
-      if (childImg) {
+      if (childImg && pointInRect(getRectWithOffset(childImg, ox, oy), x, y, 0)) {
         const res = buildSingleImageResult(childImg, ox, oy, baseHref, "单图");
         if (res) return res;
       }
@@ -548,10 +663,15 @@
 
     // 1b. Deep point-in-rect piercing inside nearest card/wrapper (catches nested sibling shields over a specific photo/GIF)
     if (start && start.closest) {
-      const scope = start.closest("article, figure, li, section") || start.parentElement;
-      const pointHit = findPointHitMediaInside(scope, x, y, ox, oy, doc, loc, baseHref);
-      if (pointHit) return pointHit;
+      const scope = start.closest(GALLERY_SELECTOR) || start.parentElement;
+      if (scope && !scope.matches("html, body, main")) {
+        const pointHit = findPointHitMediaInside(scope, x, y, ox, oy, doc, loc, baseHref);
+        if (pointHit) return pointHit;
+      }
     }
+
+    // Keep explicit links, but never expand a profile/navigation link to its parent post.
+    if (start.closest("a[href]")) return link;
 
     // 2. Social media whole post card / gallery permalink (dropped on post text/header/blank area -> full gallery + convert GIFs to .gif!)
     const card = resolveSocialCard(start, doc, loc);
@@ -572,9 +692,13 @@
 
     // 3. Container holding multiple content images (gallery card)
     if (start && start.closest) {
-      const container = start.closest("article, figure, section, li, [class*='gallery'], [class*='grid'], [class*='card']");
+      const container = start.closest(GALLERY_SELECTOR);
       if (container) {
         const imgs = Array.from(container.querySelectorAll("img"))
+          .filter((im) => {
+            const rect = im.getBoundingClientRect();
+            return rect.width >= 48 && rect.height >= 48 && !im.closest("button, [role=toolbar]");
+          })
           .map((im) => ({
             el: im,
             u: bestFromSrcset(im.srcset, baseHref) || toAbsHttp(im.currentSrc || im.src, baseHref),
@@ -590,7 +714,7 @@
             payload: { mode: "image", targetKind: "gallery-urls", urls: uniqueUrls, pageUrl: baseHref, title: document.title }
           };
         }
-        if (uniqueUrls.length === 1) {
+        if (uniqueUrls.length === 1 && container.matches('figure, [class*="gallery" i], [class*="album" i]')) {
           return {
             rect: getRectWithOffset(imgs[0].el, ox, oy),
             badge: `单图 · ${Math.round(imgs[0].w)}×${Math.round(imgs[0].h)}`,
@@ -600,22 +724,18 @@
       }
     }
 
-    // 4. Fallback: current page images / gallery
-    return {
-      rect: start ? getRectWithOffset(start, ox, oy) : { left: 0, top: 0, width: 0, height: 0 },
-      badge: "当前页图集 / 动图",
-      payload: { mode: "image", targetKind: "page", isGifHint: true, url: baseHref, pageUrl: baseHref, title: document.title }
-    };
+    return null;
   }
 
-  function inspectVideoOrAudioTarget(stack, doc, loc, ox, oy, mode) {
+  function inspectVideoOrAudioTarget(stack, doc, loc, ox, oy, mode, x, y) {
     const baseHref = loc.href;
     const start = stack[0] || null;
     const tagPrefix = mode === "audio" ? "音频" : "视频";
 
     // 1. Social feed card permalink (X / Douyin / XHS / Bili / YouTube / TikTok / IG / Kuaishou / Reddit / Weibo)
     const card = resolveSocialCard(start, doc, loc);
-    if (card) {
+    if (card && (card.el.querySelector("video, audio, [data-testid=videoPlayer], [data-testid=videoComponent]") ||
+        /\/(?:watch\?v=|video\/|shorts\/|bangumi\/play\/|short-video\/|reel\/|tv\/)/i.test(card.url))) {
       return {
         rect: getRectWithOffset(card.el || start, ox, oy),
         badge: `${card.tag}`,
@@ -624,12 +744,14 @@
     }
 
     // 2. Direct <video> / <audio> element under cursor (pierces player controls & transparent shields!)
-    let mediaEl = stack.find((el) => el && el.nodeType === 1 && (el.tagName === "VIDEO" || el.tagName === "AUDIO"));
-    if (!mediaEl && start && start.closest) {
-      const box = start.closest(
-        "xg-video-container, .bpx-player-container, .html5-video-player, .video-container, .player, article, section"
-      );
-      if (box) mediaEl = box.querySelector(mode === "audio" ? "audio, video" : "video, audio");
+    const mediaSelector = mode === "audio" ? "audio, video" : "video";
+    let mediaEl = stack.find((el) => el.matches(mediaSelector));
+    if (!mediaEl) {
+      const box = start.closest(PLAYER_SELECTOR) || start.parentElement;
+      if (box && !box.matches("body, html, main")) {
+        mediaEl = Array.from(box.querySelectorAll(mediaSelector))
+          .find(el => pointInRect(getRectWithOffset(el, ox, oy), x, y, 0));
+      }
     }
     if (mediaEl) {
       const direct = directMediaSrc(mediaEl, baseHref);
@@ -658,13 +780,9 @@
     const iframe = stack.find((el) => el && el.tagName === "IFRAME");
     if (iframe) {
       const src = toAbsHttp(iframe.src, baseHref);
-      if (src) {
-        let host = "";
-        try {
-          host = new URL(src).hostname;
-        } catch {
-          host = "嵌入框架";
-        }
+      if (src && (isSinglePostPage(src) || /\/(?:embed|player|videoembed)\/|\/player\.html|^https?:\/\/player\./i.test(src)
+          || /\.(?:mp4|webm|m4v|m3u8|mp3|m4a)(?:[?#]|$)/i.test(src))) {
+        const host = new URL(src).hostname;
         return {
           rect: getRectWithOffset(iframe, ox, oy),
           badge: `嵌入${tagPrefix} · ${host}`,
@@ -673,44 +791,32 @@
       }
     }
 
-    // 4. Link <a href="..."> pointing to a post or media file
-    const anchor = stack.find((el) => el && el.tagName === "A") || (start?.closest ? start.closest("a[href]") : null);
-    if (anchor) {
-      const href = toAbsHttp(anchor.getAttribute("href") || anchor.href, baseHref);
-      if (href && href !== baseHref) {
-        let host = "";
-        try {
-          host = new URL(href).hostname;
-        } catch {
-          host = "链接";
-        }
-        return {
-          rect: getRectWithOffset(anchor, ox, oy),
-          badge: `链接 · ${host}`,
-          payload: { mode, targetKind: "permalink", url: href, pageUrl: baseHref, title: anchor.textContent?.trim() || document.title }
-        };
-      }
-    }
-
-    // 5. Fallback: current page
-    let host = "";
-    try {
-      host = new URL(baseHref).hostname;
-    } catch {
-      host = "当前页";
-    }
-    return {
-      rect: start ? getRectWithOffset(start, ox, oy) : { left: 0, top: 0, width: 0, height: 0 },
-      badge: `当前页${tagPrefix} · ${host}`,
-      payload: { mode, targetKind: "page", url: baseHref, pageUrl: baseHref, title: document.title }
-    };
+    return null;
   }
 
   function resolveTargetAtPoint(x, y, mode) {
     const { stack, doc, loc, ox, oy } = collectHitStack(x, y);
-    if (!stack.length) return null;
+    const start = stack[0];
+    if (!start || start.matches("html, body")) return null;
+    const gif = mode === "image" ? tweetGifAtPoint(stack, doc, loc, ox, oy, x, y) : null;
+    if (isUnrelatedControl(start, gif?.rect)) return null;
+    if (gif) return gif;
+    // Only a click on the dock is a shortcut for downloading the whole page.
+    // A navigation link inside a post must not fall through to the entire post.
+    const anchor = start.closest("a[href]");
+    const linked = anchor && dropLink(anchor, loc.href, mode, ox, oy);
+    if (start.closest('nav, [role="navigation"], [role="menu"]')) return linked;
+    if (anchor) {
+      if (mode === "image") {
+        // Photo permalinks often sit above the actual image as a transparent sibling.
+        const scope = linked ? stack : stack.filter(el => anchor.contains(el));
+        if (!linked && !scope.some(el => el.matches("img, picture, canvas, video") || extractBgImageUrl(el, loc.href))) return null;
+        return inspectImageTarget(scope, doc, loc, ox, oy, x, y, linked);
+      }
+      if (!stack.some(el => el.matches("video, audio") && anchor.contains(el))) return linked;
+    }
     if (mode === "image") return inspectImageTarget(stack, doc, loc, ox, oy, x, y);
-    return inspectVideoOrAudioTarget(stack, doc, loc, ox, oy, mode);
+    return inspectVideoOrAudioTarget(stack, doc, loc, ox, oy, mode, x, y);
   }
 
   function finalizePayload(target) {
@@ -760,7 +866,11 @@
       --err: #dc2626;
       --err-soft: rgba(239, 68, 68, 0.12);
       --err-border: rgba(220, 38, 38, 0.6);
-      --shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+      --shadow: 0 0 0 1px rgba(15, 23, 42, 0.06), 0 3px 9px rgba(15, 23, 42, 0.18), 0 14px 34px -5px rgba(15, 23, 42, 0.30);
+      --cancel-bg: rgba(255, 255, 255, 0.68);
+      --cancel-ink: #334155;
+      --cancel-active: #b42335;
+      --cancel-tint: rgba(255, 240, 242, 0.87);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
       color: var(--fg);
       user-select: none;
@@ -787,7 +897,11 @@
       --err: #f87171;
       --err-soft: rgba(248, 113, 113, 0.2);
       --err-border: rgba(248, 113, 113, 0.62);
-      --shadow: 0 16px 40px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.34);
+      --shadow: 0 0 0 1px rgba(255, 255, 255, 0.16), 0 4px 12px rgba(0, 0, 0, 0.55), 0 18px 42px -4px rgba(0, 0, 0, 0.72);
+      --cancel-bg: rgba(17, 20, 27, 0.71);
+      --cancel-ink: #f1f5f9;
+      --cancel-active: #ffb4be;
+      --cancel-tint: rgba(63, 21, 33, 0.89);
     }
 
     /* Main Floating Pill Bar */
@@ -799,12 +913,42 @@
       align-items: flex-end;
       gap: 8px;
       pointer-events: auto;
-      transition: opacity 0.16s ease;
     }
-    .dock.dragging-action {
-      opacity: 0.24;
+    .dock.dragging-action { pointer-events: none; }
+    /* Preserve the full footprint, including an open drawer, for the drop hit test. */
+    .dock.dragging-action > :not(.cancel-zone) { visibility: hidden; }
+    .cancel-zone {
+      position: absolute;
+      inset: 0;
+      border-radius: 12px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      background: var(--cancel-bg);
+      color: var(--cancel-ink);
+      backdrop-filter: blur(8px);
+      box-shadow: var(--shadow);
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.4;
       pointer-events: none;
+      transition: background-color 120ms, color 120ms;
     }
+    .cancel-zone::before {
+      content: "";
+      position: absolute;
+      inset: 4px;
+      border: 1px dashed currentColor;
+      border-radius: 8px;
+      opacity: 0.52;
+    }
+    .dock.dragging-action .cancel-zone { display: flex; }
+    .dock.over-cancel .cancel-zone {
+      color: var(--cancel-active);
+      background: var(--cancel-tint);
+    }
+    .dock.over-cancel .cancel-zone::before { opacity: 1; border-style: solid; }
 
     .bar {
       display: flex;
@@ -936,7 +1080,18 @@
     }
     .ver-alert.show { display: flex; }
     .ver-alert-text { flex: 1; min-width: 0; word-break: break-word; }
-    .ver-alert-text.clickable { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+    .ver-alert-action {
+      flex-shrink: 0;
+      padding: 0;
+      border: 0;
+      color: inherit;
+      background: transparent;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
     .ver-alert-close {
       border: none;
       background: transparent;
@@ -1493,6 +1648,7 @@
     const modeLabel = MODE_META[payload.mode]?.label || "媒体";
     showToast(`正在处理 · ${modeLabel}`, badgeLabel || "正在解析并启动下载...", "busy", 0);
     const resp = await sendMsg({ type: "UNIDL_DROP_DOWNLOAD", payload });
+    if (resp.canceled) return showToast("已取消任务", "", "ok", 2200);
     if (resp.ok) {
       const clickHandler = resp.revealTask ? () => revealTaskInManager(resp.revealTask) : null;
       showToast(
@@ -1511,15 +1667,15 @@
   function renderState(state) {
     if (!shadow || !state?.ok) return;
     lastState = state;
-
-    applyTheme(state.settings?.theme || "auto");
+    // A delayed task poll may carry an old theme. Storage events own live changes.
 
     const isBoost = state.engineMode === "boost";
+    const unavailable = state.engineMode === "unavailable";
     const dot = shadow.getElementById("mode-dot");
     dot.className = `mode-dot ${isBoost ? "boost" : ""}`;
     dot.title = isBoost
       ? `本地加速已自动连接 (udl v${state.daemon?.version || ""})`
-      : `独立模式（零配置浏览器内置引擎 · 已嗅探 ${state.sniffedCount || 0} 条流）`;
+      : unavailable ? state.connectionError : `独立模式（零配置浏览器内置引擎 · 已嗅探 ${state.sniffedCount || 0} 条流）`;
 
     const badge = shadow.getElementById("active-badge");
     if (state.activeCount > 0) {
@@ -1533,31 +1689,32 @@
     chip.className = `status-chip ${isBoost ? "boost" : "standalone"}`;
     chip.textContent = isBoost
       ? `● 本地加速 v${state.daemon?.version || ""}`
-      : `● 独立模式 · 嗅探 ${state.sniffedCount || 0} 流`;
+      : unavailable ? "● 服务未连接" : `● 独立模式 · 嗅探 ${state.sniffedCount || 0} 流`;
+    chip.title = state.connectionError || "";
 
     // Version mismatch / remote update alert
     const alertInfo = state.versionMismatch || state.remoteUpdate || null;
-    const alertKey = alertInfo
-      ? `${alertInfo.kind || "remote"}:${alertInfo.daemonVersion || alertInfo.latest || ""}:${alertInfo.extVersion || ""}`
-      : "";
     const alertEl = shadow.getElementById("ver-alert");
     const alertTxt = shadow.getElementById("ver-alert-text");
+    const alertAction = shadow.getElementById("ver-alert-action");
     const alertDot = shadow.getElementById("update-dot");
-    const showAlert = Boolean(alertInfo && alertKey !== dismissedAlertKey);
-    if (alertDot) {
-      alertDot.classList.toggle("show", Boolean(state.versionMismatch) && !state.activeCount);
-    }
-    if (alertEl && alertTxt) {
-      alertEl.classList.toggle("show", showAlert);
-      if (showAlert) {
-        alertTxt.textContent = alertInfo.message || "检测到版本不一致";
-        alertTxt.classList.toggle("clickable", Boolean(alertInfo.url));
-        alertTxt.onclick = alertInfo.url ? () => window.open(alertInfo.url, "_blank", "noopener") : null;
+    const showAlert = Boolean(alertInfo && !alertInfo.dismissed && alertInfo.key !== dismissedAlertKey);
+    alertDot.classList.toggle("show", showAlert && !state.activeCount);
+    alertEl.classList.toggle("show", showAlert);
+    if (showAlert) {
+      const open = alertInfo.action ? async () => {
+        const result = await sendMsg({ type: "UNIDL_OPEN_UPDATE", action: alertInfo.action });
+        if (!result.ok) showToast("请手动打开", result.error, "err", 7000);
+      } : null;
+      alertTxt.textContent = alertInfo.message;
+      alertAction.hidden = !open;
+      alertAction.textContent = alertInfo.label;
+      alertAction.onclick = open;
+      if (alertInfo.announce && !shadow.getElementById("toast").classList.contains("show")) {
+        const title = alertInfo.kind === "reload" ? "插件文件已就绪"
+          : alertInfo.kind === "daemon_outdated" ? "本机服务版本较旧" : "插件有可用更新";
+        showToast(open ? title + " · " + alertInfo.label : title, alertInfo.message, "ok", 6200, open);
       }
-    }
-    if (state.versionMismatch && alertKey && toastedMismatchKey !== alertKey) {
-      toastedMismatchKey = alertKey;
-      showToast("版本不一致提醒", state.versionMismatch.message, "err", 5200);
     }
 
     // Render sniffed streams list for current page (pure DOM, zero innerHTML)
@@ -1587,6 +1744,7 @@
             pageUrl: location.href,
             title: document.title
           });
+          if (res?.canceled) return showToast("已取消任务", "", "ok", 2200);
           if (res?.ok) {
             showToast(res.label || "已开始下载", res.detail || shortStreamLabel(s.url, s.ext), "ok", 3200);
             refreshState();
@@ -1607,6 +1765,7 @@
               pageUrl: location.href,
               title: document.title
             });
+            if (res?.canceled) return showToast("已取消任务", "", "ok", 2200);
             if (res?.ok) {
               showToast(res.label || "已开始提取音频", res.detail || "", "ok", 3200);
               refreshState();
@@ -1653,7 +1812,7 @@
     if (!tasks.length) {
       const empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = "拖动上方按钮到网页任意元素松手即下载";
+      empty.textContent = "拖到媒体或帖子，看到高亮后松手下载";
       listEl.appendChild(empty);
       return;
     }
@@ -1725,8 +1884,9 @@
           const until = cancelArmUntil.get(t.id) || 0;
           if (until > Date.now()) {
             cancelArmUntil.delete(t.id);
-            await sendMsg({ type: "UNIDL_CANCEL_TASK", id: t.id, source: t.source, downloadId: t.downloadId });
-            showToast("已取消任务", t.title || t.url || "", "ok", 2200);
+            const res = await sendMsg({ type: "UNIDL_CANCEL_TASK", id: t.id, source: t.source });
+            if (res.ok) showToast("已取消任务", t.title || t.url || "", "ok", 2200);
+            else showToast("未能取消任务", res.error, "err", 3200);
             refreshState();
           } else {
             cancelArmUntil.set(t.id, Date.now() + 2600);
@@ -1748,8 +1908,9 @@
 
   async function refreshState(force = false) {
     if (!isOpen) return;
+    const current = shadow;
     const state = await sendMsg({ type: "UNIDL_GET_STATE", force });
-    if (state?.ok) renderState(state);
+    if (state?.ok && current === shadow) renderState(state);
   }
 
   // -------------------------------------------------------------------------
@@ -1761,7 +1922,7 @@
     const meta = MODE_META[mode];
 
     pill.addEventListener("pointerdown", (ev) => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || cancelActiveDrag) return;
       ev.preventDefault();
       ev.stopPropagation();
 
@@ -1769,11 +1930,12 @@
       const startY = ev.clientY;
       let dragging = false;
       let currentTarget = null;
-      let rafPending = false;
+      let rafId = null;
       let lastX = startX;
       let lastY = startY;
 
       const dock = shadow.getElementById("dock");
+      const cancelLabel = shadow.getElementById("cancel-label");
       const ghost = shadow.getElementById("ghost");
       const hl = shadow.getElementById("highlight");
       const hlTag = shadow.getElementById("hl-tag");
@@ -1781,33 +1943,33 @@
       if (tip) tip.classList.add("hidden");
 
       const updateHighlight = () => {
-        rafPending = false;
+        rafId = null;
         if (!dragging) return;
-        ghost.style.transform = `translate3d(${lastX + 14}px, ${lastY + 14}px, 0)`;
-
-        // Hide highlight if cursor is over dock bar itself (drop to cancel)
-        const barRect = shadow.getElementById("bar")?.getBoundingClientRect();
-        if (
-          barRect &&
-          lastX >= barRect.left &&
-          lastX <= barRect.right &&
-          lastY >= barRect.top &&
-          lastY <= barRect.bottom
-        ) {
-          currentTarget = null;
+        currentTarget = null;
+        const bounds = dock.getBoundingClientRect();
+        const overDock = lastX >= bounds.left && lastX <= bounds.right &&
+                         lastY >= bounds.top && lastY <= bounds.bottom;
+        dock.classList.toggle("over-cancel", overDock);
+        ghost.classList.toggle("show", !overDock);
+        const label = overDock ? "松手取消" : "拖动到此处取消";
+        if (cancelLabel.textContent !== label) cancelLabel.textContent = label;
+        if (overDock) {
           hl.classList.remove("show");
-          ghost.textContent = `${meta.label} · 松手取消`;
           return;
         }
-
+        const x = lastX + 175 > window.innerWidth ? lastX - 165 : lastX + 14;
+        const y = lastY + 52 > window.innerHeight ? lastY - 44 : lastY + 14;
+        ghost.style.transform = `translate3d(${Math.max(0, x)}px, ${Math.max(0, y)}px, 0)`;
         const resolved = resolveTargetAtPoint(lastX, lastY, mode);
-        currentTarget = resolved;
-        if (!resolved || !resolved.rect || (resolved.rect.width < 2 && resolved.rect.height < 2)) {
+        if (!resolved?.rect || resolved.rect.width < 2 || resolved.rect.height < 2) {
           hl.classList.remove("show");
-          ghost.textContent = `${meta.label} · 拖到元素上`;
+          ghost.style.background = "#475569";
+          ghost.textContent = `${meta.label} · 拖到媒体或帖子`;
           return;
         }
 
+        currentTarget = resolved;
+        ghost.style.background = meta.color;
         const r = resolved.rect;
         hl.style.left = `${Math.max(0, r.left)}px`;
         hl.style.top = `${Math.max(0, r.top)}px`;
@@ -1824,13 +1986,18 @@
       };
 
       const cleanup = () => {
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        cancelActiveDrag = null;
         window.removeEventListener("pointermove", onMove, true);
         window.removeEventListener("pointerup", onUp, true);
         window.removeEventListener("pointercancel", onCancel, true);
+        window.removeEventListener("blur", cancelDrag);
         window.removeEventListener("keydown", onKey, true);
         window.removeEventListener("contextmenu", onCancel, true);
-        dock.classList.remove("dragging-action");
+        dock.classList.remove("dragging-action", "over-cancel");
+        cancelLabel.textContent = "拖动到此处取消";
         ghost.classList.remove("show");
+        if (pill.hasPointerCapture?.(ev.pointerId)) pill.releasePointerCapture(ev.pointerId);
       };
 
       const cancelDrag = () => {
@@ -1841,30 +2008,39 @@
       };
 
       const onMove = (mev) => {
+        if (mev.pointerId !== ev.pointerId) return;
         lastX = mev.clientX;
         lastY = mev.clientY;
         if (!dragging) {
           if (Math.hypot(lastX - startX, lastY - startY) < 6) return;
           dragging = true;
+          // Keep pointer-up on the original button even when crossing an iframe.
+          if (ev.isTrusted) {
+            try { pill.setPointerCapture(ev.pointerId); } catch { /* pointer already released */ }
+          }
           dock.classList.add("dragging-action");
-          ghost.style.background = meta.color;
-          ghost.textContent = `${meta.label} · 拖到目标元素`;
-          ghost.classList.add("show");
+          hl.classList.remove("pulse", "show");
         }
-        if (!rafPending) {
-          rafPending = true;
-          requestAnimationFrame(updateHighlight);
-        }
+        if (rafId === null) rafId = requestAnimationFrame(updateHighlight);
       };
 
       const onUp = (uev) => {
+        if (uev.pointerId !== ev.pointerId) return;
         uev.preventDefault();
         uev.stopPropagation();
-        const wasDragging = dragging;
+        // The release can beat the scheduled frame, including a drag back to the bar.
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        lastX = uev.clientX;
+        lastY = uev.clientY;
+        dragging ||= Math.hypot(lastX - startX, lastY - startY) >= 6;
+        try {
+          if (dragging) updateHighlight();
+        } finally {
+          cleanup();
+        }
         const dropTarget = currentTarget;
-        cleanup();
 
-        if (!wasDragging) {
+        if (!dragging) {
           // Quick click fallback -> download current page's media for this mode
           hl.classList.remove("show");
           triggerDownload(
@@ -1892,6 +2068,7 @@
       };
 
       const onCancel = (cev) => {
+        if (cev.type === "pointercancel" && cev.pointerId !== ev.pointerId) return;
         if (cev.type === "contextmenu") cev.preventDefault();
         cancelDrag();
       };
@@ -1903,9 +2080,11 @@
         }
       };
 
+      cancelActiveDrag = cancelDrag;
       window.addEventListener("pointermove", onMove, true);
       window.addEventListener("pointerup", onUp, true);
       window.addEventListener("pointercancel", onCancel, true);
+      window.addEventListener("blur", cancelDrag);
       window.addEventListener("keydown", onKey, true);
       window.addEventListener("contextmenu", onCancel, true);
     });
@@ -1981,15 +2160,20 @@
   // Mount / Unmount Dock
   // -------------------------------------------------------------------------
 
-  function mountDock() {
+  function mountDock({ theme, dockPos: initialPos }) {
     if (hostEl && hostEl.isConnected) return;
     if (hostEl && !hostEl.isConnected) unmountDock();
 
+    let themeReady = ["light", "dark", "auto"].includes(theme);
+    if (themeReady) currentThemePref = theme;
+    if (initialPos) dockPos = initialPos;
     const newHost = document.createElement("uni-dl-dock");
     newHost.id = HOST_ID;
     newHost.style.cssText =
       "position:fixed!important;top:0!important;left:0!important;width:0!important;height:0!important;overflow:visible!important;z-index:2147483647!important;display:block!important;visibility:visible!important;opacity:1!important;pointer-events:none!important;";
 
+    // Legacy toggles without a preference must not paint in the system theme first.
+    if (!themeReady) newHost.style.setProperty("visibility", "hidden", "important");
     const newShadow = newHost.attachShadow({ mode: "closed" });
     const styleEl = document.createElement("style");
     styleEl.textContent = DOCK_STYLES;
@@ -2066,10 +2250,17 @@
       "1.9"
     );
 
-    const root = el("div", { id: "root", className: "root", dataset: { theme: detectTheme("auto") } }, [
+    const root = el("div", { id: "root", className: "root", dataset: { theme: detectTheme(currentThemePref) } }, [
       el("div", { id: "highlight", className: "highlight" }, [el("span", { id: "hl-tag", className: "hl-tag" })]),
       el("div", { id: "ghost", className: "ghost" }),
       el("div", { id: "dock", className: "dock" }, [
+        el("div", { className: "cancel-zone" }, [
+          svgIcon("0 0 24 24", 16, [
+            ["circle", { cx: 12, cy: 12, r: 9 }],
+            ["path", { d: "M9 9l6 6m0-6-6 6" }]
+          ], "2"),
+          el("span", { id: "cancel-label", text: "拖动到此处取消" })
+        ]),
         el("div", { id: "bar", className: "bar" }, [
           el("div", { id: "grip", className: "grip", title: "按住移动工具条" }, [
             gripSvg,
@@ -2100,7 +2291,7 @@
             closeSvg
           ])
         ]),
-        el("div", { id: "tip", className: "tip", text: "按住「视频 / 音频 / 泛图片」拖到网页任意元素上松手即下载" }),
+        el("div", { id: "tip", className: "tip", text: "拖到媒体或帖子，看到高亮后松手下载" }),
         el("div", { id: "drawer", className: "drawer" }, [
           el("div", { className: "drawer-head" }, [
             el("span", { id: "status-chip", className: "status-chip", text: "● 检测中..." }),
@@ -2111,6 +2302,7 @@
           ]),
           el("div", { id: "ver-alert", className: "ver-alert" }, [
             el("span", { id: "ver-alert-text", className: "ver-alert-text" }),
+            el("button", { id: "ver-alert-action", className: "ver-alert-action", type: "button" }),
             el("button", { id: "btn-dismiss-alert", className: "ver-alert-close", type: "button", title: "忽略本次提醒", text: "×" })
           ]),
           el("div", { className: "seg-bar", role: "tablist", "aria-label": "下载引擎模式" }, [
@@ -2199,15 +2391,18 @@
     };
     shadow.getElementById("btn-open-panel").onclick = () => sendMsg({ type: "UNIDL_OPEN_PANEL" });
     shadow.getElementById("btn-clear").onclick = async () => {
-      await sendMsg({ type: "UNIDL_CLEAR_TASKS" });
+      const res = await sendMsg({ type: "UNIDL_CLEAR_TASKS" });
+      if (!res.ok) showToast("清理失败", res.error, "err", 3200);
       refreshState();
     };
     shadow.getElementById("btn-dismiss-alert").onclick = () => {
       const alertInfo = lastState?.versionMismatch || lastState?.remoteUpdate;
-      if (alertInfo) {
-        dismissedAlertKey = `${alertInfo.kind || "remote"}:${alertInfo.daemonVersion || alertInfo.latest || ""}:${alertInfo.extVersion || ""}`;
+      if (alertInfo?.key) {
+        dismissedAlertKey = alertInfo.key;
+        sendMsg({ type: "UNIDL_DISMISS_UPDATE", key: dismissedAlertKey });
       }
       shadow.getElementById("ver-alert")?.classList.remove("show");
+      shadow.getElementById("update-dot")?.classList.remove("show");
     };
     shadow.getElementById("btn-sniff-toggle").onclick = () => {
       sniffExpanded = !sniffExpanded;
@@ -2227,6 +2422,7 @@
       }
       showToast("正在提交批量任务...", "", "busy", 0);
       const res = await sendMsg({ type: "UNIDL_BATCH", payload: { text, mode } });
+      if (res.canceled) return showToast("已取消任务", "", "ok", 2200);
       if (res.ok) {
         ta.value = "";
         showToast("批量任务已开始", res.detail || `共 ${res.count || 0} 条`, "ok");
@@ -2259,7 +2455,9 @@
     if (chrome.storage?.onChanged && !storageChangeListener) {
       storageChangeListener = (changes, area) => {
         if (area !== "local") return;
+        if (changes.updateNoticeKey || changes.dismissedUpdate) refreshState(false);
         if (changes.theme) {
+          themeReady = true;
           applyTheme(changes.theme.newValue || "auto");
         }
         if (changes.dockPos?.newValue) {
@@ -2273,16 +2471,23 @@
       resizeListener = () => applyDockPosition();
       window.addEventListener("resize", resizeListener);
     }
-    chrome.storage?.local
-      ?.get({ theme: "auto", dockPos: { right: 20, top: 16 } })
-      .then((d) => {
-        applyTheme(d.theme || "auto");
-        if (d.dockPos) {
-          dockPos = clampDockPos(d.dockPos);
-          applyDockPosition();
+    if (!themeReady) {
+      (async () => {
+        try {
+          const saved = await chrome.storage.local.get({ theme: "auto", dockPos });
+          if (hostEl !== newHost) return;
+          if (!themeReady) applyTheme(saved.theme || "auto");
+          if (saved.dockPos) {
+            dockPos = clampDockPos(saved.dockPos);
+            applyDockPosition();
+          }
+        } catch {
+          // Keep the previous preference if local storage is unavailable.
+        } finally {
+          newHost.style.setProperty("visibility", "visible", "important");
         }
-      })
-      .catch(() => {});
+      })();
+    }
     refreshState(true);
     pollTimer = setInterval(() => {
       if (drawerOpen || (lastState?.activeCount || 0) > 0) refreshState(false);
@@ -2290,6 +2495,7 @@
   }
 
   function unmountDock() {
+    cancelActiveDrag?.();
     isOpen = false;
     drawerOpen = false;
     if (barResizeObserver) {
@@ -2330,7 +2536,7 @@
         if (isOpen && hostEl?.isConnected) {
           unmountDock();
         } else {
-          mountDock();
+          mountDock(msg);
         }
         sendResponse({ ok: true, open: isOpen });
       } catch (err) {

@@ -241,10 +241,12 @@ export async function extractDouyinStandalone(url, mode, helpers) {
     const out = [];
     for (const img of images) {
       const urls = (img?.url_list || []).filter(isHttpUrl);
-      if (!urls.length) continue;
-      const jpgs = urls.filter((u) => guessExtFromUrl(u, "") === "jpg");
-      const pick = (jpgs.length ? jpgs : urls)[(jpgs.length ? jpgs : urls).length - 1];
-      out.push({ url: pick, ext: guessExtFromUrl(pick, "jpg"), kind: "image", referer: "https://www.douyin.com/" });
+      const pick = urls.filter((u) => guessExtFromUrl(u, "") === "jpg").at(-1) || urls.at(-1);
+      if (pick) out.push({ url: pick, ext: guessExtFromUrl(pick, "jpg"), kind: "image", referer: "https://www.douyin.com/" });
+      const live = img?.video?.play_addr?.url_list?.find(isHttpUrl);
+      if (mode === "image" && live) {
+        out.push({ url: live.replace("/playwm/", "/play/"), kind: "video", convertToGif: true, referer: "https://www.douyin.com/" });
+      }
     }
     if (out.length) return { title, platform: "douyin", items: out };
   }
@@ -261,7 +263,7 @@ export async function extractDouyinStandalone(url, mode, helpers) {
     if (raw) videoUrl = raw.replace("/playwm/", "/play/");
   }
 
-  if (mode === "image") {
+  if (mode === "image" && !videoUrl) {
     const cover = (item.video?.origin_cover?.url_list || item.video?.cover?.url_list || []).find(isHttpUrl);
     if (cover) {
       return {
@@ -290,7 +292,7 @@ export async function extractDouyinStandalone(url, mode, helpers) {
       {
         url: videoUrl,
         ext: "mp4",
-        kind: mode === "audio" ? "video" : "video",
+        kind: "video",
         extractAudio: mode === "audio",
         fallbackAudioUrl: mode === "audio" ? musicUrls[0] || "" : "",
         referer: "https://www.douyin.com/",
@@ -334,7 +336,7 @@ export async function extractXhsStandalone(url, mode, liveState, helpers) {
 
   const title = sanitizeFilename(note.title || note.desc || `xhs_${noteId}`, 64, `xhs_${noteId || "note"}`);
 
-  if (note.type === "video" && mode !== "image") {
+  if (note.type === "video") {
     const streams = note.video?.media?.stream || {};
     let best = null;
     let bestScore = -1;
@@ -380,7 +382,7 @@ export async function extractXhsStandalone(url, mode, liveState, helpers) {
         });
       }
     }
-    if (img.livePhoto && mode !== "image") {
+    if (img.livePhoto) {
       const st = img.stream?.h264?.[0] || img.stream?.h265?.[0];
       if (st?.masterUrl && isHttpUrl(st.masterUrl)) {
         items.push({
@@ -431,7 +433,7 @@ export async function extractKuaishouStandalone(url, mode, liveState, helpers) {
     }
   }
 
-  if (photo && mode !== "image") {
+  if (photo && (mode !== "image" || !photo.atlas)) {
     let bestUrl = "";
     let bestScore = -1;
     const resJson = photo.videoResource?.json || {};
@@ -519,16 +521,38 @@ export async function extractKuaishouStandalone(url, mode, liveState, helpers) {
   };
 }
 
+async function fetchTweet(tweetId) {
+  const token = ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, "");
+  const apiUrl = `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&lang=en&token=${token}`;
+  const resp = await fetch(apiUrl);
+  return resp.ok ? resp.json() : null;
+}
+
+function tweetMp4(item) {
+  return (item.video_info?.variants || [])
+    .filter(v => v.content_type === "video/mp4" && isHttpUrl(v.url))
+    .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))[0]?.url;
+}
+
+// Never widen a single player drop to a whole gallery or an unrelated tab stream.
+export async function resolveTweetVideo(url, index) {
+  const id = url.match(/\/status\/(\d+)/)?.[1];
+  const data = id && await fetchTweet(id).catch(() => null);
+  const media = Array.isArray(data?.mediaDetails) ? data.mediaDetails : [];
+  const clips = media.filter(item => ["animated_gif", "video"].includes(item.type));
+  const selected = index == null ? (clips.length === 1 ? clips[0] : null) : media[index - 1];
+  const direct = clips.includes(selected) && tweetMp4(selected);
+  if (!direct) throw new Error("未能定位该动图，请先播放它，再拖动「泛图片」重试");
+  return direct;
+}
+
 export async function extractTwitterStandalone(url, mode, sniffedStreams) {
   const m = url.match(/\/status\/(\d+)/);
   const tweetId = m ? m[1] : "";
   if (tweetId) {
     try {
-      const token = ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, "");
-      const apiUrl = `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&lang=en&token=${token}`;
-      const resp = await fetch(apiUrl);
-      if (resp.ok) {
-        const data = await resp.json();
+      const data = await fetchTweet(tweetId);
+      if (data) {
         const title = sanitizeFilename(
           `${data?.user?.screen_name || "x"}_${tweetId}`,
           64,
@@ -542,21 +566,19 @@ export async function extractTwitterStandalone(url, mode, sniffedStreams) {
               if (item.type === "photo" && isHttpUrl(item.media_url_https)) {
                 const orig = upgradeImageUrl(item.media_url_https);
                 imgs.push({ url: orig, ext: guessExtFromUrl(orig, "jpg"), kind: "image" });
-              } else if (item.type === "animated_gif") {
-                const mp4 = (item.video_info?.variants || []).find((v) => v.content_type === "video/mp4" && isHttpUrl(v.url));
-                if (mp4) imgs.push({ url: mp4.url, ext: "gif", kind: "video", convertToGif: true });
+              } else if (item.type === "animated_gif" || item.type === "video") {
+                const mp4 = tweetMp4(item);
+                if (mp4) imgs.push({ url: mp4, ext: "gif", kind: "video", convertToGif: true });
               }
             }
             if (imgs.length) return { title, platform: "twitter", items: imgs };
           } else {
             const vids = [];
             for (const item of media) {
-              const variants = (item.video_info?.variants || [])
-                .filter((v) => v.content_type === "video/mp4" && isHttpUrl(v.url))
-                .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-              if (variants.length) {
+              const mp4 = tweetMp4(item);
+              if (mp4) {
                 vids.push({
-                  url: variants[0].url,
+                  url: mp4,
                   ext: "mp4",
                   kind: "video",
                   extractAudio: mode === "audio"
@@ -642,7 +664,8 @@ export function pickSniffedStream(sniffedStreams, mode) {
     if (pureAudio) return pureAudio;
     const directVideo = list.find((s) => s.kind === "video");
     if (directVideo) return { ...directVideo, extractAudio: true };
-    return null;
+    const hls = list.find((s) => s.kind === "hls");
+    return hls ? { ...hls, extractAudio: true } : null;
   }
 
   if (mode === "image") {
@@ -717,6 +740,9 @@ export async function extractGenericStandalone(url, mode, sniffedStreams, pageTi
   try {
     const resp = await fetch(url, { credentials: "include" });
     const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    if (ct.includes("mpegurl")) {
+      return { title, platform: "hls", items: [{ url, kind: "hls", extractAudio: mode === "audio" }] };
+    }
     if (ct.startsWith("video/")) {
       return {
         title,
@@ -758,7 +784,8 @@ export async function extractGenericStandalone(url, mode, sniffedStreams, pageTi
         const hits = [...new Set(html.match(mediaRe) || [])];
         const pick =
           mode === "audio"
-            ? hits.find((u) => /\.(?:mp3|m4a)(?:[?#]|$)/i.test(u)) || hits.find((u) => /\.mp4(?:[?#]|$)/i.test(u))
+            ? hits.find((u) => /\.(?:mp3|m4a)(?:[?#]|$)/i.test(u))
+              || hits.find((u) => /\.mp4(?:[?#]|$)/i.test(u)) || hits.find((u) => /\.m3u8(?:[?#]|$)/i.test(u))
             : hits.find((u) => /\.(?:mp4|webm)(?:[?#]|$)/i.test(u)) || hits.find((u) => /\.m3u8(?:[?#]|$)/i.test(u));
         if (pick) {
           const isHls = /\.m3u8(?:[?#]|$)/i.test(pick);

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,31 +21,25 @@ from typing import Any
 from urllib.parse import urlparse
 
 from . import APP_NAME, __version__, router
-from .config import CONFIG_FILE, Config, save_config
-from .engines.base import NO_WINDOW_FLAGS, DownloadRequest, sanitize_filename, unique_path
+from .config import CONFIG_FILE, Config, update_config
+from .engines.base import NO_WINDOW_FLAGS, DownloadRequest, sanitize_filename, write_unique_bytes
 from .queue_mgr import QueueManager
 from .router import VALID_ENGINES
 from .urls import extract_urls
 
-_EXTENSION_ORIGIN_PREFIXES = (
-    "chrome-extension://",
-    "moz-extension://",
-    "extension://",
-)
-_ALLOWED_ORIGIN_PREFIXES = _EXTENSION_ORIGIN_PREFIXES + (
-    "http://127.0.0.1",
-    "http://localhost",
-)
+_EXTENSION_ORIGIN = re.compile(r"(?:chrome-extension|moz-extension|extension)://[a-zA-Z0-9-]+")
 _EXTENSION_CLIENT_HEADER = "uni-dl-extension"
 _MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB (supports batch URLs + cookies + canvas exports)
 
 
 def _is_extension_origin(origin: str) -> bool:
-    return bool(origin) and any(origin.startswith(prefix) for prefix in _EXTENSION_ORIGIN_PREFIXES)
+    return bool(_EXTENSION_ORIGIN.fullmatch(origin))
 
 
 def _is_allowed_origin(origin: str) -> bool:
-    return bool(origin) and any(origin.startswith(prefix) for prefix in _ALLOWED_ORIGIN_PREFIXES)
+    return _is_extension_origin(origin) or bool(
+        re.fullmatch(r"http://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?", origin)
+    )
 
 
 def _open_directory(path: str) -> None:
@@ -142,8 +138,18 @@ class UniDLHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.queue_mgr = queue_mgr
         self.config_path = config_path
+        self.config_lock = threading.Lock()
+        # The monitor takes this lock when it verifies that the queue is idle.
+        # A submission must be either fully accepted or clearly rejected before restart.
+        self.update_lock = threading.Lock()
+        self.updating = False
+        self.update_status: dict[str, Any] = {}
         self.started_at = time.time()
         super().__init__(server_address, UniDLRequestHandler)
+
+    @property
+    def extension_auto_auth(self) -> bool:
+        return self.config.allow_extension_origin and ipaddress.ip_address(self.server_address[0]).is_loopback
 
 
 class UniDLRequestHandler(BaseHTTPRequestHandler):
@@ -188,13 +194,19 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         # Zero-friction auto-connect for local browser extensions:
         # Web pages cannot forge the forbidden `Origin: chrome-extension://...` header
         # and custom headers trigger CORS preflight blocked for non-extension origins.
-        if self.server.config.allow_extension_origin:
+        if self._extension_auto_auth():
             origin = (self.headers.get("Origin") or "").strip()
             client = (self.headers.get("X-UniDL-Client") or "").strip()
             if _is_extension_origin(origin) and client == _EXTENSION_CLIENT_HEADER:
                 return True
         self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid or missing token"})
         return False
+
+    def _extension_auto_auth(self) -> bool:
+        return (
+            self.server.extension_auto_auth
+            and ipaddress.ip_address(self.client_address[0]).is_loopback
+        )
 
     def _read_json_body(self) -> dict[str, Any] | None:
         length_raw = self.headers.get("Content-Length") or "0"
@@ -235,8 +247,10 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                     "app": APP_NAME,
                     "version": __version__,
                     "auth_required": bool(self.server.config.token),
-                    "extension_auto_auth": bool(self.server.config.allow_extension_origin),
+                    "extension_auto_auth": self._extension_auto_auth(),
                     "auto_update_on_start": bool(self.server.config.auto_update_on_start),
+                    "update_status": self.server.update_status,
+                    "updating": self.server.updating,
                     "pid": os.getpid(),
                     "uptime_sec": round(max(0.0, time.time() - self.server.started_at), 1),
                 },
@@ -258,7 +272,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                     "image_dir": cfg.image_dir,
                     "quality": cfg.quality,
                     "jobs": cfg.jobs,
-                    "allow_extension_origin": cfg.allow_extension_origin,
+                    "allow_extension_origin": self._extension_auto_auth(),
                 },
             )
             return
@@ -295,11 +309,22 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
 
-        if path == "/api/download":
+        if path in ("/api/download", "/api/save-data"):
             body = self._read_json_body()
             if body is None:
                 return
-            self._handle_download(body)
+            with self.server.update_lock:
+                if self.server.updating:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE,
+                                    {"ok": False, "error": "本机服务正在更新，请稍后重试"})
+                    return
+                try:
+                    if path == "/api/download":
+                        self._handle_download(body)
+                    else:
+                        self._handle_save_data(body)
+                except (OSError, ValueError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
 
         if path == "/api/probe":
@@ -342,18 +367,29 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             if body is None:
                 return
-            cfg = self.server.config
-            for key in ("download_dir", "video_dir", "audio_dir", "image_dir"):
+            changes = {}
+            for key in ("download_dir", "video_dir", "audio_dir", "image_dir", "quality"):
                 if key in body and isinstance(body[key], str):
                     val = body[key].strip()
-                    if key == "download_dir" and not val:
+                    if key in ("download_dir", "quality") and not val:
                         continue
-                    setattr(cfg, key, val)
-            if "quality" in body and isinstance(body["quality"], str) and body["quality"].strip():
-                cfg.quality = body["quality"].strip()
-            cfg.ensure_dirs()
-            if self.server.config_path is not None:
-                save_config(cfg, self.server.config_path)
+                    changes[key] = val
+            try:
+                with self.server.config_lock:
+                    current = self.server.config
+                    cfg = replace(current, **changes)
+                    for key, value in changes.items():
+                        if key.endswith("_dir") and value:
+                            Path(value).mkdir(parents=True, exist_ok=True)
+                    if self.server.config_path is not None:
+                        # Keep CLI launch overrides in memory only.
+                        saved = update_config(changes, self.server.config_path, defaults=current)
+                        cfg = replace(saved, host=current.host, port=current.port, jobs=current.jobs,
+                                      download_dir=cfg.download_dir)
+                    self.server.config = cfg
+            except (OSError, ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -383,13 +419,6 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "path": chosen, "canceled": not bool(chosen)})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
-            return
-
-        if path == "/api/save-data":
-            body = self._read_json_body()
-            if body is None:
-                return
-            self._handle_save_data(body)
             return
 
         if path == "/api/open-dir":
@@ -487,8 +516,11 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                 return
             raw_ext = m.group(1).lower()
             ext = "jpg" if raw_ext == "jpeg" else "svg" if raw_ext == "svg+xml" else raw_ext
+            if ext not in {"png", "jpg", "webp", "gif", "avif", "svg", "bmp", "ico", "heic"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Unsupported image format"})
+                return
             try:
-                raw_bytes = base64.b64decode(m.group(2))
+                raw_bytes = base64.b64decode("".join(m.group(2).split()), validate=True)
             except Exception:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid base64 payload"})
                 return
@@ -496,8 +528,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing svg_text or data_url"})
             return
 
-        dest = unique_path(out_dir / f"{stem}.{ext}")
-        dest.write_bytes(raw_bytes)
+        dest = write_unique_bytes(out_dir / f"{stem}.{ext}", raw_bytes)
         rec = self.server.queue_mgr.record_instant_file(
             title=dest.name,
             output_dir=str(out_dir),
@@ -571,7 +602,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                 referer=referer,
                 user_agent=user_agent,
                 title_hint=title_hint if len(urls) == 1 else "",
-                media_hint=media_hint if len(urls) == 1 else "",
+                media_hint=media_hint,
                 extra_ytdlp_args=list(cfg.extra_ytdlp_args),
                 extra_gallery_args=list(cfg.extra_gallery_args),
             )

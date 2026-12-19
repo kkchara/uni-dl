@@ -1,4 +1,4 @@
-/* uni-dl v0.3.0 Dual-Mode Service Worker
+/* uni-dl Dual-Mode Service Worker
  * - Standalone Mode: zero-setup in-browser media sniffing, social parsing, MP4->AAC audio extraction, HLS merge, & anti-hotlink downloads.
  * - Local Boost Mode: zero-friction auto-connect to local `udl serve` / `udl-daemon` (no manual Token copy-paste needed).
  */
@@ -13,13 +13,21 @@ import {
   extractXhsStandalone,
   guessExtFromUrl,
   isHttpUrl,
+  resolveTweetVideo,
   sanitizeFilename,
   upgradeImageUrl
 } from "./standalone.js";
 
 const EXT_VERSION = chrome.runtime.getManifest?.().version || "";
 const REMOTE_RELEASE_API = "https://api.github.com/repos/kkchara/uni-dl/releases/latest";
-const REMOTE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const RELEASE_PAGE = "https://github.com/kkchara/uni-dl/releases/latest";
+const UPDATE_ALARM = "unidl-check-updates";
+const UPDATE_MINUTES = 30;
+const REMOTE_CHECK_INTERVAL_MS = UPDATE_MINUTES * 60 * 1000;
+const FIREFOX = Boolean(chrome.runtime.getManifest?.().browser_specific_settings?.gecko ||
+  chrome.runtime.getURL?.("/")?.startsWith("moz-extension://"));
+const EXTENSIONS_PAGE = FIREFOX ? "about:debugging#/runtime/this-firefox"
+  : /Edg\//.test(globalThis.navigator?.userAgent || "") ? "edge://extensions/" : "chrome://extensions/";
 const HAS_OFFSCREEN_API = typeof chrome.offscreen !== "undefined" && typeof chrome.offscreen.createDocument === "function";
 
 const DEFAULT_SETTINGS = {
@@ -47,15 +55,24 @@ let lastActiveWebTabId = 0;
 const pendingReferers = new Map(); // requestId -> referer
 const activeBlobUrls = new Map(); // downloadId -> blobUrl
 const activeDownloadIds = new Set(); // active chrome.downloads IDs
+const cancelingDownloadIds = new Set();
 const dnrCleanupByDownload = new Map(); // downloadId -> ruleId
 const taskOriginTabs = new Map(); // taskId -> tabId
 const watchedLocalTaskIds = new Set(); // boost taskIds we want completion toasts for
 const notifiedTaskIds = new Set(); // dedupe completion toasts
-let downloadUiSuppressed = false;
+const activeRuleIds = new Set();
 let nextDnrRuleId = 3000;
 let offscreenIdleTimer = null;
-let remoteReleaseCache = { checkedAt: 0, latest: "", url: "" };
-let remoteCheckInFlight = false;
+let offscreenOpening = null;
+let offscreenClosing = null;
+let remoteReleaseCache = { checkedAt: 0, latest: "" };
+let remoteCheckInFlight = null;
+let manifestCheckInFlight = null;
+let fileVersion = "";
+let fileCheckedAt = 0;
+let updateNoticeKey = "";
+let announcedUpdate = "";
+let dismissedUpdate = "";
 let daemonCache = {
   checkedAt: 0,
   online: false,
@@ -78,17 +95,48 @@ let iconAnimFrame = 0;
 let iconResetTimer = null;
 let localWatchTimer = null;
 
-// Load persisted standalone history & release check cache lazily on startup
-chrome.storage.local.get({ standaloneTasks: [], remoteReleaseCache: null }).then((d) => {
-  if (Array.isArray(d.standaloneTasks)) standaloneTasks = d.standaloneTasks.slice(0, MAX_LOCAL_TASKS);
+// Register event listeners synchronously, then serialize task events behind hydration.
+const runtimeReady = restoreRuntime().catch((err) => console.warn("[uni-dl] 恢复任务失败", err));
+
+async function restoreRuntime() {
+  const d = await chrome.storage.local.get({
+    standaloneTasks: [], remoteReleaseCache: null, silentBrowserDownload: true,
+    announcedUpdate: "", dismissedUpdate: "", updateNoticeKey: ""
+  });
+  announcedUpdate = d.announcedUpdate;
+  dismissedUpdate = d.dismissedUpdate;
+  if (typeof d.updateNoticeKey === "string" && d.updateNoticeKey.startsWith(EXT_VERSION + ":")) {
+    updateNoticeKey = d.updateNoticeKey;
+  }
+  if (Array.isArray(d.standaloneTasks)) standaloneTasks = d.standaloneTasks;
   if (d.remoteReleaseCache && typeof d.remoteReleaseCache === "object") {
     remoteReleaseCache = {
       checkedAt: Number(d.remoteReleaseCache.checkedAt) || 0,
-      latest: String(d.remoteReleaseCache.latest || ""),
-      url: String(d.remoteReleaseCache.url || "")
+      latest: releaseVersion(d.remoteReleaseCache.latest)
     };
   }
-}).catch(() => {});
+  // Session rules may outlive the worker that created their cleanup timers.
+  await clearStaleHeaderRules();
+  let interrupted = false;
+  for (const task of standaloneTasks) {
+    if (task.status !== "running") continue;
+    if (task.downloadId == null) {
+      Object.assign(task, { status: "failed", error: "扩展重启，媒体处理已中断，请重试" });
+      interrupted = true;
+      continue;
+    }
+    activeDownloadIds.add(task.downloadId);
+    if (task.blobUrl) activeBlobUrls.set(task.downloadId, task.blobUrl);
+  }
+  if (interrupted) saveStandaloneTasks();
+  if (activeDownloadIds.size) {
+    await reconcileActiveBrowserDownloads();
+    if (activeDownloadIds.size && d.silentBrowserDownload) suppressBrowserDownloadUi();
+    syncToolbarAnimation();
+  }
+  if (interrupted) scheduleOffscreenClose();
+  if (updateNoticeKey) renderUpdateBadge();
+}
 
 function compareVersions(a, b) {
   const toNums = (v) =>
@@ -110,60 +158,146 @@ function compareVersions(a, b) {
   return 0;
 }
 
-function buildVersionMismatch(daemon) {
-  if (!daemon?.online || !daemon.version || !EXT_VERSION) return null;
-  const cmp = compareVersions(daemon.version, EXT_VERSION);
-  if (cmp === 0) return null;
-  if (cmp > 0) {
-    return {
-      kind: "ext_outdated",
-      extVersion: EXT_VERSION,
-      daemonVersion: daemon.version,
-      message: `本机服务已升级至 v${daemon.version}，当前浏览器插件仍为 v${EXT_VERSION}，请刷新扩展或运行 udl update --ext`
-    };
-  }
-  return {
-    kind: "daemon_outdated",
-    extVersion: EXT_VERSION,
-    daemonVersion: daemon.version,
-    message: `浏览器插件为 v${EXT_VERSION}，本机后台服务仍为 v${daemon.version}，请重启或运行 udl update`
-  };
+function releaseVersion(raw) {
+  const text = String(raw || "").trim().replace(/^[vV]/, "");
+  return /^\d+(?:\.\d+){1,3}$/.test(text) ? text : "";
 }
 
-function triggerRemoteReleaseCheckIfStale() {
-  const now = Date.now();
-  if (remoteCheckInFlight || now - remoteReleaseCache.checkedAt < REMOTE_CHECK_INTERVAL_MS) return;
-  remoteCheckInFlight = true;
-  fetch(REMOTE_RELEASE_API, { headers: { Accept: "application/vnd.github+json" } })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((data) => {
-      if (!data) return;
-      const latest = String(data.tag_name || "").replace(/^[vV]/, "");
-      const url = String(data.html_url || "https://github.com/kkchara/uni-dl/releases");
-      if (latest) {
-        remoteReleaseCache = { checkedAt: Date.now(), latest, url };
-        chrome.storage.local.set({ remoteReleaseCache }).catch?.(() => {});
+// Only the manifest served from this extension's own directory proves that
+// reloading will pick up new files. The daemon may manage another installation.
+async function checkManifest(force) {
+  if (!chrome.runtime.getURL || (!force && Date.now() - fileCheckedAt < 15000)) return;
+  if (!manifestCheckInFlight) {
+    manifestCheckInFlight = (async () => {
+      try {
+        const r = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+        fileVersion = r.ok ? releaseVersion((await r.json()).version) : "";
+      } catch {
+        fileVersion = "";
+      } finally {
+        fileCheckedAt = Date.now();
       }
-    })
-    .catch(() => {
-      remoteReleaseCache.checkedAt = Date.now() - REMOTE_CHECK_INTERVAL_MS + 15 * 60 * 1000;
-    })
-    .finally(() => {
-      remoteCheckInFlight = false;
-    });
+    })().finally(() => { manifestCheckInFlight = null; });
+  }
+  return manifestCheckInFlight;
 }
 
-function getRemoteUpdateNotice() {
-  triggerRemoteReleaseCheckIfStale();
-  if (!remoteReleaseCache.latest || !EXT_VERSION) return null;
-  if (compareVersions(remoteReleaseCache.latest, EXT_VERSION) <= 0) return null;
-  return {
-    latest: remoteReleaseCache.latest,
-    extVersion: EXT_VERSION,
-    url: remoteReleaseCache.url || "https://github.com/kkchara/uni-dl/releases",
-    message: `发现 uni-dl 新版本 v${remoteReleaseCache.latest}（当前插件 v${EXT_VERSION}）`
-  };
+function buildVersionMismatch(daemon) {
+  if (!EXT_VERSION) return null;
+  const service = daemon?.online ? releaseVersion(daemon.version) : "";
+  const latest = remoteReleaseCache.latest;
+  const notice = (kind, version, message, action = "") => ({
+    key: [EXT_VERSION, kind, version].join(":"), kind, latest: version, extVersion: EXT_VERSION,
+    daemonVersion: service, message, action,
+    label: action === "release" ? "下载新版" : action === "manage" ? "管理扩展" : ""
+  });
+  const refresh = FIREFOX ? "在「此 Firefox」中重新载入 uni-dl" : "在扩展管理页点击 uni-dl 的「重新加载」";
+  if (compareVersions(fileVersion, EXT_VERSION) > 0) {
+    return notice("reload", fileVersion,
+      "插件文件 v" + fileVersion + " 已就绪。请" + refresh + "，然后刷新网页。", "manage");
+  }
+  if (compareVersions(latest, EXT_VERSION) > 0) {
+    const install = FIREFOX ? "下载 Firefox 版，解压至原目录" : "将新版解压到原插件目录";
+    return notice("available", latest, "插件 v" + latest + " 可用。请" + install + "，再" + refresh + "。", "release");
+  }
+  if (service && compareVersions(service, EXT_VERSION) > 0) {
+    return notice("ext_outdated", service, "服务 v" + service + "，插件 v" + EXT_VERSION +
+      "。请确认加载了新版插件目录，再" + refresh + "。", "manage");
+  }
+  if (service && compareVersions(service, EXT_VERSION) < 0 && !daemon.updateStatus?.restart_pending) {
+    return notice("daemon_outdated", service, "插件 v" + EXT_VERSION + "，本机服务 v" + service +
+      "。请重启服务或运行 udl update。");
+  }
+  return null;
 }
+
+function renderUpdateBadge() {
+  if (getTotalActiveDownloads() || iconResetTimer) return;
+  const show = updateNoticeKey && updateNoticeKey !== dismissedUpdate;
+  if (show) chrome.action.setBadgeBackgroundColor({ color: "#b45309" })?.catch?.(() => {});
+  chrome.action.setBadgeText({ text: show ? "↑" : "" })?.catch?.(() => {});
+}
+
+function publishUpdateNotice(daemon) {
+  const notice = buildVersionMismatch(daemon);
+  // Keep a passive indicator between worker lifetimes. Never interrupt
+  // downloads or replace their progress and completion badges.
+  const key = notice?.key || "";
+  if (key !== updateNoticeKey) {
+    updateNoticeKey = key;
+    chrome.storage.local.set({ updateNoticeKey }).catch(() => {});
+    renderUpdateBadge();
+  }
+  return notice;
+}
+
+async function fetchLatestRelease() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(REMOTE_RELEASE_API, {
+      signal: controller.signal, credentials: "omit", cache: "no-cache",
+      headers: { Accept: "application/vnd.github+json" }
+    });
+    if (!response.ok) return;
+    const data = await response.json();
+    const version = releaseVersion(data.tag_name);
+    if (version && !data.draft && !data.prerelease) remoteReleaseCache.latest = version;
+  } catch {
+    // Keep the last known release offline. Retry at the next regular check.
+  } finally {
+    clearTimeout(timer);
+    remoteReleaseCache.checkedAt = Date.now();
+    await chrome.storage.local.set({ remoteReleaseCache }).catch(() => {});
+    publishUpdateNotice(daemonCache);
+  }
+}
+
+function checkRelease(daemon, scheduled = false) {
+  const now = Date.now();
+  const status = daemon?.updateStatus;
+  const checkedAt = Number(status?.checked_at) * 1000;
+  const latest = releaseVersion(status?.latest_version);
+  // Reuse a recent GitHub check from the local daemon. The browser still
+  // checks independently if the service is absent, older, or not polling.
+  if (latest && checkedAt <= now && now - checkedAt < REMOTE_CHECK_INTERVAL_MS) {
+    if (checkedAt > remoteReleaseCache.checkedAt || !remoteReleaseCache.latest) {
+      remoteReleaseCache = { checkedAt, latest };
+      chrome.storage.local.set({ remoteReleaseCache }).catch(() => {});
+    }
+    return;
+  }
+  const age = now - remoteReleaseCache.checkedAt;
+  // The previous check may have taken a few seconds after the alarm fired.
+  if (age >= 0 && age < REMOTE_CHECK_INTERVAL_MS - (scheduled ? 30000 : 0)) return;
+  if (!remoteCheckInFlight) {
+    remoteCheckInFlight = fetchLatestRelease().finally(() => { remoteCheckInFlight = null; });
+  }
+  return remoteCheckInFlight;
+}
+
+async function runUpdateCheck(scheduled = false) {
+  const settings = await getSettings();
+  const useLocal = settings.modePref !== "standalone" && endpointPolicy(settings.endpoint, settings.token).loopback;
+  const daemon = useLocal ? await probeLocalDaemon(true, settings) : null;
+  await Promise.all([checkManifest(true), checkRelease(daemon, scheduled)]);
+  publishUpdateNotice(daemon);
+}
+
+async function ensureUpdateAlarm() {
+  if (!chrome.alarms?.create) return;
+  const alarm = await chrome.alarms.get(UPDATE_ALARM);
+  if (alarm?.periodInMinutes !== UPDATE_MINUTES) {
+    await chrome.alarms.create(UPDATE_ALARM, { delayInMinutes: UPDATE_MINUTES, periodInMinutes: UPDATE_MINUTES });
+  }
+}
+
+// Recreate a missing alarm after a browser restart, without postponing it
+// each time Chromium starts a new MV3 worker.
+chrome.alarms?.onAlarm?.addListener((alarm) => {
+  if (alarm.name === UPDATE_ALARM) return runUpdateCheck(true).catch(() => {});
+});
+ensureUpdateAlarm().catch(() => {});
 
 // Clear any stale popup cached from v0.2.1 and register action click listener FIRST
 // so clicking the toolbar icon can never be blocked by optional API failures below.
@@ -187,21 +321,18 @@ function suppressBrowserDownloadUi() {
   if (typeof chrome.downloads?.setUiOptions !== "function") return;
   try {
     chrome.downloads.setUiOptions({ enabled: false })?.catch?.(() => {});
-    downloadUiSuppressed = true;
   } catch {
     // Ignore when unsupported or controlled by another extension
   }
 }
 
 function restoreBrowserDownloadUi() {
-  if (!downloadUiSuppressed && activeDownloadIds.size > 0) return;
   if (typeof chrome.downloads?.setUiOptions !== "function") return;
   if (activeDownloadIds.size > 0) return;
   try {
     chrome.downloads.setUiOptions({ enabled: true })?.catch?.(() => {});
-    downloadUiSuppressed = false;
   } catch {
-    downloadUiSuppressed = false;
+    // Unsupported or controlled by another extension.
   }
 }
 
@@ -240,16 +371,16 @@ function notifyTaskOutcome(task) {
   chrome.tabs.sendMessage(originTabId, payload).catch?.(() => {});
 }
 clearStalePopup();
-chrome.runtime.onInstalled.addListener(() => {
+function onBrowserStart() {
   clearStalePopup();
-});
-chrome.runtime.onStartup.addListener(() => {
-  clearStalePopup();
-});
+  return runUpdateCheck().then(renderUpdateBadge).catch(() => {});
+}
+chrome.runtime.onInstalled.addListener(onBrowserStart);
+chrome.runtime.onStartup.addListener(onBrowserStart);
 chrome.action.onClicked.addListener((tab) => {
   toggleDockOnTab(tab).catch((err) => {
     console.error("[uni-dl] toggleDockOnTab failed:", err);
-    chrome.tabs.create({ url: chrome.runtime.getURL("panel.html") }).catch(() => {});
+    openPanel().catch(() => {});
   });
 });
 
@@ -265,9 +396,10 @@ function sanitizeRelativeSubdir(raw, fallback) {
 }
 
 async function getSettings() {
+  await runtimeReady;
   const s = await chrome.storage.local.get(DEFAULT_SETTINGS);
   return {
-    endpoint: (s.endpoint || DEFAULT_SETTINGS.endpoint).replace(/\/+$/, ""),
+    endpoint: (s.endpoint || DEFAULT_SETTINGS.endpoint).trim().replace(/\/+$/, ""),
     token: (s.token || "").trim(),
     modePref: ["auto", "standalone", "local"].includes(s.modePref) ? s.modePref : "auto",
     sendCookies: s.sendCookies !== false,
@@ -291,7 +423,9 @@ function getStandaloneSubdir(settings, mode) {
 }
 
 function saveStandaloneTasks() {
-  standaloneTasks = standaloneTasks.slice(0, MAX_LOCAL_TASKS);
+  // Cap completed history without losing live tasks (and their cancel handles).
+  let finished = 0;
+  standaloneTasks = standaloneTasks.filter((t) => t.status === "running" || ++finished <= MAX_LOCAL_TASKS);
   chrome.storage.local.set({ standaloneTasks }).catch(() => {});
 }
 
@@ -308,7 +442,7 @@ function recordStandaloneTask(task) {
     message: task.message || "",
     error: task.error || "",
     progress: task.progress ?? null,
-    downloadId: task.downloadId || null,
+    downloadId: task.downloadId ?? null,
     created_at: Date.now()
   };
   standaloneTasks.unshift(entry);
@@ -318,9 +452,16 @@ function recordStandaloneTask(task) {
 
 function updateStandaloneTask(id, patch) {
   const item = standaloneTasks.find((t) => t.id === id);
-  if (!item) return;
+  if (!item || item.status !== "running") return;
   Object.assign(item, patch);
+  if (item.status !== "running") delete item.blobUrl;
   saveStandaloneTasks();
+}
+
+function assertTaskRunning(id) {
+  if (!standaloneTasks.some((t) => t.id === id && t.status === "running")) {
+    throw new DOMException("任务已取消", "AbortError");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -438,7 +579,7 @@ function restoreStaticIcon() {
   }
   try {
     chrome.action.setIcon({ path: STATIC_ICONS })?.catch?.(() => {});
-    chrome.action.setBadgeText({ text: "" })?.catch?.(() => {});
+    renderUpdateBadge();
   } catch {
     // Ignore
   }
@@ -507,49 +648,37 @@ function syncToolbarAnimation(modeHint = "") {
   }
 }
 
+async function checkBrowserDownload(id, removedIsFinal) {
+  try {
+    const [item] = await chrome.downloads.search({ id });
+    if (!item && !removedIsFinal) return;
+    finishBrowserDownload(id, item?.state || "interrupted", item?.error || (!item ? "未找到浏览器下载记录" : ""));
+  } catch {
+    // Leave the task active and retry on the next poll.
+  }
+}
+
 async function reconcileActiveBrowserDownloads() {
   if (!activeDownloadIds.size) return;
+  const tracked = [...activeDownloadIds];
   try {
     const inProgress = await chrome.downloads.search({ state: "in_progress" });
     const liveIds = new Set(inProgress.map((d) => d.id));
-    let changed = false;
-    for (const id of [...activeDownloadIds]) {
-      if (!liveIds.has(id)) {
-        activeDownloadIds.delete(id);
-        changed = true;
-        // Also reconcile persisted task row if onChanged fired before add()
-        const task = standaloneTasks.find((t) => t.downloadId === id && t.status === "running");
-        if (task) {
-          const [info] = await chrome.downloads.search({ id }).catch(() => []);
-          if (info?.state === "complete") {
-            updateStandaloneTask(task.id, { status: "done", progress: 100, message: "下载完成" });
-            notifyTaskOutcome({ ...task, status: "done" });
-          } else if (info?.state === "interrupted") {
-            const st = info.error === "USER_CANCELED" ? "canceled" : "failed";
-            updateStandaloneTask(task.id, {
-              status: st,
-              error: info.error || "下载中断"
-            });
-            if (st === "failed") notifyTaskOutcome({ ...task, status: "failed", error: info.error || "下载中断" });
-          }
-        }
-      }
-    }
-    if (changed) {
-      syncToolbarAnimation();
-      restoreBrowserDownloadUi();
-    }
+    await Promise.all(tracked.filter((id) => !liveIds.has(id)).map((id) => checkBrowserDownload(id, true)));
   } catch {
-    // Ignore
+    // Retry when the downloads API is available again.
   }
 }
 
 function startLocalTaskWatcher() {
   if (localWatchTimer) return;
+  let polling = false;
   localWatchTimer = setInterval(async () => {
+    if (polling) return;
+    polling = true;
     try {
       const settings = await getSettings();
-      const r = await fetch(`${settings.endpoint}/api/tasks`, { headers: buildLocalHeaders(settings) });
+      const r = await fetchDaemon(settings, "/api/tasks");
       if (!r.ok) throw new Error("poll failed");
       const td = await r.json();
       const tasks = Array.isArray(td.tasks) ? td.tasks : [];
@@ -570,6 +699,7 @@ function startLocalTaskWatcher() {
       } else {
         clearInterval(localWatchTimer);
         localWatchTimer = null;
+        watchedLocalTaskIds.clear();
         syncToolbarAnimation();
         if (prev > 0) {
           const latest = tasks[0];
@@ -582,6 +712,8 @@ function startLocalTaskWatcher() {
       localDaemonActiveCount = 0;
       syncToolbarAnimation();
       if (getTotalActiveDownloads() === 0) restoreStaticIcon();
+    } finally {
+      polling = false;
     }
   }, 1200);
 }
@@ -591,7 +723,7 @@ function startLocalTaskWatcher() {
 // ---------------------------------------------------------------------------
 
 function classifyStream(url, contentType) {
-  const ct = (contentType || "").toLowerCase();
+  const ct = (contentType || "").toLowerCase().split(";")[0].trim();
   const cleanUrl = (url || "").toLowerCase();
 
   // Skip tiny HLS/DASH transport segments and tracking pixels
@@ -602,7 +734,8 @@ function classifyStream(url, contentType) {
     return { kind: "hls", ext: "ts" };
   }
   if (ct.startsWith("audio/") || /\.(?:mp3|m4a|aac|ogg|opus|flac|wav)(?:[?#]|$)/i.test(cleanUrl)) {
-    return { kind: "audio", ext: guessExtFromUrl(url, ct.includes("mpeg") ? "mp3" : "m4a") };
+    const types = { "audio/mpeg": "mp3", "audio/aac": "aac", "audio/ogg": "ogg", "audio/flac": "flac", "audio/wav": "wav" };
+    return { kind: "audio", ext: guessExtFromUrl(url, types[ct] || "m4a") };
   }
   if (ct.startsWith("video/") || /\.(?:mp4|webm|mov|m4v|flv)(?:[?#]|$)/i.test(cleanUrl)) {
     return { kind: "video", ext: guessExtFromUrl(url, ct.includes("webm") ? "webm" : "mp4") };
@@ -725,63 +858,73 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 // Local Boost Daemon Auto-Detection & Zero-Friction Handshake
 // ---------------------------------------------------------------------------
 
-function buildLocalHeaders(settings, extra = {}) {
-  const headers = {
-    "X-UniDL-Client": "uni-dl-extension",
-    ...extra
-  };
-  if (settings.token) {
-    headers["Authorization"] = `Bearer ${settings.token}`;
+function endpointPolicy(endpoint, token) {
+  let parsed;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    return { error: "请输入有效的服务地址" };
   }
-  return headers;
+  if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return { error: "服务地址须使用 HTTP 或 HTTPS，并且不能包含用户名、密码、查询参数或片段" };
+  }
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+  if (!loopback && parsed.protocol !== "https:") return { error: "远程服务须使用 HTTPS，已停止连接" };
+  if (!loopback && !token) return { error: "远程服务须手动填写 Token，已停止连接" };
+  return { loopback };
 }
 
-async function probeLocalDaemon(force = false) {
+function fetchDaemon(settings, path, { method = "GET", body, signal } = {}) {
+  const { error } = endpointPolicy(settings.endpoint, settings.token);
+  if (error) throw new Error(error);
+  const headers = { "X-UniDL-Client": "uni-dl-extension" };
+  if (body) headers["Content-Type"] = "application/json";
+  if (settings.token && path !== "/api/health") headers.Authorization = `Bearer ${settings.token}`;
+  return fetch(settings.endpoint + path, {
+    method, body, signal, headers, credentials: "omit", redirect: "error", cache: "no-store"
+  });
+}
+
+async function probeLocalDaemon(force = false, settings = null) {
+  settings ||= await getSettings();
   const now = Date.now();
   const cacheTtl = daemonCache.online ? 8000 : 2000;
-  if (!force && now - daemonCache.checkedAt < cacheTtl) {
+  if (!force && daemonCache.endpoint === settings.endpoint && now - daemonCache.checkedAt < cacheTtl) {
     return daemonCache;
   }
-  const settings = await getSettings();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1500);
+  const base = { checkedAt: now, endpoint: settings.endpoint, downloadDir: "" };
   try {
-    const resp = await fetch(`${settings.endpoint}/api/health`, {
-      signal: controller.signal,
-      headers: buildLocalHeaders(settings)
-    });
-    clearTimeout(timer);
-    if (!resp.ok) throw new Error("not ok");
+    const resp = await fetchDaemon(settings, "/api/health", { signal: controller.signal });
+    if (!resp.ok) throw new Error("服务不可用");
     const data = await resp.json();
+    if (!data.ok || data.app !== "uni-dl") throw new Error("未识别到 uni-dl 服务");
     const autoAuth = Boolean(data.extension_auto_auth);
     const needsToken = !autoAuth && Boolean(data.auth_required) && !settings.token;
-    daemonCache = {
-      checkedAt: now,
-      online: true,
-      autoAuth,
-      needsToken,
-      version: data.version || "",
-      downloadDir: ""
-    };
+    const update = endpointPolicy(settings.endpoint, settings.token).loopback && data.update_status;
+    const updateStatus = update ? {
+      checked_at: update.checked_at, latest_version: update.latest_version,
+      restart_pending: Boolean(update.restart_pending)
+    } : null;
+    daemonCache = { ...base, online: true, autoAuth, needsToken, version: data.version || "", updateStatus };
   } catch {
+    const { error } = endpointPolicy(settings.endpoint, settings.token);
+    daemonCache = { ...base, online: false, autoAuth: false, needsToken: false, version: "", error };
+  } finally {
     clearTimeout(timer);
-    daemonCache = {
-      checkedAt: now,
-      online: false,
-      autoAuth: false,
-      needsToken: false,
-      version: "",
-      downloadDir: ""
-    };
   }
   return daemonCache;
 }
 
 async function canUseLocalBoost(settings, forceOnMiss = false) {
   if (settings.modePref === "standalone") return false;
-  let health = await probeLocalDaemon(false);
-  if (forceOnMiss && !health.online) {
-    health = await probeLocalDaemon(true);
+  let health = await probeLocalDaemon(false, settings);
+  if (forceOnMiss && !health.online && !health.error) health = await probeLocalDaemon(true, settings);
+  if (health.error) throw new Error(health.error);
+  if (settings.modePref === "local") {
+    if (health.needsToken) throw new Error("仅本机加速需要有效的 Token，请检查高级设置");
+    if (!health.online) throw new Error("当前已锁定「仅本机加速」模式，但未检测到本机 udl 后台服务（可切回自动模式或运行 udl serve --bg）");
   }
   return health.online && !health.needsToken;
 }
@@ -823,23 +966,21 @@ async function collectCookies(targetUrl, pageUrl) {
   return out;
 }
 
-async function sendToLocalDaemon(payload) {
-  const settings = await getSettings();
+async function sendToLocalDaemon(settings, payload) {
   let cookies = [];
-  if (settings.sendCookies && !payload.skipCookies) {
+  if (settings.sendCookies && !payload.skipCookies && endpointPolicy(settings.endpoint, settings.token).loopback) {
     const primaryUrl = payload.url || (Array.isArray(payload.urls) ? payload.urls[0] : "");
     cookies = await collectCookies(primaryUrl, payload.referer || "");
   }
   const body = {
     ...payload,
-    user_agent: navigator.userAgent,
+    user_agent: globalThis.navigator?.userAgent || "",
     cookies
   };
   delete body.skipCookies;
 
-  const resp = await fetch(`${settings.endpoint}/api/download`, {
+  const resp = await fetchDaemon(settings, "/api/download", {
     method: "POST",
-    headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
     body: JSON.stringify(body)
   });
   const data = await resp.json().catch(() => ({}));
@@ -856,23 +997,55 @@ async function sendToLocalDaemon(payload) {
 // DNR Request Header Injection (Anti-Hotlink Referer & Mobile UA)
 // ---------------------------------------------------------------------------
 
-function allocRuleId() {
-  const id = nextDnrRuleId++;
-  if (nextDnrRuleId > 3095) nextDnrRuleId = 3000;
-  return id;
+async function clearStaleHeaderRules() {
+  try {
+    const dnr = chrome.declarativeNetRequest;
+    if (!dnr?.getSessionRules) return;
+    const rules = await dnr.getSessionRules();
+    const removeRuleIds = rules.map((rule) => rule.id).filter((id) => id >= 3000 && id <= 3095);
+    if (removeRuleIds.length) await dnr.updateSessionRules({ removeRuleIds });
+  } catch {
+    // DNR may be unavailable.
+  }
 }
 
-async function addTempHeaderRule(url, headersObj) {
+function allocRuleId() {
+  if (activeRuleIds.size >= 96) return null;
+  while (activeRuleIds.has(nextDnrRuleId)) {
+    nextDnrRuleId = nextDnrRuleId === 3095 ? 3000 : nextDnrRuleId + 1;
+  }
+  activeRuleIds.add(nextDnrRuleId);
+  return nextDnrRuleId;
+}
+
+async function addTempHeaderRule(url, headersObj, purpose = "fetch") {
   if (!isHttpUrl(url) || !headersObj) return null;
   const entries = Object.entries(headersObj).filter(([, v]) => Boolean(v));
   if (!entries.length) return null;
-  let host;
+  const condition = {};
   try {
-    host = new URL(url).hostname;
+    const target = new URL(url);
+    target.hash = "";
+    if (purpose === "download") {
+      condition.tabIds = [chrome.tabs.TAB_ID_NONE ?? -1];
+      condition.resourceTypes = ["other", "media", "image", "xmlhttprequest"];
+    } else {
+      condition.initiatorDomains = [new URL(chrome.runtime.getURL("/")).hostname];
+      condition.resourceTypes = ["xmlhttprequest"];
+    }
+    if (purpose === "hls") {
+      // Child playlists and segments use different paths on the media host.
+      condition.requestDomains = [target.hostname];
+    } else {
+      if (/[|*^]/.test(target.href)) return null;
+      condition.urlFilter = `|${target.href}|`;
+      condition.isUrlFilterCaseSensitive = true;
+    }
   } catch {
     return null;
   }
   const ruleId = allocRuleId();
+  if (!ruleId) return null;
   const requestHeaders = entries.map(([header, value]) => ({
     header,
     operation: "set",
@@ -886,15 +1059,13 @@ async function addTempHeaderRule(url, headersObj) {
           id: ruleId,
           priority: 1,
           action: { type: "modifyHeaders", requestHeaders },
-          condition: {
-            requestDomains: [host],
-            resourceTypes: ["other", "media", "image", "xmlhttprequest"]
-          }
+          condition
         }
       ]
     });
     return ruleId;
   } catch {
+    activeRuleIds.delete(ruleId);
     return null;
   }
 }
@@ -903,6 +1074,7 @@ async function removeHeaderRule(ruleId) {
   if (!ruleId) return;
   try {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] });
+    activeRuleIds.delete(ruleId);
   } catch {
     // Ignore
   }
@@ -929,6 +1101,14 @@ async function ensureOffscreen() {
     clearTimeout(offscreenIdleTimer);
     offscreenIdleTimer = null;
   }
+  if (offscreenClosing) await offscreenClosing;
+  if (!offscreenOpening) {
+    offscreenOpening = openOffscreen().finally(() => { offscreenOpening = null; });
+  }
+  await offscreenOpening;
+}
+
+async function openOffscreen() {
   if (chrome.runtime.getContexts) {
     const existing = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] });
     if (existing.length > 0) return;
@@ -950,15 +1130,10 @@ function scheduleOffscreenClose() {
   if (!HAS_OFFSCREEN_API) return;
   if (offscreenIdleTimer) clearTimeout(offscreenIdleTimer);
   offscreenIdleTimer = setTimeout(async () => {
-    if (activeBlobUrls.size > 0) {
-      scheduleOffscreenClose();
-      return;
-    }
-    try {
-      await chrome.offscreen.closeDocument();
-    } catch {
-      // Ignore if already closed
-    }
+    offscreenIdleTimer = null;
+    if (activeBlobUrls.size || inFlightStandaloneJobs || offscreenOpening) return scheduleOffscreenClose();
+    offscreenClosing = chrome.offscreen.closeDocument().catch(() => {}).finally(() => { offscreenClosing = null; });
+    await offscreenClosing;
   }, 15000);
 }
 
@@ -973,137 +1148,111 @@ function releaseBlobUrl(blobUrl) {
 }
 
 async function callOffscreen(payload) {
-  if (!HAS_OFFSCREEN_API) {
-    const res = await runMediaAction(payload);
-    if (!res?.ok) throw new Error(res?.error || "浏览器离线媒体处理失败");
-    return res;
+  if (HAS_OFFSCREEN_API) await ensureOffscreen();
+  try {
+    assertTaskRunning(payload.taskId);
+    const resp = HAS_OFFSCREEN_API
+      ? await chrome.runtime.sendMessage({ target: "unidl-offscreen", ...payload })
+      : await runMediaAction(payload);
+    if (resp?.canceled) throw new DOMException("任务已取消", "AbortError");
+    if (!resp?.ok || !resp.blobUrl) throw new Error(resp?.error || "浏览器离线媒体处理失败");
+    return resp;
+  } finally {
+    scheduleOffscreenClose();
   }
-  await ensureOffscreen();
-  const resp = await chrome.runtime.sendMessage({ target: "unidl-offscreen", ...payload });
-  scheduleOffscreenClose();
-  if (!resp?.ok) {
-    throw new Error(resp?.error || "浏览器离线媒体处理失败");
+}
+
+async function cancelStandaloneTask(id) {
+  await runtimeReady;
+  const task = standaloneTasks.find((t) => t.id === id);
+  if (task?.status !== "running") throw new Error("任务已结束或不存在");
+  if (task.downloadId != null) {
+    cancelingDownloadIds.add(task.downloadId);
+    try {
+      await chrome.downloads.cancel(task.downloadId);
+      finishBrowserDownload(task.downloadId, "interrupted", "USER_CANCELED");
+    } finally {
+      cancelingDownloadIds.delete(task.downloadId);
+    }
+    if (task.status !== "canceled") throw new Error("任务已结束，未能取消");
+    return;
   }
-  return resp;
+  updateStandaloneTask(id, { status: "canceled", message: "已取消" });
+  taskOriginTabs.delete(id);
+  const request = { action: "cancel", taskId: id };
+  // The worker may not yet exist or may already have returned. The terminal
+  // state above also prevents a late result from starting a browser download.
+  if (HAS_OFFSCREEN_API) {
+    chrome.runtime.sendMessage({ target: "unidl-offscreen", ...request }).catch(() => {});
+  } else {
+    runMediaAction(request).catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Native Browser Download Tracking & Cleanup
 // ---------------------------------------------------------------------------
 
-chrome.downloads.onChanged.addListener((delta) => {
-  const id = delta.id;
-  const task = standaloneTasks.find((t) => t.downloadId === id);
-
-  if (delta.state?.current === "complete") {
-    const wasTracked = activeDownloadIds.delete(id);
-    if (task) {
-      updateStandaloneTask(task.id, { status: "done", progress: 100, message: "下载完成" });
-      notifyTaskOutcome({ ...task, status: "done" });
-    }
-    const blobUrl = activeBlobUrls.get(id);
-    if (blobUrl) {
-      activeBlobUrls.delete(id);
-      releaseBlobUrl(blobUrl);
-    }
-    const ruleId = dnrCleanupByDownload.get(id);
-    if (ruleId) {
-      dnrCleanupByDownload.delete(id);
-      removeHeaderRule(ruleId);
-    }
-    if (wasTracked) {
-      syncToolbarAnimation();
-      restoreBrowserDownloadUi();
-      if (getTotalActiveDownloads() === 0) flashToolbarOutcome(true);
-    }
-  } else if (delta.state?.current === "interrupted") {
-    const wasTracked = activeDownloadIds.delete(id);
-    const canceled = delta.error?.current === "USER_CANCELED";
-    if (task) {
+function finishBrowserDownload(id, state, error) {
+  if (state !== "complete" && state !== "interrupted") return;
+  if (!activeDownloadIds.delete(id)) return;
+  const task = standaloneTasks.find((t) => t.downloadId === id && t.status === "running");
+  const canceled = error === "USER_CANCELED" || cancelingDownloadIds.has(id);
+  const status = state === "complete" ? "done" : canceled ? "canceled" : "failed";
+  if (task) {
+    if (status === "done") {
+      updateStandaloneTask(task.id, { status, progress: 100, message: "下载完成" });
+    } else {
       updateStandaloneTask(task.id, {
-        status: canceled ? "canceled" : "failed",
-        error: delta.error?.current || "下载中断"
+        status, message: canceled ? "已取消" : "下载中断", error: canceled ? "" : error || "下载中断"
       });
-      if (!canceled) {
-        notifyTaskOutcome({ ...task, status: "failed", error: delta.error?.current || "下载中断" });
-      }
     }
-    const blobUrl = activeBlobUrls.get(id);
-    if (blobUrl) {
-      activeBlobUrls.delete(id);
-      releaseBlobUrl(blobUrl);
-    }
-    const ruleId = dnrCleanupByDownload.get(id);
-    if (ruleId) {
-      dnrCleanupByDownload.delete(id);
-      removeHeaderRule(ruleId);
-    }
-    if (wasTracked) {
-      syncToolbarAnimation();
-      restoreBrowserDownloadUi();
-      if (getTotalActiveDownloads() === 0) {
-        if (canceled) restoreStaticIcon();
-        else flashToolbarOutcome(false);
-      }
-    }
+    if (status === "canceled") taskOriginTabs.delete(task.id);
+    else notifyTaskOutcome(task);
   }
+  const blobUrl = activeBlobUrls.get(id);
+  activeBlobUrls.delete(id);
+  if (blobUrl) releaseBlobUrl(blobUrl);
+  const ruleId = dnrCleanupByDownload.get(id);
+  dnrCleanupByDownload.delete(id);
+  if (ruleId) removeHeaderRule(ruleId);
+  syncToolbarAnimation();
+  restoreBrowserDownloadUi();
+  if (task && status !== "canceled") flashToolbarOutcome(status === "done");
+}
+
+chrome.downloads.onChanged.addListener((delta) => {
+  if (!delta.state) return;
+  runtimeReady.then(() => finishBrowserDownload(delta.id, delta.state.current, delta.error?.current));
 });
 
 async function triggerBrowserDownload({ url, filename, referer, userAgent, blobUrl, taskId, mode = "video", tabId = 0 }) {
-  const settings = await getSettings();
-  const subdir = getStandaloneSubdir(settings, mode);
-  const safePath = `${subdir}/${filename}`;
-  if (taskId && tabId) rememberTaskOrigin(taskId, tabId);
   let ruleId = null;
-  if (!blobUrl && isHttpUrl(url)) {
-    const hdrs = {};
-    if (referer && isHttpUrl(referer)) hdrs.referer = referer;
-    if (userAgent) hdrs["user-agent"] = userAgent;
-    if (Object.keys(hdrs).length) {
-      ruleId = await addTempHeaderRule(url, hdrs);
-    }
-  }
-
-  if (settings.silentBrowserDownload) {
-    suppressBrowserDownloadUi();
-  }
-
   try {
+    const settings = await getSettings();
+    const safePath = `${getStandaloneSubdir(settings, mode)}/${filename}`;
+    if (!blobUrl && isHttpUrl(url)) {
+      ruleId = await addTempHeaderRule(url, {
+        referer: isHttpUrl(referer) ? referer : "",
+        "user-agent": userAgent
+      }, "download");
+    }
+    assertTaskRunning(taskId);
+    if (tabId) rememberTaskOrigin(taskId, tabId);
+    if (settings.silentBrowserDownload) suppressBrowserDownloadUi();
+
     const downloadId = await chrome.downloads.download({
       url: blobUrl || url,
       filename: safePath,
       conflictAction: "uniquify",
       saveAs: false
     });
+    // Cancel may have been clicked while the browser was assigning the ID.
+    if (!standaloneTasks.some((t) => t.id === taskId && t.status === "running")) {
+      await chrome.downloads.cancel(downloadId).catch(() => {});
+      throw new DOMException("任务已取消", "AbortError");
+    }
     activeDownloadIds.add(downloadId);
-    syncToolbarAnimation("standalone");
-    // Guard against the race where a tiny cached/blob download finishes BEFORE add() ran
-    chrome.downloads.search({ id: downloadId }).then((items) => {
-      const info = items?.[0];
-      if (!info || info.state !== "in_progress") {
-        const removed = activeDownloadIds.delete(downloadId);
-        const curTask = standaloneTasks.find((t) => t.id === taskId);
-        if (taskId && info?.state === "complete") {
-          updateStandaloneTask(taskId, { downloadId, status: "done", progress: 100, message: "下载完成" });
-          if (curTask) notifyTaskOutcome({ ...curTask, downloadId, status: "done" });
-        } else if (taskId && info?.state === "interrupted") {
-          const st = info.error === "USER_CANCELED" ? "canceled" : "failed";
-          updateStandaloneTask(taskId, {
-            downloadId,
-            status: st,
-            error: info.error || "下载中断"
-          });
-          if (curTask && st === "failed") notifyTaskOutcome({ ...curTask, downloadId, status: "failed", error: info.error || "下载中断" });
-        }
-        if (removed) {
-          syncToolbarAnimation();
-          restoreBrowserDownloadUi();
-          if (getTotalActiveDownloads() === 0 && info?.state === "complete") {
-            flashToolbarOutcome(true);
-          }
-        }
-      }
-    }).catch(() => {});
     if (blobUrl) activeBlobUrls.set(downloadId, blobUrl);
     if (ruleId) {
       dnrCleanupByDownload.set(downloadId, ruleId);
@@ -1114,16 +1263,15 @@ async function triggerBrowserDownload({ url, filename, referer, userAgent, blobU
         }
       }, 90000);
     }
-    if (taskId) {
-      updateStandaloneTask(taskId, { downloadId, status: "running", message: `下载中 · ${safePath}` });
-    }
+    updateStandaloneTask(taskId, { downloadId, blobUrl, title: filename, message: `下载中 · ${safePath}` });
+    syncToolbarAnimation("standalone");
+    // A tiny cached download may have completed before the browser returned its ID.
+    checkBrowserDownload(downloadId, false);
     return downloadId;
   } catch (err) {
     restoreBrowserDownloadUi();
     if (ruleId) await removeHeaderRule(ruleId);
-    if (blobUrl) {
-      releaseBlobUrl(blobUrl);
-    }
+    if (blobUrl) releaseBlobUrl(blobUrl);
     throw err;
   }
 }
@@ -1167,107 +1315,78 @@ async function readLivePageState(tabId, platform) {
 // Standalone Execution Pipeline
 // ---------------------------------------------------------------------------
 
-async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl, tabId = 0) {
-  const numSuffix = total > 1 ? `_${String(idx + 1).padStart(2, "0")}` : "";
-  const referer = item.referer || pageUrl || "";
-
-  if (item.kind === "hls") {
-    const task = recordStandaloneTask({
-      title: `${titleBase}${numSuffix}`,
-      url: item.url,
-      engine: "standalone-hls",
-      mode,
-      message: "正在拉取并合并 HLS 流分片..."
-    });
-    const ruleId = await addTempHeaderRule(item.url, { referer, "user-agent": item.userAgent });
-    try {
-      const merged = await callOffscreen({ action: "mergeHls", url: item.url });
-      const filename = `${titleBase}${numSuffix}.${merged.ext || "ts"}`;
-      await triggerBrowserDownload({ blobUrl: merged.blobUrl, filename, taskId: task.id, mode, tabId });
-      return { ok: true, count: 1, engine: "standalone-hls", detail: `${merged.segmentCount} 分片合并完成` };
-    } catch (err) {
-      updateStandaloneTask(task.id, { status: "failed", error: err.message });
-      throw err;
-    } finally {
-      await removeHeaderRule(ruleId);
-    }
-  }
-
-  if (item.convertToGif) {
-    const task = recordStandaloneTask({
-      title: `${titleBase}${numSuffix}.gif`,
-      url: item.url,
-      engine: "standalone-gif",
-      mode: "image",
-      message: "正在浏览器内编码为真实 GIF 动图..."
-    });
-    const ruleId = await addTempHeaderRule(item.url, { referer, "user-agent": item.userAgent });
-    try {
-      const converted = await callOffscreen({ action: "convertToGif", url: item.url });
-      const filename = `${titleBase}${numSuffix}.gif`;
-      await triggerBrowserDownload({ blobUrl: converted.blobUrl, filename, taskId: task.id, mode: "image", tabId });
-      return { ok: true, count: 1, engine: "standalone-gif", detail: `${filename} (${converted.frameCount} 帧)` };
-    } catch (err) {
-      updateStandaloneTask(task.id, { status: "failed", error: err.message });
-      throw err;
-    } finally {
-      await removeHeaderRule(ruleId);
-    }
-  }
-
-  if (item.extractAudio) {
-    const task = recordStandaloneTask({
-      title: `${titleBase}${numSuffix}`,
-      url: item.url,
-      engine: "standalone-aac",
-      mode: "audio",
-      message: "正在浏览器内无损分离音频轨道..."
-    });
-    const ruleId = await addTempHeaderRule(item.url, { referer, "user-agent": item.userAgent });
-    try {
-      const extracted = await callOffscreen({ action: "extractAudio", url: item.url });
-      const filename = `${titleBase}${numSuffix}.${extracted.ext || "aac"}`;
-      await triggerBrowserDownload({ blobUrl: extracted.blobUrl, filename, taskId: task.id, mode: "audio", tabId });
-      return { ok: true, count: 1, engine: "standalone-aac", detail: `已无损提取 .${extracted.ext} 音轨` };
-    } catch (err) {
-      if (item.fallbackAudioUrl && isHttpUrl(item.fallbackAudioUrl)) {
-        const ext = guessExtFromUrl(item.fallbackAudioUrl, "mp3");
-        const filename = `${titleBase}${numSuffix}.${ext}`;
-        await triggerBrowserDownload({ url: item.fallbackAudioUrl, filename, referer, taskId: task.id, mode: "audio", tabId });
-        return { ok: true, count: 1, engine: "standalone-audio", detail: `已下载背景音乐 (.${ext})` };
-      }
-      updateStandaloneTask(task.id, { status: "failed", error: err.message });
-      throw err;
-    } finally {
-      await removeHeaderRule(ruleId);
-    }
-  }
-
-  // Standard direct media download (image / gif / video / audio)
-  const ext = item.ext || guessExtFromUrl(item.url, mode === "image" ? "jpg" : mode === "audio" ? "m4a" : "mp4");
-  const filename = `${titleBase}${numSuffix}.${ext}`;
-  const task = recordStandaloneTask({
-    title: filename,
-    url: item.url,
-    engine: "standalone",
-    mode,
-    message: "正在下载..."
-  });
+async function withStandaloneTask(info, start) {
+  const task = recordStandaloneTask(info);
   try {
-    await triggerBrowserDownload({
-      url: item.url,
-      filename,
-      referer,
-      userAgent: item.userAgent,
-      taskId: task.id,
-      mode,
-      tabId
-    });
-    return { ok: true, count: 1, engine: "standalone", detail: filename };
+    return await start(task.id);
   } catch (err) {
-    updateStandaloneTask(task.id, { status: "failed", error: err.message });
+    taskOriginTabs.delete(task.id);
+    if (task.status === "canceled") throw new DOMException("任务已取消", "AbortError");
+    updateStandaloneTask(task.id, { status: "failed", error: err.message || "下载失败" });
     throw err;
   }
+}
+
+async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl, tabId = 0) {
+  const stem = total > 1 ? `${titleBase}_${String(idx + 1).padStart(2, "0")}` : titleBase;
+  const referer = item.referer || pageUrl || "";
+  const isHls = item.kind === "hls";
+  const isVideo = item.kind === "video" || /^(mp4|mov|m4v|webm|flv|mkv)$/i.test(item.ext);
+  if (mode === "image" && (isHls || item.kind === "audio")) {
+    throw new Error("该流无法在独立模式下转成 GIF，请选择视频直链或使用本机加速");
+  }
+  if (mode === "audio" && ["image", "gif"].includes(item.kind)) {
+    throw new Error("该图片没有可提取的音轨");
+  }
+  let action, engine, message;
+  if (isHls) {
+    action = "mergeHls";
+    engine = "standalone-hls";
+    message = mode === "audio" ? "正在提取 HLS 音轨..." : "正在拉取并合并 HLS 流分片...";
+  } else if (item.convertToGif || (mode === "image" && isVideo)) {
+    action = "convertToGif";
+    engine = "standalone-gif";
+    message = "正在浏览器内编码为真实 GIF 动图...";
+  } else if (item.extractAudio || (mode === "audio" && item.kind === "video")) {
+    action = "extractAudio";
+    engine = "standalone-aac";
+    message = "正在浏览器内无损分离音频轨道...";
+  } else {
+    engine = "standalone";
+    message = "正在下载...";
+  }
+
+  return withStandaloneTask({ title: stem, url: item.url, engine, mode, message }, async (taskId) => {
+    const target = { taskId, mode, tabId };
+    if (!action) {
+      const ext = item.ext || guessExtFromUrl(item.url, mode === "image" ? "jpg" : mode === "audio" ? "m4a" : "mp4");
+      const filename = `${stem}.${ext}`;
+      await triggerBrowserDownload({ ...target, url: item.url, filename, referer, userAgent: item.userAgent });
+      return { ok: true, count: 1, engine, detail: filename };
+    }
+
+    const headers = { referer, "user-agent": item.userAgent };
+    const ruleId = await addTempHeaderRule(item.url, headers, isHls ? "hls" : "fetch");
+    let output;
+    try {
+      output = await callOffscreen({ taskId, action, url: item.url, extractAudio: mode === "audio" });
+    } catch (err) {
+      assertTaskRunning(taskId);
+      if (action !== "extractAudio" || !isHttpUrl(item.fallbackAudioUrl)) throw err;
+      const ext = guessExtFromUrl(item.fallbackAudioUrl, "mp3");
+      await triggerBrowserDownload({ ...target, url: item.fallbackAudioUrl, filename: `${stem}.${ext}`, referer });
+      return { ok: true, count: 1, engine: "standalone-audio", detail: `已下载背景音乐 (.${ext})` };
+    } finally {
+      await removeHeaderRule(ruleId);
+    }
+
+    const filename = `${stem}.${output.ext}`;
+    await triggerBrowserDownload({ ...target, blobUrl: output.blobUrl, filename });
+    let detail = `已无损提取 .${output.ext} 音轨`;
+    if (mode === "image") detail = `${filename} (${output.frameCount} 帧)`;
+    else if (isHls && mode !== "audio") detail = `${output.segmentCount} 分片合并完成`;
+    return { ok: true, count: 1, engine, detail };
+  });
 }
 
 async function runStandaloneDownload(payload, tabId) {
@@ -1287,27 +1406,26 @@ async function _runStandaloneDownloadInner(payload, tabId) {
   const titleBase = sanitizeFilename(payload.filenameHint || payload.title || "media", 56, "media");
 
   // 1. Browser-only DOM captures (Canvas PNG / inline SVG / data: URL)
-  if (payload.targetKind === "svg" && payload.svgText) {
-    const task = recordStandaloneTask({ title: `${titleBase}.svg`, url: pageUrl, engine: "standalone-svg", mode: "image" });
-    const blobRes = await callOffscreen({ action: "createBlob", text: payload.svgText, mime: "image/svg+xml;charset=utf-8" });
-    await triggerBrowserDownload({ blobUrl: blobRes.blobUrl, filename: `${titleBase}.svg`, taskId: task.id, mode: "image", tabId });
-    return { ok: true, modeUsed: "standalone", count: 1, label: "SVG 矢量图", detail: `${titleBase}.svg` };
-  }
-
-  if ((payload.targetKind === "canvas" || payload.targetKind === "data-url") && payload.dataUrl) {
-    const extMatch = payload.dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml|avif)/i);
-    const ext = extMatch ? extMatch[1].toLowerCase().replace("jpeg", "jpg").replace("svg+xml", "svg") : "png";
-    const task = recordStandaloneTask({ title: `${titleBase}.${ext}`, url: pageUrl, engine: "standalone-dom", mode: "image" });
-    const blobRes = await callOffscreen({ action: "createBlob", dataUrl: payload.dataUrl });
-    await triggerBrowserDownload({ blobUrl: blobRes.blobUrl, filename: `${titleBase}.${ext}`, taskId: task.id, mode: "image", tabId });
-    return { ok: true, modeUsed: "standalone", count: 1, label: payload.targetKind === "canvas" ? "Canvas 图像" : "内嵌图片", detail: `${titleBase}.${ext}` };
+  const isSvg = payload.targetKind === "svg" && payload.svgText;
+  if (isSvg || (["canvas", "data-url"].includes(payload.targetKind) && payload.dataUrl)) {
+    const match = payload.dataUrl?.match(/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml|avif)/i);
+    const ext = isSvg ? "svg" : (match?.[1] || "png").toLowerCase().replace("jpeg", "jpg").replace("svg+xml", "svg");
+    const filename = `${titleBase}.${ext}`;
+    const label = isSvg ? "SVG 矢量图" : payload.targetKind === "canvas" ? "Canvas 图像" : "内嵌图片";
+    const engine = isSvg ? "standalone-svg" : "standalone-dom";
+    return withStandaloneTask({ title: filename, url: pageUrl, engine, mode: "image" }, async (taskId) => {
+      const data = isSvg ? { text: payload.svgText, mime: "image/svg+xml;charset=utf-8" } : { dataUrl: payload.dataUrl };
+      const { blobUrl } = await callOffscreen({ taskId, action: "createBlob", ...data });
+      await triggerBrowserDownload({ blobUrl, filename, taskId, mode: "image", tabId });
+      return { ok: true, modeUsed: "standalone", count: 1, label, detail: filename };
+    });
   }
 
   // 2. Direct single image or gallery array resolved from DOM
   if (payload.targetKind === "direct-image" && isHttpUrl(payload.url)) {
     const orig = upgradeImageUrl(payload.url);
     const res = await executeStandaloneItem(
-      { url: orig, ext: guessExtFromUrl(orig, "jpg"), kind: "image", referer: pageUrl },
+      { url: orig, ext: payload.streamExt || guessExtFromUrl(orig, "jpg"), kind: "image", referer: pageUrl },
       titleBase,
       0,
       1,
@@ -1357,12 +1475,13 @@ async function _runStandaloneDownloadInner(payload, tabId) {
 
   // 3. Direct non-blob <video>/<audio> URL resolved from element
   if (payload.targetKind === "media-url" && isHttpUrl(payload.url)) {
-    const isHls = /\.m3u8(?:[?#]|$)/i.test(payload.url);
-    const isAud = /\.(?:mp3|m4a|aac|ogg|opus|flac|wav)(?:[?#]|$)/i.test(payload.url);
+    const streamKind = payload.streamKind || classifyStream(payload.url, payload.mime)?.kind;
+    const isHls = streamKind === "hls";
+    const isAud = streamKind === "audio";
     const res = await executeStandaloneItem(
       {
         url: payload.url,
-        ext: isHls ? "ts" : guessExtFromUrl(payload.url, isAud ? "m4a" : "mp4"),
+        ext: isHls ? "ts" : payload.streamExt || guessExtFromUrl(payload.url, isAud ? "m4a" : "mp4"),
         kind: isHls ? "hls" : isAud ? "audio" : "video",
         extractAudio: mode === "audio" && !isAud,
         convertToGif: mode === "image" && !isHls && !isAud,
@@ -1449,9 +1568,8 @@ async function _runStandaloneDownloadInner(payload, tabId) {
 // ---------------------------------------------------------------------------
 
 async function saveDomDataToLocalDaemon(payload, settings) {
-  const resp = await fetch(`${settings.endpoint}/api/save-data`, {
+  const resp = await fetchDaemon(settings, "/api/save-data", {
     method: "POST",
-    headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
     body: JSON.stringify({
       category: "image",
       title: payload.filenameHint || payload.title || "capture",
@@ -1484,10 +1602,18 @@ async function handleDropAction(payload, tabId) {
   const mode = payload.mode || "video"; // video | audio | image
   const localReady = await canUseLocalBoost(settings, true);
 
+  // Resolve a single X player before selecting either transport. Never submit
+  // the whole tweet URL for an individual GIF, including in local boost mode.
+  if (mode === "image" && payload.targetKind === "gif-video" && !payload.isSingleDirect &&
+      detectPlatform(payload.url) === "twitter") {
+    const url = await resolveTweetVideo(payload.url, payload.twitterMediaIndex);
+    payload = { ...payload, url, isSingleDirect: true };
+  }
+
   // Pure DOM captures (canvas / inline svg / data: image):
   // If local daemon is connected, save directly into custom image_dir; else save via Standalone.
   if (["canvas", "svg", "data-url"].includes(payload.targetKind)) {
-    if (localReady && settings.modePref !== "standalone") {
+    if (localReady) {
       try {
         const saved = await saveDomDataToLocalDaemon(payload, settings);
         flashToolbarOutcome(true);
@@ -1516,7 +1642,7 @@ async function handleDropAction(payload, tabId) {
     if (payload.targetKind === "gallery-urls" && Array.isArray(payload.urls) && payload.urls.length) {
       const cleanUrls = [...new Set(payload.urls.filter(isHttpUrl).map(upgradeImageUrl))].slice(0, 30);
       try {
-        const res = await sendToLocalDaemon({
+        const res = await sendToLocalDaemon(settings, {
           urls: cleanUrls,
           referer: payload.pageUrl || "",
           media_hint: "image",
@@ -1537,6 +1663,7 @@ async function handleDropAction(payload, tabId) {
       } catch (localErr) {
         if (settings.modePref === "local" || !isDaemonUnreachableError(localErr)) throw localErr;
         daemonCache.online = false;
+        return runStandaloneDownload(payload, tabId);
       }
     }
 
@@ -1558,13 +1685,14 @@ async function handleDropAction(payload, tabId) {
                 : "video"
               : "page";
       try {
-        const res = await sendToLocalDaemon({
+        const res = await sendToLocalDaemon(settings, {
           url: targetUrl,
+          engine: payload.streamKind === "hls" ? "ytdlp" : "auto",
           referer: payload.pageUrl || targetUrl,
           title_hint: mediaHint === "page" ? payload.title || "" : "",
           media_hint: mediaHint,
           category: mode,
-          quality: payload.quality || "best",
+          quality: payload.quality,
           audio_only: mode === "audio",
           as_gif: asGif
         });
@@ -1597,9 +1725,7 @@ async function handleDropAction(payload, tabId) {
     }
   }
 
-  if (settings.modePref === "local" && !localReady) {
-    throw new Error("当前已锁定「仅本地加速」模式，但未检测到本机 udl 后台服务（可切回自动模式或运行 udl serve --bg）");
-  }
+  if (settings.modePref === "local") throw new Error("未能识别可提交到本机的媒体链接");
 
   return runStandaloneDownload(payload, tabId);
 }
@@ -1609,16 +1735,15 @@ async function handleBatchAction(payload, tabId) {
   const localReady = await canUseLocalBoost(settings, true);
   const text = (payload.text || "").trim();
   if (!text) throw new Error("请先粘贴至少一条链接或分享文案");
+  const mode = payload.mode === "gif" ? "image" : payload.mode || "video";
 
   if (localReady) {
-    const mode = payload.mode || "video";
-    const category = mode === "audio" ? "audio" : mode === "gif" || mode === "image" ? "image" : "video";
-    const res = await sendToLocalDaemon({
+    const res = await sendToLocalDaemon(settings, {
       text,
-      category,
-      quality: payload.quality || "best",
+      category: mode,
+      quality: payload.quality,
       audio_only: mode === "audio",
-      as_gif: mode === "gif" || mode === "image",
+      as_gif: mode === "image",
       skipCookies: true
     });
     trackSubmittedLocalTasks(res.tasks, tabId);
@@ -1626,10 +1751,6 @@ async function handleBatchAction(payload, tabId) {
     syncToolbarAnimation("boost");
     startLocalTaskWatcher();
     return { ok: true, modeUsed: "boost", count: res.count || 0, detail: `已提交 ${res.count || 0} 条到本机队列` };
-  }
-
-  if (settings.modePref === "local") {
-    throw new Error("未检测到本机 udl 服务，无法使用仅本地模式");
   }
 
   // Standalone batch extraction of HTTP(S) URLs
@@ -1642,9 +1763,10 @@ async function handleBatchAction(payload, tabId) {
   const errors = [];
   for (const u of urls) {
     try {
-      const r = await runStandaloneDownload({ mode: payload.mode || "video", targetKind: "permalink", url: u, pageUrl: u }, tabId);
+      const r = await runStandaloneDownload({ mode, targetKind: "permalink", url: u, pageUrl: u }, tabId);
       okCount += r.count || 1;
     } catch (err) {
+      if (err.name === "AbortError") throw err;
       errors.push(err.message);
     }
   }
@@ -1663,6 +1785,19 @@ async function handleBatchAction(payload, tabId) {
 // Toolbar Icon Click & Shortcut -> Toggle In-Page 3-Button Drag Dock
 // ---------------------------------------------------------------------------
 
+async function readAppearance() {
+  // Opening the UI must not wait for a daemon probe or download reconciliation.
+  const { theme, dockPos } = await chrome.storage.local.get({
+    theme: DEFAULT_SETTINGS.theme, dockPos: DEFAULT_SETTINGS.dockPos
+  });
+  return { theme: ["dark", "light", "auto"].includes(theme) ? theme : "auto", dockPos };
+}
+
+async function openPanel(appearance) {
+  const { theme } = appearance || await readAppearance().catch(() => ({}));
+  return chrome.tabs.create({ url: chrome.runtime.getURL("panel.html") + (theme ? "#" + theme : "") });
+}
+
 async function toggleDockOnTab(tab) {
   let activeTab = tab;
   if (!activeTab?.id) {
@@ -1671,26 +1806,28 @@ async function toggleDockOnTab(tab) {
   }
   const tabId = activeTab?.id;
   const url = activeTab?.url || "";
+  const appearance = await readAppearance().catch(() => ({}));
   if (!tabId || !/^https?:\/\//i.test(url)) {
     // Restricted browser page (chrome://, edge://, New Tab, Web Store) -> open full manager tab
-    await chrome.tabs.create({ url: chrome.runtime.getURL("panel.html") });
+    await openPanel(appearance);
     return;
   }
 
+  const toggle = { type: "UNIDL_TOGGLE_DOCK", ...appearance };
   try {
-    const resp = await chrome.tabs.sendMessage(tabId, { type: "UNIDL_TOGGLE_DOCK" });
+    const resp = await chrome.tabs.sendMessage(tabId, toggle);
     if (resp?.ok) return;
     throw new Error(resp?.error || "no valid response from dock");
   } catch {
     // Tab was open before extension install/reload -> inject dock.js on the fly!
     try {
       await chrome.scripting.executeScript({ target: { tabId }, files: ["dock.js"] });
-      const resp2 = await chrome.tabs.sendMessage(tabId, { type: "UNIDL_TOGGLE_DOCK" });
+      const resp2 = await chrome.tabs.sendMessage(tabId, toggle);
       if (resp2?.ok) return;
       throw new Error(resp2?.error || "dock mount failed after inject");
     } catch (err) {
       console.warn("[uni-dl] falling back to panel.html:", err);
-      await chrome.tabs.create({ url: chrome.runtime.getURL("panel.html") });
+      await openPanel(appearance);
     }
   }
 }
@@ -1699,25 +1836,58 @@ async function toggleDockOnTab(tab) {
 // Unified Message Router (dock.js + panel.html)
 // ---------------------------------------------------------------------------
 
+function respondToDownload(request, sendResponse) {
+  request.then(sendResponse).catch((err) => {
+    const canceled = err.name === "AbortError";
+    if (!canceled) flashToolbarOutcome(false);
+    sendResponse({ ok: false, canceled, error: err.message || "下载失败" });
+  });
+  return true;
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== "string" || msg.target === "unidl-offscreen") return false;
   const tabId = msg.tabId || sender.tab?.id || 0;
 
+  if (msg.type === "UNIDL_OPEN_UPDATE") {
+    const url = msg.action === "manage" ? EXTENSIONS_PAGE : RELEASE_PAGE;
+    (async () => {
+      try {
+        await chrome.tabs.create({ url });
+        sendResponse({ ok: true });
+      } catch {
+        sendResponse({ ok: false, error: "请在地址栏打开 " + url });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === "UNIDL_DISMISS_UPDATE") {
+    if (msg.key && msg.key === updateNoticeKey) {
+      dismissedUpdate = msg.key;
+      chrome.storage.local.set({ dismissedUpdate }).catch(() => {});
+      renderUpdateBadge();
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (msg.type === "UNIDL_GET_STATE") {
     (async () => {
       const settings = await getSettings();
-      const daemon = await probeLocalDaemon(Boolean(msg.force));
-      const localReady = settings.modePref !== "standalone" && daemon.online && !daemon.needsToken;
+      const daemon = await probeLocalDaemon(Boolean(msg.force), settings);
+      let localReady = settings.modePref !== "standalone" && daemon.online && !daemon.needsToken;
       let localTasks = [];
       let activeCount = 0;
 
       await reconcileActiveBrowserDownloads();
       if (localReady) {
         try {
-          const r = await fetch(`${settings.endpoint}/api/tasks`, { headers: buildLocalHeaders(settings) });
+          const r = await fetchDaemon(settings, "/api/tasks");
           if (r.ok) {
             const td = await r.json();
-            localTasks = (td.tasks || []).map((t) => ({ ...t, source: "boost" }));
+            // Python time.time() is in seconds. Persisted browser rows use Date.now().
+            localTasks = (td.tasks || []).map((t) => ({ ...t, source: "boost", created_at: (t.created_at || 0) * 1000 }));
             activeCount = td.active_count || 0;
             localDaemonActiveCount = activeCount;
             daemon.downloadDir = td.download_dir || "";
@@ -1730,6 +1900,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             } else {
               syncToolbarAnimation();
             }
+          } else if (r.status === 401 || r.status === 403) {
+            localReady = false;
+            daemon.needsToken = true;
+            daemon.error = "服务鉴权失败，请检查 Token";
+            localDaemonActiveCount = 0;
+            syncToolbarAnimation();
           }
         } catch {
           // Ignore transient poll failure
@@ -1740,65 +1916,76 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       const extActive = standaloneTasks.filter((t) => t.status === "running").length;
+      const active = (t) => Number(t.status === "running" || t.status === "queued");
       const mergedTasks = [...standaloneTasks, ...localTasks]
-        .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
-        .slice(0, 25);
+        .sort((a, b) => active(b) - active(a) || (b.created_at || 0) - (a.created_at || 0))
+        .slice(0, Math.max(25, activeCount + extActive));
 
       const senderIsWeb = Boolean(sender.tab?.url && /^https?:\/\//i.test(sender.tab.url));
       const streamTabId = senderIsWeb ? tabId : (tabId && tabStreams.has(tabId) ? tabId : lastActiveWebTabId);
       const sniffedStreams = streamTabId ? (tabStreams.get(streamTabId) || []).slice(0, 20) : [];
       const meta = streamTabId ? tabMeta.get(streamTabId) || null : null;
 
+      let connectionError = settings.modePref === "standalone" ? "" : daemon.error;
+      if (!connectionError && settings.modePref === "local" && !localReady) {
+        connectionError = daemon.needsToken ? "请填写服务 Token" : "仅本机加速 · 服务未连接";
+      }
+      // Only the packaged manifest is needed synchronously. Network checks must
+      // never hold up opening the dock or a drag operation.
+      await checkManifest(Boolean(msg.force));
+      checkRelease(daemon);
+      const notice = publishUpdateNotice(daemon);
+      if (notice) {
+        notice.dismissed = notice.key === dismissedUpdate;
+        if (senderIsWeb && sender.tab.active !== false && !notice.dismissed && notice.key !== announcedUpdate &&
+            !activeCount && !extActive && !getTotalActiveDownloads()) {
+          notice.announce = true;
+          announcedUpdate = notice.key;
+          chrome.storage.local.set({ announcedUpdate }).catch(() => {});
+        }
+      }
       sendResponse({
         ok: true,
         extVersion: EXT_VERSION,
-        engineMode: localReady ? "boost" : "standalone",
+        engineMode: connectionError ? "unavailable" : localReady ? "boost" : "standalone",
+        connectionError,
         daemon,
-        versionMismatch: buildVersionMismatch(daemon),
-        remoteUpdate: getRemoteUpdateNotice(),
-        settings,
+        versionMismatch: notice?.kind === "available" ? null : notice,
+        remoteUpdate: notice?.kind === "available" ? notice : null,
+        settings: senderIsWeb ? { ...settings, token: "" } : settings,
         sniffedTabId: streamTabId || 0,
         sniffedTabTitle: meta?.title || "",
         sniffedTabUrl: meta?.url || "",
         sniffedCount: sniffedStreams.length,
         sniffedStreams,
         activeCount: activeCount + extActive,
-        tasks: mergedTasks
+        tasks: mergedTasks.map(({ blobUrl, ...task }) => task)
       });
     })().catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 
   if (msg.type === "UNIDL_DROP_DOWNLOAD") {
-    handleDropAction(msg.payload || {}, tabId)
-      .then((res) => {
-        sendResponse(res);
-      })
-      .catch((err) => {
-        flashToolbarOutcome(false);
-        sendResponse({ ok: false, error: err?.message || "下载失败" });
-      });
-    return true;
+    return respondToDownload(handleDropAction(msg.payload || {}, tabId), sendResponse);
   }
 
   if (msg.type === "UNIDL_DOWNLOAD_SNIFFED") {
     const stream = msg.stream || {};
-    const mode = msg.mode || (stream.kind === "audio" ? "audio" : stream.kind === "gif" ? "image" : "video");
-    const pageUrl = msg.pageUrl || stream.referer || "";
+    const classified = classifyStream(stream.url, stream.mime);
+    const streamKind = stream.kind || classified?.kind;
+    const mode = msg.mode || (streamKind === "audio" ? "audio" : streamKind === "gif" ? "image" : "video");
+    const pageUrl = isHttpUrl(stream.referer) ? stream.referer : msg.pageUrl || "";
     const payload = {
       mode,
-      targetKind: stream.kind === "gif" ? "direct-image" : "media-url",
+      targetKind: streamKind === "gif" ? "direct-image" : "media-url",
+      streamKind,
+      streamExt: stream.ext || classified?.ext,
+      mime: stream.mime,
       url: stream.url || "",
       pageUrl,
       title: msg.title || ""
     };
-    handleDropAction(payload, msg.tabId || tabId)
-      .then((res) => sendResponse(res))
-      .catch((err) => {
-        flashToolbarOutcome(false);
-        sendResponse({ ok: false, error: err?.message || "嗅探流下载失败" });
-      });
-    return true;
+    return respondToDownload(handleDropAction(payload, msg.tabId || tabId), sendResponse);
   }
 
   if (msg.type === "UNIDL_CLEAR_SNIFFED") {
@@ -1809,32 +1996,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "UNIDL_BATCH") {
-    handleBatchAction(msg.payload || {}, tabId)
-      .then((res) => {
-        sendResponse(res);
-      })
-      .catch((err) => {
-        flashToolbarOutcome(false);
-        sendResponse({ ok: false, error: err?.message || "批量下载失败" });
-      });
-    return true;
+    return respondToDownload(handleBatchAction(msg.payload || {}, tabId), sendResponse);
   }
 
   if (msg.type === "UNIDL_SAVE_SETTINGS") {
     (async () => {
-      await chrome.storage.local.set(msg.settings || {});
-      const daemon = await probeLocalDaemon(true);
+      const patch = msg.settings || {};
+      if ("endpoint" in patch || "token" in patch) {
+        const next = { ...(await getSettings()), ...patch };
+        const { error } = endpointPolicy(next.endpoint.trim(), next.token.trim());
+        if (error) throw new Error(error);
+      }
+      await chrome.storage.local.set(patch);
       const settings = await getSettings();
+      const daemon = await probeLocalDaemon(true, settings);
       if (!settings.silentBrowserDownload) {
-        downloadUiSuppressed = true;
         try {
           chrome.downloads?.setUiOptions?.({ enabled: true })?.catch?.(() => {});
         } catch {
           // Ignore
         }
-        downloadUiSuppressed = false;
       }
-      sendResponse({ ok: true, daemon, settings });
+      sendResponse({ ok: true, daemon, settings: { ...settings, token: "" } });
     })().catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
@@ -1842,9 +2025,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "UNIDL_SAVE_LOCAL_DIRS") {
     (async () => {
       const settings = await getSettings();
-      const resp = await fetch(`${settings.endpoint}/api/config`, {
+      const resp = await fetchDaemon(settings, "/api/config", {
         method: "POST",
-        headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
         body: JSON.stringify(msg.dirs || {})
       });
       const data = await resp.json().catch(() => ({}));
@@ -1863,9 +2045,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "UNIDL_PICK_LOCAL_DIR") {
     (async () => {
       const settings = await getSettings();
-      const resp = await fetch(`${settings.endpoint}/api/pick-dir`, {
+      const resp = await fetchDaemon(settings, "/api/pick-dir", {
         method: "POST",
-        headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
         body: JSON.stringify({ category: msg.category || "" })
       });
       const data = await resp.json().catch(() => ({}));
@@ -1880,12 +2061,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "UNIDL_OPEN_DIR") {
     (async () => {
       const settings = await getSettings();
-      const daemon = await probeLocalDaemon();
       const category = msg.category || "";
-      if (settings.modePref !== "standalone" && daemon.online && !daemon.needsToken) {
-        const r = await fetch(`${settings.endpoint}/api/open-dir`, {
+      if (await canUseLocalBoost(settings)) {
+        const r = await fetchDaemon(settings, "/api/open-dir", {
           method: "POST",
-          headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
           body: JSON.stringify({ category })
         });
         const data = await r.json().catch(() => ({}));
@@ -1915,15 +2094,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "UNIDL_CLEAR_TASKS") {
     (async () => {
+      const settings = await getSettings();
       standaloneTasks = standaloneTasks.filter((t) => t.status === "running");
       saveStandaloneTasks();
-      const settings = await getSettings();
-      const daemon = await probeLocalDaemon();
-      if (daemon.online && !daemon.needsToken) {
-        await fetch(`${settings.endpoint}/api/tasks/clear`, {
-          method: "POST",
-          headers: buildLocalHeaders(settings)
-        }).catch(() => {});
+      const daemon = await probeLocalDaemon(false, settings);
+      if (settings.modePref !== "standalone" && daemon.online && !daemon.needsToken) {
+        const resp = await fetchDaemon(settings, "/api/tasks/clear", { method: "POST" });
+        if (!resp.ok) throw new Error("本机任务记录清理失败");
       }
       sendResponse({ ok: true });
     })().catch((err) => sendResponse({ ok: false, error: err.message }));
@@ -1932,16 +2109,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "UNIDL_CANCEL_TASK") {
     (async () => {
-      const { id, source, downloadId } = msg;
+      const { id, source } = msg;
       if (source === "standalone") {
-        if (downloadId) chrome.downloads.cancel(downloadId).catch(() => {});
-        updateStandaloneTask(id, { status: "canceled", message: "已取消" });
+        await cancelStandaloneTask(id);
       } else {
         const settings = await getSettings();
-        await fetch(`${settings.endpoint}/api/tasks/${encodeURIComponent(id)}/cancel`, {
-          method: "POST",
-          headers: buildLocalHeaders(settings)
-        }).catch(() => {});
+        const resp = await fetchDaemon(settings, `/api/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) throw new Error(data.error || "未取消任务，请确认任务仍在运行");
       }
       sendResponse({ ok: true });
     })().catch((err) => sendResponse({ ok: false, error: err.message }));
@@ -1983,17 +2158,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       const settings = await getSettings();
-      const resp = await fetch(`${settings.endpoint}/api/reveal-file`, {
+      const resp = await fetchDaemon(settings, "/api/reveal-file", {
         method: "POST",
-        headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
         body: JSON.stringify({ task_id: id || "", path: filePath || "" })
       });
       const data = await resp.json().catch(() => ({}));
       if (resp.status === 404 && /Unknown endpoint/i.test(data.error || "")) {
         // Graceful fallback for older local daemons (< v0.4.3) that haven't been restarted yet
-        const r2 = await fetch(`${settings.endpoint}/api/open-dir`, {
+        const r2 = await fetchDaemon(settings, "/api/open-dir", {
           method: "POST",
-          headers: buildLocalHeaders(settings, { "Content-Type": "application/json" }),
           body: JSON.stringify({ category: category || "" })
         });
         const d2 = await r2.json().catch(() => ({}));
@@ -2016,9 +2189,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "UNIDL_OPEN_PANEL") {
-    chrome.tabs.create({ url: chrome.runtime.getURL("panel.html") });
-    sendResponse({ ok: true });
-    return false;
+    openPanel().then(() => sendResponse({ ok: true }))
+      .catch(err => sendResponse({ ok: false, error: err.message }));
+    return true;
   }
 
   return false;

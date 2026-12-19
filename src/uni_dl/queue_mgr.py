@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import threading
 import time
@@ -12,8 +13,12 @@ from pathlib import Path
 from typing import Any
 
 from . import router
-from .config import HISTORY_FILE
-from .engines.base import DownloadRequest
+from .config import HISTORY_FILE, write_json_atomic
+from .engines.base import DownloadRequest, DownloadResult
+
+_HISTORY_LIMIT = 200
+_ACTIVE = ("queued", "running")
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -46,6 +51,8 @@ class QueueManager:
         self._max_workers = max(1, int(max_workers or 1))
         self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="unidl-worker")
         self._lock = threading.RLock()
+        self._history_lock = threading.Lock()
+        self._closed = False
         self._tasks: dict[str, TaskRecord] = {}
         self._order: list[str] = []
         self._cancels: dict[str, threading.Event] = {}
@@ -60,12 +67,12 @@ class QueueManager:
             if not isinstance(raw, list):
                 return
             known = {f.name for f in TaskRecord.__dataclass_fields__.values()}
-            for item in raw[-100:]:
+            for item in raw[-_HISTORY_LIMIT:]:
                 if not isinstance(item, dict) or not item.get("id"):
                     continue
                 filtered = {k: v for k, v in item.items() if k in known}
                 rec = TaskRecord(**filtered)
-                if rec.status in ("queued", "running"):
+                if rec.status in _ACTIVE:
                     rec.status = "canceled"
                     rec.message = "Interrupted by previous exit"
                 self._tasks[rec.id] = rec
@@ -74,17 +81,23 @@ class QueueManager:
             pass
 
     def _save_history(self) -> None:
-        if not self._history_path:
-            return
-        with self._lock:
-            rows = [self._tasks[tid].to_dict() for tid in self._order[-200:] if tid in self._tasks]
-        try:
-            self._history_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._history_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            tmp.replace(self._history_path)
-        except OSError:
-            pass
+        # Serialize from snapshot to publish, but let downloads report progress during disk I/O.
+        with self._history_lock:
+            with self._lock:
+                if len(self._order) > _HISTORY_LIMIT:
+                    finished = [tid for tid in self._order if self._tasks[tid].status not in _ACTIVE]
+                    stale = set(finished[:-_HISTORY_LIMIT])
+                    if stale:
+                        self._order = [tid for tid in self._order if tid not in stale]
+                        for tid in stale:
+                            self._tasks.pop(tid, None)
+                if not self._history_path:
+                    return
+                rows = [self._tasks[tid].to_dict() for tid in self._order[-_HISTORY_LIMIT:]]
+            try:
+                write_json_atomic(self._history_path, rows)
+            except OSError:
+                _log.warning("Failed to save download history", exc_info=True)
 
     def submit(self, req: DownloadRequest) -> TaskRecord:
         plan = router.plan_route(req)
@@ -101,10 +114,12 @@ class QueueManager:
         )
         cancel_ev = threading.Event()
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Download queue is shutting down")
+            self._pool.submit(self._run_task, tid, req, cancel_ev)
             self._tasks[tid] = rec
             self._order.append(tid)
             self._cancels[tid] = cancel_ev
-        self._pool.submit(self._run_task, tid, req, cancel_ev)
         return rec
 
     def record_instant_file(
@@ -145,10 +160,6 @@ class QueueManager:
         with self._lock:
             rec = self._tasks.get(tid)
             if rec is None or cancel_ev.is_set():
-                if rec:
-                    rec.status = "canceled"
-                    rec.message = "Cancelled"
-                    rec.updated_at = time.time()
                 return
             rec.status = "running"
             rec.message = f"Starting ({' -> '.join(rec.engine_plan)})"
@@ -164,8 +175,15 @@ class QueueManager:
                         r.message = msg[:160]
                     r.updated_at = time.time()
 
-        res = router.execute(req, on_progress=_on_progress, cancel=cancel_ev)
+        try:
+            res = router.execute(req, on_progress=_on_progress, cancel=cancel_ev)
+        except Exception as exc:
+            # Exceptions outside an engine's own error handler must still finish the job.
+            res = DownloadResult(
+                ok=False, url=req.url, engine=rec.engine_plan[0], error=str(exc) or type(exc).__name__,
+            )
         with self._lock:
+            self._cancels.pop(tid, None)
             r = self._tasks.get(tid)
             if r:
                 r.engine_used = res.engine
@@ -192,27 +210,28 @@ class QueueManager:
 
     def list_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
-            ids = list(reversed(self._order))[:limit]
-            return [self._tasks[tid].to_dict() for tid in ids if tid in self._tasks]
+            # Active jobs remain visible even in a batch larger than the history window.
+            active = list(reversed(self._cancels))
+            recent = [tid for tid in reversed(self._order) if tid not in self._cancels]
+            ids = active + recent[:max(0, limit - len(active))]
+            return [self._tasks[tid].to_dict() for tid in ids]
 
     def active_count(self) -> int:
         with self._lock:
-            return sum(1 for t in self._tasks.values() if t.status in ("queued", "running"))
+            return len(self._cancels)
 
     def cancel(self, tid: str) -> bool:
         with self._lock:
             rec = self._tasks.get(tid)
-            ev = self._cancels.get(tid)
-            if not rec:
+            ev = self._cancels.pop(tid, None)
+            if not rec or ev is None:
                 return False
-            if ev:
-                ev.set()
-            if rec.status in ("queued", "running"):
-                rec.status = "canceled"
-                rec.message = "Cancelling..."
-                rec.updated_at = time.time()
-                return True
-            return False
+            ev.set()
+            rec.status = "canceled"
+            rec.message = "Cancelled"
+            rec.updated_at = time.time()
+        self._save_history()
+        return True
 
     def clear_finished(self) -> int:
         removed = 0
@@ -220,7 +239,7 @@ class QueueManager:
             keep_ids = []
             for tid in self._order:
                 t = self._tasks.get(tid)
-                if t and t.status in ("queued", "running"):
+                if t and t.status in _ACTIVE:
                     keep_ids.append(tid)
                 else:
                     self._tasks.pop(tid, None)
@@ -232,7 +251,13 @@ class QueueManager:
 
     def shutdown(self, wait: bool = False) -> None:
         with self._lock:
-            for ev in self._cancels.values():
+            self._closed = True
+            for tid, ev in self._cancels.items():
                 ev.set()
-        self._save_history()
+                rec = self._tasks[tid]
+                rec.status = "canceled"
+                rec.message = "Cancelled"
+                rec.updated_at = time.time()
+            self._cancels.clear()
         self._pool.shutdown(wait=wait, cancel_futures=True)
+        self._save_history()

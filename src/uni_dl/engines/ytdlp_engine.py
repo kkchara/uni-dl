@@ -3,26 +3,19 @@
 from __future__ import annotations
 
 import re
-import subprocess
-import sys
 import threading
 from pathlib import Path
 
 from .base import (
-    NO_WINDOW_FLAGS,
     DownloadRequest,
     DownloadResult,
     ProgressCallback,
     console_python_executable,
-    diff_new_files,
-    ensure_output_dir,
+    download_workspace,
+    finish_download,
     find_ffmpeg,
     find_js_runtime,
-    maybe_convert_videos_to_gif,
-    maybe_extract_audio,
-    pop_env_no_color,
-    snapshot_files,
-    watch_cancel,
+    media_process,
 )
 
 _PCT_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
@@ -112,60 +105,12 @@ def run(
     on_progress: ProgressCallback | None = None,
     cancel: threading.Event | None = None,
 ) -> DownloadResult:
-    out_dir = ensure_output_dir(req.output_dir)
-    before = snapshot_files(out_dir)
-    cmd = build_command(req, out_dir)
-
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=pop_env_no_color(),
-            creationflags=NO_WINDOW_FLAGS,
-        )
-    except Exception as exc:
-        return DownloadResult(ok=False, url=req.url, engine="ytdlp", error=f"Failed to start yt-dlp: {exc}")
-
-    watch_cancel(proc, cancel)
-    reported_files: list[str] = []
-    error_lines: list[str] = []
-    last_line = ""
-
-    assert proc.stdout is not None
-    for raw_line in proc.stdout:
-        line = raw_line.strip()
-        if not line:
-            continue
-        last_line = line
-        if line.startswith(_FILE_MARKER):
-            fpath = line[len(_FILE_MARKER):].strip()
-            if fpath and Path(fpath).is_file():
-                reported_files.append(fpath)
-            continue
-        if "ERROR:" in line:
-            error_lines.append(line)
-        if on_progress:
-            m = _PCT_RE.search(line)
-            if m:
-                on_progress(float(m.group(1)), line)
-            elif line.startswith("[Merger]") or line.startswith("[ExtractAudio]"):
-                on_progress(99.0, line)
-
-    rc = proc.wait()
-    if cancel and cancel.is_set():
-        return DownloadResult(ok=False, url=req.url, engine="ytdlp", error="Download cancelled")
-
-    files = reported_files or diff_new_files(before, out_dir)
-    if rc == 0 and files:
-        try:
-            files = maybe_extract_audio(files, req)
-        except Exception as exc:
-            return DownloadResult(ok=False, url=req.url, engine="ytdlp", error=str(exc))
-        files = maybe_convert_videos_to_gif(files, req)
+        with download_workspace(req) as out_dir:
+            reported = _download(req, out_dir, on_progress, cancel)
+            files = finish_download(reported, req, out_dir, cancel)
+        if not files:
+            raise RuntimeError("yt-dlp found no downloadable media")
         return DownloadResult(
             ok=True,
             url=req.url,
@@ -174,6 +119,41 @@ def run(
             title=Path(files[0]).stem,
             message=f"Downloaded {len(files)} file(s) via yt-dlp",
         )
+    except Exception as exc:
+        return DownloadResult(ok=False, url=req.url, engine="ytdlp", error=str(exc))
 
-    err_msg = error_lines[-1] if error_lines else (last_line or f"yt-dlp exited with code {rc}")
-    return DownloadResult(ok=False, url=req.url, engine="ytdlp", error=err_msg)
+
+def _download(
+    req: DownloadRequest,
+    out_dir: Path,
+    on_progress: ProgressCallback | None,
+    cancel: threading.Event | None,
+) -> list[str]:
+    with media_process(build_command(req, out_dir), cancel) as proc:
+        reported_files = []
+        error = last_line = ""
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            last_line = line
+            if line.startswith(_FILE_MARKER):
+                fpath = line[len(_FILE_MARKER):].strip()
+                if fpath and Path(fpath).is_file():
+                    reported_files.append(fpath)
+                continue
+            if "ERROR:" in line:
+                error = line
+            if on_progress:
+                m = _PCT_RE.search(line)
+                if m:
+                    on_progress(float(m.group(1)), line)
+                elif line.startswith("[Merger]") or line.startswith("[ExtractAudio]"):
+                    on_progress(99.0, line)
+
+    if cancel and cancel.is_set():
+        raise InterruptedError("Download cancelled")
+    if proc.returncode != 0:
+        raise RuntimeError(error or last_line or f"yt-dlp exited with code {proc.returncode}")
+    return reported_files

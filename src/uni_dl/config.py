@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import os
 import secrets
-from dataclasses import asdict, dataclass, field
+import tempfile
+import threading
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -80,42 +83,86 @@ class Config:
         return ""
 
 
-def load_config(path: Path = CONFIG_FILE) -> Config:
-    """Load config from disk, auto-creating with a fresh token on first run."""
-    if path.exists():
+_config_mutex = threading.Lock()
+
+
+@contextmanager
+def _config_lock(path: Path):
+    """Coordinate CLI and HTTP writers across processes, even when replacing the JSON file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _config_mutex, path.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                known = {f.name for f in Config.__dataclass_fields__.values()}
-                filtered = {k: v for k, v in raw.items() if k in known}
-                cfg = Config(**filtered)
-                if not cfg.token:
-                    cfg.token = secrets.token_urlsafe(24)
-                    save_config(cfg, path)
-                return cfg
-        except (OSError, ValueError, TypeError):
-            pass
-    cfg = Config()
-    save_config(cfg, path)
-    return cfg
+            yield
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _read_config(path: Path, defaults: Config | None = None) -> Config:
+    if not path.exists():
+        return defaults or Config()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected a JSON object in {path}")
+    raw.setdefault("token", "")
+    return Config(**{k: v for k, v in raw.items() if k in Config.__dataclass_fields__})
+
+
+def load_config(path: Path = CONFIG_FILE) -> Config:
+    """Create only missing config files. Never overwrite unreadable settings."""
+    with _config_lock(path):
+        cfg = _read_config(path)
+        if not path.exists() or not cfg.token:
+            cfg.token = cfg.token or secrets.token_urlsafe(24)
+            write_json_atomic(path, asdict(cfg))
+        return cfg
 
 
 def save_config(cfg: Config, path: Path = CONFIG_FILE) -> None:
-    """Atomically write config JSON to disk."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(asdict(cfg), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with _config_lock(path):
+        write_json_atomic(path, asdict(cfg))
+
+
+def update_config(changes: dict[str, Any], path: Path = CONFIG_FILE, *, defaults: Config | None = None) -> Config:
+    """Merge just the fields being edited into the most recent disk snapshot."""
+    with _config_lock(path):
+        cfg = replace(_read_config(path, defaults), **changes)
+        if not cfg.token:
+            cfg.token = secrets.token_urlsafe(24)
+        write_json_atomic(path, asdict(cfg))
+        return cfg
 
 
 def set_config_value(key: str, raw_value: str, path: Path = CONFIG_FILE) -> Config:
     """Update a single typed config field and save."""
-    cfg = load_config(path)
     fields = Config.__dataclass_fields__
     if key not in fields:
         valid = ", ".join(sorted(fields))
         raise KeyError(f"Unknown config key '{key}'. Valid keys: {valid}")
-    current = getattr(cfg, key)
+    current = getattr(Config(), key)
     value: Any = raw_value
     if isinstance(current, bool):
         low = raw_value.strip().lower()
@@ -131,6 +178,4 @@ def set_config_value(key: str, raw_value: str, path: Path = CONFIG_FILE) -> Conf
         value = [x for x in raw_value.split() if x] if raw_value.strip() else []
     else:
         value = raw_value.strip()
-    setattr(cfg, key, value)
-    save_config(cfg, path)
-    return cfg
+    return update_config({key: value}, path)

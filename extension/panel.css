@@ -77,6 +77,10 @@
 
 * { box-sizing: border-box; }
 
+/* A directly opened panel has no theme hint from the action click. */
+:root:not([data-theme]) { color-scheme: dark; background: #0b0d12; }
+:root:not([data-theme]) body { visibility: hidden; }
+
 body {
   margin: 0;
   min-height: 100vh;
@@ -297,6 +301,11 @@ textarea { resize: vertical; min-height: 76px; }
 }
 .version-banner-text { flex: 1; min-width: 0; }
 .version-banner-link {
+  border: 0;
+  padding: 4px;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
   color: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;

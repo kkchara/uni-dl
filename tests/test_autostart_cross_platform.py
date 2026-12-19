@@ -31,7 +31,58 @@ def test_linux_systemd_and_desktop_entries():
     assert "[Desktop Entry]" in desktop
     assert "Terminal=false" in desktop
     assert "X-GNOME-Autostart-enabled=true" in desktop
-    assert "Exec='/home/user/my bin/udl-daemon'" in desktop
+    assert 'Exec="/home/user/my bin/udl-daemon"' in desktop
+
+
+def test_autostart_falls_back_when_user_service_manager_rejects_enable(monkeypatch, tmp_path):
+    import subprocess
+    import sys
+
+    desktop = tmp_path / "autostart" / "uni-dl.desktop"
+    unit = tmp_path / "systemd" / "uni-dl.service"
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(autostart, "resolve_daemon_command", lambda: ["/home/user/my bin/udl-daemon"])
+    monkeypatch.setattr(autostart, "_linux_desktop_path", lambda: desktop)
+    monkeypatch.setattr(autostart, "_linux_systemd_unit_path", lambda: unit)
+    monkeypatch.setattr(autostart.shutil, "which", lambda _: "/usr/bin/systemctl")
+
+    def systemctl(cmd, **kwargs):
+        rc = int("enable" in cmd or "is-enabled" in cmd)
+        if rc and kwargs.get("check"):
+            raise subprocess.CalledProcessError(rc, cmd)
+        return subprocess.CompletedProcess(cmd, rc)
+
+    monkeypatch.setattr(autostart.subprocess, "run", systemctl)
+    assert str(desktop) in autostart.enable_autostart()
+    assert autostart.get_autostart_info() == (True, str(desktop))
+    assert 'Exec="/home/user/my bin/udl-daemon"' in desktop.read_text()
+
+
+def test_serve_background_forwards_overrides(monkeypatch, tmp_path):
+    from uni_dl import cli, daemon
+    from uni_dl.config import Config
+
+    captured = []
+    started = []
+    out = str(tmp_path / "目录 with spaces")
+    monkeypatch.setattr(cli, "load_config", Config)
+    monkeypatch.setattr(autostart, "daemon_status", lambda cfg: {"running": bool(captured)})
+    monkeypatch.setattr(autostart, "resolve_daemon_command", lambda: ["udl-daemon"])
+    monkeypatch.setattr(autostart.subprocess, "Popen", lambda cmd, **kwargs: captured.extend(cmd))
+    monkeypatch.setattr(cli, "_print_daemon_status", lambda st: None)
+    assert cli.main(["serve", "--bg", "--host", "localhost", "--port", "21001", "-j", "5", "-o", out]) == 0
+    assert captured[0] == "udl-daemon"
+    monkeypatch.setattr(daemon, "load_config", Config)
+    monkeypatch.setattr(daemon, "_already_running", lambda h, p: False)
+    monkeypatch.setattr(daemon, "_log", lambda text: None)
+
+    def capture_daemon(config, qm):
+        started.append((config.host, config.port, config.jobs, config.download_dir))
+        raise OSError("test stopped before binding")
+
+    monkeypatch.setattr(daemon, "create_server", capture_daemon)
+    assert daemon.main(captured[1:]) == 1
+    assert started == [("localhost", 21001, 5, out)]
 
 
 def test_install_scripts_present_and_clean():

@@ -1,0 +1,265 @@
+"""Exercise real DOM hit testing in a clean headless Chromium profile, entirely offline."""
+
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+def _chromium():
+    for name in ("chromium", "google-chrome", "chrome", "chromium-browser"):
+        if binary := shutil.which(name):
+            return binary
+    for base in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        if base in os.environ:
+            binary = Path(os.environ[base]) / "Google/Chrome/Application/chrome.exe"
+            if binary.is_file():
+                return str(binary)
+    return None
+
+
+def test_dock_hit_testing(tmp_path):
+    chrome = _chromium()
+    if not chrome:
+        pytest.skip("Chromium not installed")
+    # Only the extension messaging APIs are doubled. Hit testing, Shadow DOM,
+    # drawer geometry and the pointer handlers all run in the browser.
+    dock = (Path(__file__).parents[1] / "extension/dock.js").read_text(encoding="utf-8")
+    page = r"""
+    <!doctype html><meta charset="utf-8">
+    <style>
+      * { margin: 0 }
+      article, section, .player { width: 400px }
+      img { width: 160px; height: 160px }
+      video, .player { width: 320px; height: 200px }
+      .player { position: relative }
+      .cover { position: absolute; inset: 0 }
+      button { width: 100px; height: 60px }
+    </style>
+    <body><script>
+    const submitted = [];
+    const attach = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (options) {
+      const shadow = attach.call(this, options);
+      if (this.localName === "uni-dl-dock") window.panel = shadow;
+      return shadow;
+    };
+    (function(location, chrome) {
+      __DOCK__
+      window.useSite = url => { location = new URL(url); };
+    })(new URL("https://media.test/"), {
+      runtime: {
+        onMessage: {addListener: fn => { window.receive = fn; }},
+        sendMessage(msg, reply) {
+          if (msg.type === "UNIDL_DROP_DOWNLOAD") submitted.push(msg.payload);
+          reply({ok: true, engineMode: "standalone", tasks: [], settings: {}});
+        }
+      },
+      storage: {local: {get: async data => data}}
+    });
+    receive({type: "UNIDL_TOGGLE_DOCK", theme: "auto"}, {}, result => { if (!result.ok) throw Error(result.error); });
+
+    const seen = {};
+    const center = el => {
+      const r = el.getBoundingClientRect();
+      return [r.left + r.width/2, r.top + r.height/2];
+    };
+    function point(el, type, [clientX, clientY]) {
+      el.dispatchEvent(new PointerEvent(type, {pointerId: 1, clientX, clientY, bubbles: true}));
+    }
+    function begin(mode, target) {
+      const pill = panel.querySelector(".pill[data-mode=" + mode + "]");
+      point(pill, "pointerdown", center(pill));
+      point(window, "pointermove", target);
+      return pill;
+    }
+    function drop(id, mode) {
+      const target = center(document.getElementById(id));
+      begin(mode, target);
+      point(window, "pointerup", target);
+      return submitted.pop();
+    }
+    function check(id, mode = "audio") {
+      const p = drop(id, mode);
+      seen[id + "-" + mode] = p ? [p.targetKind, p.url || p.urls || ""] : null;
+    }
+    function fixture(markup) {
+      document.body.innerHTML = markup;
+      for (const el of document.querySelectorAll("[data-src]")) {
+        Object.defineProperty(el, "currentSrc", {value: new URL(el.dataset.src, "https://media.test/").href});
+      }
+      for (const el of document.querySelectorAll("[data-poster]")) {
+        Object.defineProperty(el, "poster", {value: el.dataset.poster});
+      }
+    }
+    fixture('<section><video data-src="clip.mp4"></video><p id="unrelated">Other text</p>' +
+      '<a id="nav" href="/settings">Settings</a><a id="media" href="/a.mp4">Movie</a>' +
+      '<a id="photo" href="/photo.jpg">Photo</a><a id="post" href="https://youtu.be/abc">Watch</a></section>');
+    check("unrelated"); check("unrelated", "image"); check("nav", "video"); check("media"); check("photo");
+    check("photo", "image"); check("post");
+    fixture('<div class="follow-feed"><div class="player"><video data-src="clip.mp4" style="pointer-events:none"></video>' +
+      '<div class="cover" id="overlay"></div><button class="cover" aria-label="点赞">' +
+      '<svg id="icon" width="40" height="40"><rect width="40" height="40"/></svg></button></div></div>');
+    check("overlay"); check("overlay", "image");
+    for (const mode of ["image", "audio", "video"]) check("icon", mode);
+    fixture('<article><p id="caption">Gallery</p><img data-src="one.jpg" id="first"><img data-src="two.jpg"></article>');
+    check("caption", "image"); check("caption"); check("first", "image");
+    fixture('<article><p id="paragraph">Text near a single photo</p><img data-src="one.jpg"></article>');
+    check("paragraph", "image");
+    fixture('<div class="follow-feed"><img id="art" title="like" data-src="art.png">' +
+      '<video id="film" title="关注我的评论" data-src="film.mp4"></video>' +
+      '<nav><a href="/about"><svg id="menu" width="24" height="24"></svg></a></nav></div>');
+    check("art", "image"); check("film", "audio"); check("menu", "image");
+    fixture('<iframe id="frame"></iframe>');
+    const frame = document.getElementById("frame");
+    let source = "https://www.youtube.com/embed/clip-id";
+    Object.defineProperties(frame, {contentDocument: {value: null}, src: {get: () => source}});
+    check("frame", "video");
+    source = "https://accounts.test/signup";
+    check("frame", "audio");
+    useSite("https://x.com/home");
+    fixture('<article><div data-testid="tweetPhoto" style="position:relative">' +
+      '<img data-src="thumbnail.jpg" style="pointer-events:none">' +
+      '<a id="shield" href="/test/status/1234/photo/1" style="position:absolute;inset:0;width:160px"></a></div></article>');
+    check("shield", "image");
+    fixture('<div class="follow-feed"><article><a href="/test/status/1234">Time</a>' +
+      '<p id="tweet" title="Things I like">关注新动态，欢迎评论</p>' +
+      '<a href="/test" id="profile">User</a><video data-src="clip.mp4"></video>' +
+      '<div data-testid="like"><span id="count">12</span></div><span id="reply" role="button">+</span>' +
+      '<div class="share-button" id="share">Send</div></article></div>');
+    check("tweet", "image"); check("tweet"); check("profile"); check("profile", "image");
+    check("count"); check("reply"); check("share");
+    // Multiple X GIFs in one post: the second player's overlay must never
+    // select the first clip, the play icon, the poster JPEG or the whole tweet.
+    const thumb = "https://pbs.twimg.com/tweet_video_thumb/";
+    const clip = "https://video.twimg.com/tweet_video/";
+    const drops = seen.gifDrops = {};
+    function gifDrop(id) {
+      const p = drop(id, "image");
+      drops[id] = p ? [p.mode, p.targetKind, p.isSingleDirect, p.url] : null;
+    }
+    fixture('<article data-testid="tweet"><a href="/test/status/9876">Time</a><p id="gifText">Clips</p>' +
+      '<div class="player" data-testid="videoComponent"><div data-testid="videoPlayer">' +
+      '<video data-src="' + clip + 'one_1.mp4?tag=12"></video>' +
+      '<div role="button" aria-label="Play GIF" class="cover">' +
+      '<svg id="playIcon" width="52" height="52"><rect width="52" height="52"/></svg></div></div></div>' +
+      '<div data-testid="gifPlayer" class="player"><video style="pointer-events:none" ' +
+      'data-src="blob:https://x.com/two" data-poster="' + thumb + 'two-2.jpg?name=small"></video>' +
+      '<a class="cover" href="/test/status/9876/video/2"><div id="gifCover" role="button" class="cover"></div></a>' +
+      '<button id="gifLike" data-testid="like" style="position:absolute;bottom:0;right:0">Like</button></div></article>');
+    gifDrop("playIcon"); gifDrop("gifCover"); gifDrop("gifLike"); check("gifText", "image");
+    useSite("https://twitter.com/home");
+    fixture('<article><a href="/test/status/6543">Time</a>' +
+      '<a href="/test/status/6543/video/1" data-testid="tweetPhoto">' +
+      '<img id="gifPoster" data-src="' + thumb + 'three_3?format=jpg&amp;name=small"></a>' +
+      '<div class="player" data-testid="videoComponent"><div id="gifBackground" class="cover" ' +
+      'style="background-image:url(' + thumb + 'four-4.jpg)"></div></div></article>');
+    gifDrop("gifPoster"); gifDrop("gifBackground");
+    // Some cards put the Play GIF button above the player as a sibling.
+    fixture('<article><a href="/test/status/9877">Time</a><div data-testid="tweetPhoto" style="position:relative">' +
+      '<div data-testid="videoPlayer"><video style="pointer-events:none" data-src="' + clip + 'five.mp4"></video></div>' +
+      '<div class="cover" role="button" aria-label="Play GIF"><svg id="siblingPlay" width="40" height="40">' +
+      '<rect width="40" height="40"/></svg></div></div></article>');
+    gifDrop("siblingPlay");
+    useSite("https://x.com/home");
+    // Before playback only the GIF thumbnail might have mounted. A blob
+    // without a poster instead needs the exact one-based index in its own link.
+    fixture('<article><a href="/test/status/9878">Time</a>' +
+      '<div data-testid="gifPlayer" class="player"><img style="width:100%;height:100%;pointer-events:none" ' +
+      'data-src="' + thumb + 'idle-6.jpg:small"><a id="idleGif" class="cover" role="button" ' +
+      'aria-label="Play GIF" href="/test/status/9878/video/1"></a></div>' +
+      '<div data-testid="gifPlayer" class="player"><video style="pointer-events:none" data-src="blob:https://x.com/seven"></video>' +
+      '<a id="indexedGif" class="cover" role="button" aria-label="Play GIF" href="/test/status/9878/video/2"></a></div></article>');
+    gifDrop("idleGif");
+    const indexed = drop("indexedGif", "image");
+    seen.indexedGif = indexed ? [indexed.mode, indexed.targetKind, indexed.twitterMediaIndex, indexed.url] : null;
+    useSite("https://www.douyin.com/?modal_id=123456789012345678");
+    fixture('<article data-e2e="feed-active-video" data-e2e-vid="123456789012345678">' +
+      '<p id="douyin">Clip</p></article><p id="other">Other text</p>');
+    check("douyin"); check("other"); check("other", "image");
+    useSite("https://www.xiaohongshu.com/explore/aaaaaaaaaaaaaaaaaaaaaaaa");
+    fixture('<section id="noteContainer"><p id="note">Note</p></section><span id="footer">Footer</span>');
+    check("note", "image"); check("footer", "image");
+
+    useSite("https://media.test/");
+    fixture('<video style="width:100vw;height:100vh" data-src="film.mp4"></video>');
+    const zone = panel.querySelector(".cancel-zone");
+    const drawer = panel.getElementById("drawer");
+    const visible = el => getComputedStyle(el).display !== "none" && getComputedStyle(el).visibility === "visible";
+    const hover = [40, 100];
+    const start = center(panel.querySelector(".pill[data-mode=audio]"));
+    begin("audio", hover);
+    point(window, "pointerup", start);
+    panel.getElementById("btn-drawer").click();
+    const insideDrawer = center(drawer);
+    begin("audio", hover);
+    seen.cancelZone = [visible(zone), zone.textContent.trim(), zone.getBoundingClientRect().bottom >= insideDrawer[1]];
+    point(window, "pointerup", insideDrawer);
+    seen.drawerRestored = visible(drawer) && !visible(zone);
+    begin("audio", hover);
+    point(window, "pointerup", start);
+    begin("audio", hover);
+    window.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape"}));
+    point(window, "pointerup", hover);
+    seen.canceled = [submitted.length, visible(drawer), !visible(zone)];
+    const pill = panel.querySelector(".pill[data-mode=audio]");
+    point(pill, "pointerdown", start);
+    point(window, "pointerup", start);
+    seen.quickClick = submitted.pop()?.targetKind;
+    document.body.replaceChildren();
+    const result = document.createElement("pre");
+    result.textContent = JSON.stringify(seen);
+    document.body.append(result);
+    </script>"""
+    path = tmp_path / "test.html"
+    path.write_text(page.replace("__DOCK__", dock), encoding="utf-8")
+    proc = subprocess.run(
+        [chrome, "--headless", "--dump-dom", f"--user-data-dir={tmp_path / 'isolated'}",
+         "--no-first-run", "--disable-extensions", "--disable-background-networking",
+         "--host-resolver-rules=MAP * ~NOTFOUND", "--window-size=1100,800", path.as_uri()],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    output = re.search(r"<pre>(.*?)</pre>", proc.stdout)
+    assert output, (proc.stderr[-800:], proc.stdout[-800:])
+    hits = json.loads(html.unescape(output[1]))
+    for target in ("unrelated-audio", "unrelated-image", "nav-video", "photo-audio", "caption-audio",
+                   "icon-image", "icon-audio", "icon-video", "profile-audio", "profile-image", "count-audio",
+                   "reply-audio", "share-audio", "other-audio", "other-image", "footer-image", "paragraph-image",
+                   "menu-image", "frame-audio"):
+        assert hits[target] is None, (target, hits[target])
+    assert hits["overlay-audio"] == ["media-url", "https://media.test/clip.mp4"]
+    assert hits["overlay-image"] == ["gif-video", "https://media.test/clip.mp4"]
+    assert hits["media-audio"] == ["media-url", "https://media.test/a.mp4"]
+    assert hits["photo-image"] == ["direct-image", "https://media.test/photo.jpg"]
+    assert hits["post-audio"] == ["permalink", "https://youtu.be/abc"]
+    assert hits["caption-image"] == ["gallery-urls", ["https://media.test/one.jpg", "https://media.test/two.jpg"]]
+    assert hits["first-image"] == ["direct-image", "https://media.test/one.jpg"]
+    assert hits["art-image"] == ["direct-image", "https://media.test/art.png"]
+    assert hits["film-audio"] == ["media-url", "https://media.test/film.mp4"]
+    assert hits["frame-video"] == ["permalink", "https://www.youtube.com/embed/clip-id"]
+    assert hits["shield-image"] == ["direct-image", "https://media.test/thumbnail.jpg"]
+    assert hits["tweet-image"] == hits["tweet-audio"] == ["permalink", "https://x.com/test/status/1234"]
+    assert hits["gifText-image"] == ["permalink", "https://x.com/test/status/9876"]
+    base = "https://video.twimg.com/tweet_video/"
+    assert hits["gifDrops"] == {
+        "playIcon": ["image", "gif-video", True, base + "one_1.mp4?tag=12"],
+        "gifCover": ["image", "gif-video", True, base + "two-2.mp4"],
+        "gifLike": None,
+        "gifPoster": ["image", "gif-video", True, base + "three_3.mp4"],
+        "gifBackground": ["image", "gif-video", True, base + "four-4.mp4"],
+        "siblingPlay": ["image", "gif-video", True, base + "five.mp4"],
+        "idleGif": ["image", "gif-video", True, base + "idle-6.mp4"],
+    }
+    assert hits["indexedGif"] == ["image", "gif-video", 2, "https://x.com/test/status/9878"]
+    assert hits["douyin-audio"] == ["permalink", "https://www.douyin.com/video/123456789012345678"]
+    assert hits["note-image"] == ["permalink", "https://www.xiaohongshu.com/explore/" + "a" * 24]
+    assert hits["cancelZone"] == [True, "拖动到此处取消", True]
+    assert hits["drawerRestored"]
+    assert hits["canceled"] == [0, True, True]
+    assert hits["quickClick"] == "page"
