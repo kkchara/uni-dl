@@ -12,7 +12,9 @@ import pytest
 
 
 def _chromium():
-    for name in ("chromium", "google-chrome", "chrome", "chromium-browser"):
+    # Ubuntu runners also expose a Chromium snap launcher which can abort
+    # before the page opens. Prefer their regular Chrome installation.
+    for name in ("google-chrome", "chrome", "chromium", "chromium-browser"):
         if binary := shutil.which(name):
             return binary
     for base in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
