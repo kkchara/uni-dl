@@ -107,6 +107,40 @@ class QueueManager:
         self._pool.submit(self._run_task, tid, req, cancel_ev)
         return rec
 
+    def record_instant_file(
+        self,
+        *,
+        title: str,
+        output_dir: str,
+        file_path: str,
+        url: str = "",
+        engine: str = "dom-capture",
+        message: str = "Saved",
+    ) -> TaskRecord:
+        """Record an already-written file (e.g. Canvas PNG / inline SVG) in queue history."""
+        tid = secrets.token_hex(6)
+        now = time.time()
+        rec = TaskRecord(
+            id=tid,
+            url=url or file_path,
+            output_dir=output_dir,
+            engine_plan=[engine],
+            engine_used=engine,
+            status="done",
+            progress=100.0,
+            message=message,
+            title=title or Path(file_path).name,
+            files=[file_path],
+            as_gif=False,
+            created_at=now,
+            updated_at=now,
+        )
+        with self._lock:
+            self._tasks[tid] = rec
+            self._order.append(tid)
+        self._save_history()
+        return rec
+
     def _run_task(self, tid: str, req: DownloadRequest, cancel_ev: threading.Event) -> None:
         with self._lock:
             rec = self._tasks.get(tid)

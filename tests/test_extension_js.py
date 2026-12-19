@@ -276,11 +276,15 @@ def test_dark_mode_and_reveal_fallback_contracts():
     assert "UNIDL_CLEAR_SNIFFED" in bg_src
     assert "buildVersionMismatch" in bg_src
     assert "HAS_OFFSCREEN_API" in bg_src
+    assert "setUiOptions" in bg_src
+    assert "UNIDL_TASK_FINISHED" in bg_src
+    assert "UNIDL_TASK_FINISHED" in dock_src
     assert "dockPos" in dock_src
     assert 'id: "sniff-section"' in dock_src
     assert 'id: "ver-alert"' in dock_src
     assert 'id="version-banner"' in panel_html
     assert 'id="sniff-card"' in panel_html
+    assert 'id="input-silent-dl"' in panel_html
 
 
 def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Path):
@@ -307,6 +311,7 @@ def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Pa
         c_manifest = json.loads(cz.read("manifest.json").decode("utf-8"))
         assert c_manifest["version"] == __version__
         assert "offscreen" in c_manifest["permissions"]
+        assert "downloads.ui" in c_manifest["permissions"]
         assert c_manifest["background"]["service_worker"] == "background.js"
 
     with zipfile.ZipFile(firefox_zip, "r") as fz:
@@ -318,6 +323,7 @@ def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Pa
         f_manifest = json.loads(fz.read("manifest.json").decode("utf-8"))
         assert f_manifest["version"] == __version__
         assert "offscreen" not in f_manifest["permissions"]
+        assert "downloads.ui" not in f_manifest["permissions"]
         assert f_manifest["background"] == {"page": "background_firefox.html"}
         gecko = f_manifest["browser_specific_settings"]["gecko"]
         assert gecko["id"] == "uni-dl@kkchara.github.io"

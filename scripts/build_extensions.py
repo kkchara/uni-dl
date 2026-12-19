@@ -23,7 +23,7 @@ FIREFOX_MIN_VERSION = "128.0"
 def build_firefox_manifest(chrome_manifest: dict[str, Any]) -> dict[str, Any]:
     """Transform Chrome MV3 manifest into a Firefox 128+ MV3 manifest."""
     ff = copy.deepcopy(chrome_manifest)
-    ff["permissions"] = [p for p in ff.get("permissions", []) if p != "offscreen"]
+    ff["permissions"] = [p for p in ff.get("permissions", []) if p not in {"offscreen", "downloads.ui"}]
     ff["background"] = {"page": "background_firefox.html"}
     ff["browser_specific_settings"] = {
         "gecko": {

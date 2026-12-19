@@ -1324,6 +1324,8 @@
       transition: opacity 0.18s ease, transform 0.18s ease;
     }
     .toast.show { opacity: 1; transform: translateY(0); pointer-events: auto; }
+    .toast.clickable { cursor: pointer; }
+    .toast.clickable:hover { border-color: var(--ok-border); }
     .toast-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex-shrink: 0; background: var(--ok); }
     .toast-dot.err { background: var(--err); }
     .toast-dot.busy { background: var(--accent); }
@@ -1431,17 +1433,47 @@
     }
   }
 
-  function showToast(title, detail, kind = "ok", duration = 3400) {
+  function revealTaskInManager(task) {
+    if (!task) return;
+    const category = task.mode || (task.audio_only ? "audio" : task.as_gif ? "image" : "video");
+    sendMsg({
+      type: "UNIDL_REVEAL_TASK",
+      id: task.id,
+      source: task.source,
+      downloadId: task.downloadId,
+      category,
+      filePath: Array.isArray(task.files) ? task.files[0] || "" : ""
+    }).then((resp) => {
+      if (!resp?.ok) {
+        showToast("无法打开文件", resp?.error || "文件可能已被移动或删除", "err", 3600);
+      } else if (resp?.warning) {
+        showToast("已打开下载目录", resp.warning, "ok", 3400);
+      }
+    });
+  }
+
+  function showToast(title, detail, kind = "ok", duration = 3400, onClick = null) {
     if (!shadow) return;
     const el = shadow.getElementById("toast");
     const dot = shadow.getElementById("toast-dot");
     shadow.getElementById("toast-title").textContent = title;
     shadow.getElementById("toast-sub").textContent = detail || "";
     dot.className = `toast-dot ${kind === "err" ? "err" : kind === "busy" ? "busy" : ""}`;
+    el.classList.toggle("clickable", typeof onClick === "function");
+    el.onclick =
+      typeof onClick === "function"
+        ? () => {
+            el.classList.remove("show");
+            onClick();
+          }
+        : null;
     el.classList.add("show");
     if (toastTimer) clearTimeout(toastTimer);
     if (duration > 0) {
-      toastTimer = setTimeout(() => el.classList.remove("show"), duration);
+      toastTimer = setTimeout(() => {
+        el.classList.remove("show", "clickable");
+        el.onclick = null;
+      }, duration);
     }
   }
 
@@ -1462,7 +1494,14 @@
     showToast(`正在处理 · ${modeLabel}`, badgeLabel || "正在解析并启动下载...", "busy", 0);
     const resp = await sendMsg({ type: "UNIDL_DROP_DOWNLOAD", payload });
     if (resp.ok) {
-      showToast(resp.label || `已开始下载 · ${modeLabel}`, resp.detail || `共 ${resp.count || 1} 个文件`, "ok", 3600);
+      const clickHandler = resp.revealTask ? () => revealTaskInManager(resp.revealTask) : null;
+      showToast(
+        resp.label || `已开始下载 · ${modeLabel}`,
+        resp.detail || `共 ${resp.count || 1} 个文件`,
+        "ok",
+        clickHandler ? 5000 : 3200,
+        clickHandler
+      );
       refreshState();
     } else {
       showToast(`${modeLabel}下载提示`, resp.error || "未能下载该目标", "err", 4800);
@@ -2298,6 +2337,16 @@
         unmountDock();
         sendResponse({ ok: false, error: err?.message || String(err) });
       }
+      return false;
+    }
+    if (msg?.type === "UNIDL_TASK_FINISHED" && msg.task && isOpen && shadow) {
+      const t = msg.task;
+      if (t.status === "done") {
+        showToast("下载完成 · 点击定位文件", t.title || "媒体文件", "ok", 5200, () => revealTaskInManager(t));
+      } else if (t.status === "failed") {
+        showToast("下载失败", t.error || t.title || "请查看任务列表", "err", 4800);
+      }
+      refreshState(false);
       return false;
     }
     return false;

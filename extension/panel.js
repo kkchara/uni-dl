@@ -249,6 +249,10 @@ function renderState(state) {
   document.querySelectorAll("#pref-group .seg").forEach((b) => {
     b.classList.toggle("active", b.dataset.pref === pref);
   });
+  const silentToggle = $("input-silent-dl");
+  if (silentToggle) {
+    silentToggle.checked = state.settings?.silentBrowserDownload !== false;
+  }
 
   // Update per-category download directory surface
   const localBox = $("local-dirs-box");
@@ -529,6 +533,12 @@ async function init() {
     const pref = btn.dataset.themePref;
     applyTheme(pref);
     await sendMsg({ type: "UNIDL_SAVE_SETTINGS", settings: { theme: pref } });
+  });
+
+  $("input-silent-dl")?.addEventListener("change", async (ev) => {
+    const enabled = Boolean(ev.target.checked);
+    await sendMsg({ type: "UNIDL_SAVE_SETTINGS", settings: { silentBrowserDownload: enabled } });
+    showFeedback(enabled ? "已开启统一静默下载（隐藏浏览器下载气泡）" : "已恢复浏览器原生下载气泡提示", "ok");
   });
 
   $("btn-theme").onclick = async () => {

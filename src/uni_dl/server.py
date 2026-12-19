@@ -498,7 +498,15 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
 
         dest = unique_path(out_dir / f"{stem}.{ext}")
         dest.write_bytes(raw_bytes)
-        self._send_json(HTTPStatus.OK, {"ok": True, "path": str(dest), "filename": dest.name})
+        rec = self.server.queue_mgr.record_instant_file(
+            title=dest.name,
+            output_dir=str(out_dir),
+            file_path=str(dest),
+            url=str(body.get("page_url") or ""),
+            engine="dom-svg" if ext == "svg" else "dom-image",
+            message="已保存到图片目录",
+        )
+        self._send_json(HTTPStatus.OK, {"ok": True, "path": str(dest), "filename": dest.name, "task": rec.to_dict()})
 
     def _handle_download(self, body: dict[str, Any]) -> None:
         cfg = self.server.config

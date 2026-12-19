@@ -27,6 +27,7 @@ const DEFAULT_SETTINGS = {
   token: "",
   modePref: "auto", // auto (local boost if online, else standalone) | standalone | local
   sendCookies: true,
+  silentBrowserDownload: true,
   theme: "auto",
   dockPinned: false,
   dockPos: { right: 20, top: 16 },
@@ -47,6 +48,10 @@ const pendingReferers = new Map(); // requestId -> referer
 const activeBlobUrls = new Map(); // downloadId -> blobUrl
 const activeDownloadIds = new Set(); // active chrome.downloads IDs
 const dnrCleanupByDownload = new Map(); // downloadId -> ruleId
+const taskOriginTabs = new Map(); // taskId -> tabId
+const watchedLocalTaskIds = new Set(); // boost taskIds we want completion toasts for
+const notifiedTaskIds = new Set(); // dedupe completion toasts
+let downloadUiSuppressed = false;
 let nextDnrRuleId = 3000;
 let offscreenIdleTimer = null;
 let remoteReleaseCache = { checkedAt: 0, latest: "", url: "" };
@@ -175,6 +180,64 @@ function clearStalePopup() {
   } catch {
     // Ignore
   }
+  restoreBrowserDownloadUi();
+}
+
+function suppressBrowserDownloadUi() {
+  if (typeof chrome.downloads?.setUiOptions !== "function") return;
+  try {
+    chrome.downloads.setUiOptions({ enabled: false })?.catch?.(() => {});
+    downloadUiSuppressed = true;
+  } catch {
+    // Ignore when unsupported or controlled by another extension
+  }
+}
+
+function restoreBrowserDownloadUi() {
+  if (!downloadUiSuppressed && activeDownloadIds.size > 0) return;
+  if (typeof chrome.downloads?.setUiOptions !== "function") return;
+  if (activeDownloadIds.size > 0) return;
+  try {
+    chrome.downloads.setUiOptions({ enabled: true })?.catch?.(() => {});
+    downloadUiSuppressed = false;
+  } catch {
+    downloadUiSuppressed = false;
+  }
+}
+
+function rememberTaskOrigin(taskId, tabId) {
+  if (!taskId || !tabId) return;
+  taskOriginTabs.set(taskId, tabId);
+  if (taskOriginTabs.size > 120) {
+    const firstKey = taskOriginTabs.keys().next().value;
+    taskOriginTabs.delete(firstKey);
+  }
+}
+
+function notifyTaskOutcome(task) {
+  if (!task?.id || notifiedTaskIds.has(task.id)) return;
+  notifiedTaskIds.add(task.id);
+  if (notifiedTaskIds.size > 200) {
+    const firstKey = notifiedTaskIds.keys().next().value;
+    notifiedTaskIds.delete(firstKey);
+  }
+  const originTabId = taskOriginTabs.get(task.id) || lastActiveWebTabId;
+  taskOriginTabs.delete(task.id);
+  if (!originTabId) return;
+  const payload = {
+    type: "UNIDL_TASK_FINISHED",
+    task: {
+      id: task.id,
+      source: task.source || "standalone",
+      status: task.status || "done",
+      title: task.title || task.url || "媒体文件",
+      error: task.error || "",
+      downloadId: task.downloadId || null,
+      files: Array.isArray(task.files) ? task.files : [],
+      mode: task.mode || (task.audio_only ? "audio" : task.as_gif ? "image" : "video")
+    }
+  };
+  chrome.tabs.sendMessage(originTabId, payload).catch?.(() => {});
 }
 clearStalePopup();
 chrome.runtime.onInstalled.addListener(() => {
@@ -208,6 +271,7 @@ async function getSettings() {
     token: (s.token || "").trim(),
     modePref: ["auto", "standalone", "local"].includes(s.modePref) ? s.modePref : "auto",
     sendCookies: s.sendCookies !== false,
+    silentBrowserDownload: s.silentBrowserDownload !== false,
     theme: s.theme || "auto",
     dockPinned: Boolean(s.dockPinned),
     dockPos:
@@ -458,17 +522,23 @@ async function reconcileActiveBrowserDownloads() {
         if (task) {
           const [info] = await chrome.downloads.search({ id }).catch(() => []);
           if (info?.state === "complete") {
-            updateStandaloneTask(task.id, { status: "done", progress: 100, message: "浏览器下载完成" });
+            updateStandaloneTask(task.id, { status: "done", progress: 100, message: "下载完成" });
+            notifyTaskOutcome({ ...task, status: "done" });
           } else if (info?.state === "interrupted") {
+            const st = info.error === "USER_CANCELED" ? "canceled" : "failed";
             updateStandaloneTask(task.id, {
-              status: info.error === "USER_CANCELED" ? "canceled" : "failed",
+              status: st,
               error: info.error || "下载中断"
             });
+            if (st === "failed") notifyTaskOutcome({ ...task, status: "failed", error: info.error || "下载中断" });
           }
         }
       }
     }
-    if (changed) syncToolbarAnimation();
+    if (changed) {
+      syncToolbarAnimation();
+      restoreBrowserDownloadUi();
+    }
   } catch {
     // Ignore
   }
@@ -482,6 +552,17 @@ function startLocalTaskWatcher() {
       const r = await fetch(`${settings.endpoint}/api/tasks`, { headers: buildLocalHeaders(settings) });
       if (!r.ok) throw new Error("poll failed");
       const td = await r.json();
+      const tasks = Array.isArray(td.tasks) ? td.tasks : [];
+      for (const t of tasks) {
+        if (!watchedLocalTaskIds.has(t.id)) continue;
+        if (t.status === "done" || t.status === "failed") {
+          watchedLocalTaskIds.delete(t.id);
+          notifyTaskOutcome({ ...t, source: "boost" });
+        } else if (t.status === "canceled") {
+          watchedLocalTaskIds.delete(t.id);
+          taskOriginTabs.delete(t.id);
+        }
+      }
       const prev = localDaemonActiveCount;
       localDaemonActiveCount = td.active_count || 0;
       if (localDaemonActiveCount > 0) {
@@ -491,7 +572,7 @@ function startLocalTaskWatcher() {
         localWatchTimer = null;
         syncToolbarAnimation();
         if (prev > 0) {
-          const latest = td.tasks?.[0];
+          const latest = tasks[0];
           flashToolbarOutcome(!latest || latest.status !== "failed");
         }
       }
@@ -657,12 +738,13 @@ function buildLocalHeaders(settings, extra = {}) {
 
 async function probeLocalDaemon(force = false) {
   const now = Date.now();
-  if (!force && now - daemonCache.checkedAt < 10000) {
+  const cacheTtl = daemonCache.online ? 8000 : 2000;
+  if (!force && now - daemonCache.checkedAt < cacheTtl) {
     return daemonCache;
   }
   const settings = await getSettings();
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 450);
+  const timer = setTimeout(() => controller.abort(), 1500);
   try {
     const resp = await fetch(`${settings.endpoint}/api/health`, {
       signal: controller.signal,
@@ -695,10 +777,20 @@ async function probeLocalDaemon(force = false) {
   return daemonCache;
 }
 
-async function canUseLocalBoost(settings) {
+async function canUseLocalBoost(settings, forceOnMiss = false) {
   if (settings.modePref === "standalone") return false;
-  const health = await probeLocalDaemon();
+  let health = await probeLocalDaemon(false);
+  if (forceOnMiss && !health.online) {
+    health = await probeLocalDaemon(true);
+  }
   return health.online && !health.needsToken;
+}
+
+function isDaemonUnreachableError(err) {
+  if (!err) return false;
+  if (err.isHttpError) return false;
+  const msg = String(err.message || err);
+  return err.name === "TypeError" || err.name === "AbortError" || /failed to fetch|networkerror|err_connection|abort/i.test(msg);
 }
 
 async function collectCookies(targetUrl, pageUrl) {
@@ -752,7 +844,10 @@ async function sendToLocalDaemon(payload) {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
-    throw new Error(data.error || `本机服务返回 HTTP ${resp.status}`);
+    const err = new Error(data.error || `本机服务返回 HTTP ${resp.status}`);
+    err.isHttpError = true;
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }
@@ -902,7 +997,10 @@ chrome.downloads.onChanged.addListener((delta) => {
 
   if (delta.state?.current === "complete") {
     const wasTracked = activeDownloadIds.delete(id);
-    if (task) updateStandaloneTask(task.id, { status: "done", progress: 100, message: "浏览器下载完成" });
+    if (task) {
+      updateStandaloneTask(task.id, { status: "done", progress: 100, message: "下载完成" });
+      notifyTaskOutcome({ ...task, status: "done" });
+    }
     const blobUrl = activeBlobUrls.get(id);
     if (blobUrl) {
       activeBlobUrls.delete(id);
@@ -915,6 +1013,7 @@ chrome.downloads.onChanged.addListener((delta) => {
     }
     if (wasTracked) {
       syncToolbarAnimation();
+      restoreBrowserDownloadUi();
       if (getTotalActiveDownloads() === 0) flashToolbarOutcome(true);
     }
   } else if (delta.state?.current === "interrupted") {
@@ -925,6 +1024,9 @@ chrome.downloads.onChanged.addListener((delta) => {
         status: canceled ? "canceled" : "failed",
         error: delta.error?.current || "下载中断"
       });
+      if (!canceled) {
+        notifyTaskOutcome({ ...task, status: "failed", error: delta.error?.current || "下载中断" });
+      }
     }
     const blobUrl = activeBlobUrls.get(id);
     if (blobUrl) {
@@ -938,6 +1040,7 @@ chrome.downloads.onChanged.addListener((delta) => {
     }
     if (wasTracked) {
       syncToolbarAnimation();
+      restoreBrowserDownloadUi();
       if (getTotalActiveDownloads() === 0) {
         if (canceled) restoreStaticIcon();
         else flashToolbarOutcome(false);
@@ -946,10 +1049,11 @@ chrome.downloads.onChanged.addListener((delta) => {
   }
 });
 
-async function triggerBrowserDownload({ url, filename, referer, userAgent, blobUrl, taskId, mode = "video" }) {
+async function triggerBrowserDownload({ url, filename, referer, userAgent, blobUrl, taskId, mode = "video", tabId = 0 }) {
   const settings = await getSettings();
   const subdir = getStandaloneSubdir(settings, mode);
   const safePath = `${subdir}/${filename}`;
+  if (taskId && tabId) rememberTaskOrigin(taskId, tabId);
   let ruleId = null;
   if (!blobUrl && isHttpUrl(url)) {
     const hdrs = {};
@@ -958,6 +1062,10 @@ async function triggerBrowserDownload({ url, filename, referer, userAgent, blobU
     if (Object.keys(hdrs).length) {
       ruleId = await addTempHeaderRule(url, hdrs);
     }
+  }
+
+  if (settings.silentBrowserDownload) {
+    suppressBrowserDownloadUi();
   }
 
   try {
@@ -974,17 +1082,22 @@ async function triggerBrowserDownload({ url, filename, referer, userAgent, blobU
       const info = items?.[0];
       if (!info || info.state !== "in_progress") {
         const removed = activeDownloadIds.delete(downloadId);
+        const curTask = standaloneTasks.find((t) => t.id === taskId);
         if (taskId && info?.state === "complete") {
-          updateStandaloneTask(taskId, { downloadId, status: "done", progress: 100, message: "浏览器下载完成" });
+          updateStandaloneTask(taskId, { downloadId, status: "done", progress: 100, message: "下载完成" });
+          if (curTask) notifyTaskOutcome({ ...curTask, downloadId, status: "done" });
         } else if (taskId && info?.state === "interrupted") {
+          const st = info.error === "USER_CANCELED" ? "canceled" : "failed";
           updateStandaloneTask(taskId, {
             downloadId,
-            status: info.error === "USER_CANCELED" ? "canceled" : "failed",
+            status: st,
             error: info.error || "下载中断"
           });
+          if (curTask && st === "failed") notifyTaskOutcome({ ...curTask, downloadId, status: "failed", error: info.error || "下载中断" });
         }
         if (removed) {
           syncToolbarAnimation();
+          restoreBrowserDownloadUi();
           if (getTotalActiveDownloads() === 0 && info?.state === "complete") {
             flashToolbarOutcome(true);
           }
@@ -1006,6 +1119,7 @@ async function triggerBrowserDownload({ url, filename, referer, userAgent, blobU
     }
     return downloadId;
   } catch (err) {
+    restoreBrowserDownloadUi();
     if (ruleId) await removeHeaderRule(ruleId);
     if (blobUrl) {
       releaseBlobUrl(blobUrl);
@@ -1053,7 +1167,7 @@ async function readLivePageState(tabId, platform) {
 // Standalone Execution Pipeline
 // ---------------------------------------------------------------------------
 
-async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl) {
+async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl, tabId = 0) {
   const numSuffix = total > 1 ? `_${String(idx + 1).padStart(2, "0")}` : "";
   const referer = item.referer || pageUrl || "";
 
@@ -1069,7 +1183,7 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl)
     try {
       const merged = await callOffscreen({ action: "mergeHls", url: item.url });
       const filename = `${titleBase}${numSuffix}.${merged.ext || "ts"}`;
-      await triggerBrowserDownload({ blobUrl: merged.blobUrl, filename, taskId: task.id, mode });
+      await triggerBrowserDownload({ blobUrl: merged.blobUrl, filename, taskId: task.id, mode, tabId });
       return { ok: true, count: 1, engine: "standalone-hls", detail: `${merged.segmentCount} 分片合并完成` };
     } catch (err) {
       updateStandaloneTask(task.id, { status: "failed", error: err.message });
@@ -1091,7 +1205,7 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl)
     try {
       const converted = await callOffscreen({ action: "convertToGif", url: item.url });
       const filename = `${titleBase}${numSuffix}.gif`;
-      await triggerBrowserDownload({ blobUrl: converted.blobUrl, filename, taskId: task.id, mode: "image" });
+      await triggerBrowserDownload({ blobUrl: converted.blobUrl, filename, taskId: task.id, mode: "image", tabId });
       return { ok: true, count: 1, engine: "standalone-gif", detail: `${filename} (${converted.frameCount} 帧)` };
     } catch (err) {
       updateStandaloneTask(task.id, { status: "failed", error: err.message });
@@ -1113,13 +1227,13 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl)
     try {
       const extracted = await callOffscreen({ action: "extractAudio", url: item.url });
       const filename = `${titleBase}${numSuffix}.${extracted.ext || "aac"}`;
-      await triggerBrowserDownload({ blobUrl: extracted.blobUrl, filename, taskId: task.id, mode: "audio" });
+      await triggerBrowserDownload({ blobUrl: extracted.blobUrl, filename, taskId: task.id, mode: "audio", tabId });
       return { ok: true, count: 1, engine: "standalone-aac", detail: `已无损提取 .${extracted.ext} 音轨` };
     } catch (err) {
       if (item.fallbackAudioUrl && isHttpUrl(item.fallbackAudioUrl)) {
         const ext = guessExtFromUrl(item.fallbackAudioUrl, "mp3");
         const filename = `${titleBase}${numSuffix}.${ext}`;
-        await triggerBrowserDownload({ url: item.fallbackAudioUrl, filename, referer, taskId: task.id, mode: "audio" });
+        await triggerBrowserDownload({ url: item.fallbackAudioUrl, filename, referer, taskId: task.id, mode: "audio", tabId });
         return { ok: true, count: 1, engine: "standalone-audio", detail: `已下载背景音乐 (.${ext})` };
       }
       updateStandaloneTask(task.id, { status: "failed", error: err.message });
@@ -1146,7 +1260,8 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl)
       referer,
       userAgent: item.userAgent,
       taskId: task.id,
-      mode
+      mode,
+      tabId
     });
     return { ok: true, count: 1, engine: "standalone", detail: filename };
   } catch (err) {
@@ -1175,7 +1290,7 @@ async function _runStandaloneDownloadInner(payload, tabId) {
   if (payload.targetKind === "svg" && payload.svgText) {
     const task = recordStandaloneTask({ title: `${titleBase}.svg`, url: pageUrl, engine: "standalone-svg", mode: "image" });
     const blobRes = await callOffscreen({ action: "createBlob", text: payload.svgText, mime: "image/svg+xml;charset=utf-8" });
-    await triggerBrowserDownload({ blobUrl: blobRes.blobUrl, filename: `${titleBase}.svg`, taskId: task.id, mode: "image" });
+    await triggerBrowserDownload({ blobUrl: blobRes.blobUrl, filename: `${titleBase}.svg`, taskId: task.id, mode: "image", tabId });
     return { ok: true, modeUsed: "standalone", count: 1, label: "SVG 矢量图", detail: `${titleBase}.svg` };
   }
 
@@ -1184,7 +1299,7 @@ async function _runStandaloneDownloadInner(payload, tabId) {
     const ext = extMatch ? extMatch[1].toLowerCase().replace("jpeg", "jpg").replace("svg+xml", "svg") : "png";
     const task = recordStandaloneTask({ title: `${titleBase}.${ext}`, url: pageUrl, engine: "standalone-dom", mode: "image" });
     const blobRes = await callOffscreen({ action: "createBlob", dataUrl: payload.dataUrl });
-    await triggerBrowserDownload({ blobUrl: blobRes.blobUrl, filename: `${titleBase}.${ext}`, taskId: task.id, mode: "image" });
+    await triggerBrowserDownload({ blobUrl: blobRes.blobUrl, filename: `${titleBase}.${ext}`, taskId: task.id, mode: "image", tabId });
     return { ok: true, modeUsed: "standalone", count: 1, label: payload.targetKind === "canvas" ? "Canvas 图像" : "内嵌图片", detail: `${titleBase}.${ext}` };
   }
 
@@ -1197,7 +1312,8 @@ async function _runStandaloneDownloadInner(payload, tabId) {
       0,
       1,
       "image",
-      pageUrl
+      pageUrl,
+      tabId
     );
     return { ok: true, modeUsed: "standalone", count: 1, label: "单图原图", detail: res.detail };
   }
@@ -1211,7 +1327,8 @@ async function _runStandaloneDownloadInner(payload, tabId) {
         i,
         cleanUrls.length,
         "image",
-        pageUrl
+        pageUrl,
+        tabId
       );
     }
     return { ok: true, modeUsed: "standalone", count: cleanUrls.length, label: `图集 ${cleanUrls.length} 张`, detail: "已通过浏览器独立下载" };
@@ -1232,7 +1349,8 @@ async function _runStandaloneDownloadInner(payload, tabId) {
       0,
       1,
       "image",
-      pageUrl
+      pageUrl,
+      tabId
     );
     return { ok: true, modeUsed: "standalone", count: 1, label: "独立动图 GIF", detail: res.detail };
   }
@@ -1254,7 +1372,8 @@ async function _runStandaloneDownloadInner(payload, tabId) {
       0,
       1,
       mode,
-      pageUrl
+      pageUrl,
+      tabId
     );
     return { ok: true, modeUsed: "standalone", count: 1, label: mode === "audio" ? "独立提取音频" : "独立直链下载", detail: res.detail };
   }
@@ -1309,7 +1428,8 @@ async function _runStandaloneDownloadInner(payload, tabId) {
       i,
       extracted.items.length,
       mode,
-      pageUrl || targetUrl
+      pageUrl || targetUrl,
+      tabId
     );
     totalCount += r.count;
     lastDetail = r.detail;
@@ -1335,38 +1455,56 @@ async function saveDomDataToLocalDaemon(payload, settings) {
     body: JSON.stringify({
       category: "image",
       title: payload.filenameHint || payload.title || "capture",
+      page_url: payload.pageUrl || "",
       svg_text: payload.svgText || "",
       data_url: payload.dataUrl || ""
     })
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
-    throw new Error(data.error || `HTTP ${resp.status}`);
+    const err = new Error(data.error || `HTTP ${resp.status}`);
+    err.isHttpError = true;
+    err.status = resp.status;
+    throw err;
   }
   return data;
+}
+
+function trackSubmittedLocalTasks(tasks, tabId) {
+  if (!Array.isArray(tasks)) return;
+  for (const t of tasks) {
+    if (!t?.id) continue;
+    watchedLocalTaskIds.add(t.id);
+    if (tabId) rememberTaskOrigin(t.id, tabId);
+  }
 }
 
 async function handleDropAction(payload, tabId) {
   const settings = await getSettings();
   const mode = payload.mode || "video"; // video | audio | image
-  const localReady = await canUseLocalBoost(settings);
+  const localReady = await canUseLocalBoost(settings, true);
 
   // Pure DOM captures (canvas / inline svg / data: image):
-  // If local daemon is connected, save directly into custom image_dir; else save via Chrome Downloads.
+  // If local daemon is connected, save directly into custom image_dir; else save via Standalone.
   if (["canvas", "svg", "data-url"].includes(payload.targetKind)) {
     if (localReady && settings.modePref !== "standalone") {
       try {
         const saved = await saveDomDataToLocalDaemon(payload, settings);
         flashToolbarOutcome(true);
+        const taskObj = saved.task
+          ? { ...saved.task, source: "boost" }
+          : { id: `dom_${Date.now()}`, source: "boost", status: "done", title: saved.filename || "capture", files: saved.path ? [saved.path] : [], mode: "image" };
         return {
           ok: true,
           modeUsed: "boost",
           count: 1,
-          label: payload.targetKind === "svg" ? "SVG 已保存" : "图像已保存",
-          detail: saved.filename || saved.path
+          label: payload.targetKind === "svg" ? "SVG 已保存 · 点击查看" : "图像已保存 · 点击查看",
+          detail: saved.filename || saved.path,
+          revealTask: taskObj
         };
-      } catch {
-        // Fallback to browser download seamlessly
+      } catch (localErr) {
+        if (settings.modePref === "local" || !isDaemonUnreachableError(localErr)) throw localErr;
+        daemonCache.online = false;
       }
     }
     return runStandaloneDownload(payload, tabId);
@@ -1385,6 +1523,7 @@ async function handleDropAction(payload, tabId) {
           category: "image",
           as_gif: true
         });
+        trackSubmittedLocalTasks(res.tasks, tabId);
         localDaemonActiveCount = Math.max(localDaemonActiveCount, res.count || cleanUrls.length);
         syncToolbarAnimation("boost");
         startLocalTaskWatcher();
@@ -1396,7 +1535,8 @@ async function handleDropAction(payload, tabId) {
           detail: "已加入图片目录队列"
         };
       } catch (localErr) {
-        if (settings.modePref === "local") throw localErr;
+        if (settings.modePref === "local" || !isDaemonUnreachableError(localErr)) throw localErr;
+        daemonCache.online = false;
       }
     }
 
@@ -1428,6 +1568,7 @@ async function handleDropAction(payload, tabId) {
           audio_only: mode === "audio",
           as_gif: asGif
         });
+        trackSubmittedLocalTasks(res.tasks, tabId);
         localDaemonActiveCount = Math.max(localDaemonActiveCount, res.count || 1);
         syncToolbarAnimation("boost");
         startLocalTaskWatcher();
@@ -1450,8 +1591,8 @@ async function handleDropAction(payload, tabId) {
           detail: `路由 ${plan}`
         };
       } catch (localErr) {
-        if (settings.modePref === "local") throw localErr;
-        // Seamless fallback to Standalone if local daemon failed mid-flight
+        if (settings.modePref === "local" || !isDaemonUnreachableError(localErr)) throw localErr;
+        daemonCache.online = false;
       }
     }
   }
@@ -1465,7 +1606,7 @@ async function handleDropAction(payload, tabId) {
 
 async function handleBatchAction(payload, tabId) {
   const settings = await getSettings();
-  const localReady = await canUseLocalBoost(settings);
+  const localReady = await canUseLocalBoost(settings, true);
   const text = (payload.text || "").trim();
   if (!text) throw new Error("请先粘贴至少一条链接或分享文案");
 
@@ -1480,6 +1621,7 @@ async function handleBatchAction(payload, tabId) {
       as_gif: mode === "gif" || mode === "image",
       skipCookies: true
     });
+    trackSubmittedLocalTasks(res.tasks, tabId);
     localDaemonActiveCount = Math.max(localDaemonActiveCount, res.count || 1);
     syncToolbarAnimation("boost");
     startLocalTaskWatcher();
@@ -1683,6 +1825,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await chrome.storage.local.set(msg.settings || {});
       const daemon = await probeLocalDaemon(true);
       const settings = await getSettings();
+      if (!settings.silentBrowserDownload) {
+        downloadUiSuppressed = true;
+        try {
+          chrome.downloads?.setUiOptions?.({ enabled: true })?.catch?.(() => {});
+        } catch {
+          // Ignore
+        }
+        downloadUiSuppressed = false;
+      }
       sendResponse({ ok: true, daemon, settings });
     })().catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

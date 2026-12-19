@@ -229,8 +229,10 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
         assert saved_path.parent == idir
         assert saved_path.suffix == ".svg"
         assert saved_path.is_file()
+        assert saved["task"]["status"] == "done"
+        assert saved["task"]["files"] == [str(saved_path)]
 
-        # Verify /api/reveal-file accepts file inside allowed dir and rejects outside path
+        # Verify /api/reveal-file accepts file inside allowed dir (by path and by recorded task_id) and rejects outside path
         revealed: list[tuple[str, str]] = []
         monkeypatch.setattr(
             "uni_dl.server._reveal_in_file_manager",
@@ -239,6 +241,13 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
         st, _, rev = _req(f"{base}/api/reveal-file", method="POST", headers=hdrs, body={"path": str(saved_path)})
         assert st == 200
         assert rev["ok"] is True
+        assert revealed[-1][0] == str(saved_path)
+
+        st, _, rev_by_id = _req(
+            f"{base}/api/reveal-file", method="POST", headers=hdrs, body={"task_id": saved["task"]["id"]}
+        )
+        assert st == 200
+        assert rev_by_id["ok"] is True
         assert revealed[-1][0] == str(saved_path)
 
         st, _, rev_err = _req(
