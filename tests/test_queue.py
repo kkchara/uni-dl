@@ -177,12 +177,15 @@ def test_restart_only_replays_unfinished_public_transfers_with_checkpoints(tmp_p
         queued = mgr.submit(DownloadRequest(url + "b.mp4", str(tmp_path)))
         paused = mgr.submit(DownloadRequest(url + "c.mp4", str(tmp_path)))
         assert mgr.pause(paused.id)
-        signed = mgr.submit(DownloadRequest(url + "d.mp4?sig=private", str(tmp_path),
-                                           referer="https://private.test/watch", user_agent="private agent"))
-        session = mgr.submit(DownloadRequest(url + "e.mp4", str(tmp_path), cookies=[{"value": "private"}]))
+        # A generic word like "private" also occurs in macOS temporary paths.
+        secret = "udl-test-secret-83d2"
+        signed = mgr.submit(DownloadRequest(url + f"d.mp4?sig={secret}", str(tmp_path),
+                                           referer=f"https://{secret}.test/watch", user_agent=f"{secret} agent"))
+        session = mgr.submit(DownloadRequest(url + "e.mp4", str(tmp_path), cookies=[{"value": secret}]))
     finally:
         mgr.shutdown(wait=True)
-    assert len(original) == 1 and "private" not in path.read_text("utf8")
+    assert len(original) == 1
+    assert secret not in path.read_text("utf8")
 
     def completed(req, **kw):
         resumed.append(req)
@@ -205,11 +208,11 @@ def test_restart_only_replays_unfinished_public_transfers_with_checkpoints(tmp_p
             flags = mgr.get(old.id).to_dict()
             assert flags["status"] == "failed" and flags["can_refresh"] and not flags["can_retry"]
             assert not mgr.retry(old.id)
-        fresh = url + "d.mp4?sig=fresh"
+        fresh = url + f"d.mp4?sig={secret}-refreshed"
         assert mgr.refresh(signed.id, fresh)
         mgr._pool.submit(lambda: None).result(4)
         assert resumed[-1].transfer_id == signed.id and resumed[-1].url == fresh
-        assert "fresh" not in path.read_text("utf8")
+        assert secret not in path.read_text("utf8")
     finally:
         mgr.shutdown(wait=True)
 
