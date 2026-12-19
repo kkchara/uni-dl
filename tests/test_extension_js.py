@@ -32,6 +32,7 @@ def test_extension_manifest_and_files():
         "standalone.js",
         "mp4_audio.js",
         "gif_encoder.js",
+        "ugoira.js",
         "media_worker.js",
         "offscreen.html",
         "offscreen.js",
@@ -309,6 +310,7 @@ def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Pa
         cnames = set(cz.namelist())
         assert "offscreen.html" in cnames
         assert "media_worker.js" in cnames
+        assert "ugoira.js" in cnames
         assert "background_firefox.html" not in cnames
         c_manifest = json.loads(cz.read("manifest.json").decode("utf-8"))
         assert c_manifest["version"] == __version__
@@ -322,6 +324,7 @@ def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Pa
         fnames = set(fz.namelist())
         assert "background_firefox.html" in fnames
         assert "media_worker.js" in fnames
+        assert "ugoira.js" in fnames
         assert "offscreen.html" not in fnames
         assert "offscreen.js" not in fnames
         f_manifest = json.loads(fz.read("manifest.json").decode("utf-8"))

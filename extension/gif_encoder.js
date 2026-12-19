@@ -37,13 +37,17 @@ function clamp255(v) {
 /**
  * Quantize RGBA Uint8ClampedArray into 8-bit palette indices with light ordered dithering.
  */
-export function quantizeRgbaFrame(rgba, width, height) {
+export function quantizeRgbaFrame(rgba, width, height, transparent = false) {
   const out = new Uint8Array(width * height);
   let idx = 0;
   for (let y = 0; y < height; y++) {
     const bRow = BAYER2X2[y & 1];
     for (let x = 0; x < width; x++) {
       const off = idx * 4;
+      if (transparent && rgba[off + 3] < 128) {
+        out[idx++] = 255; // Reserve the last grayscale entry for GIF's binary alpha.
+        continue;
+      }
       const d = bRow[x & 1];
       const r = clamp255(rgba[off] + d);
       const g = clamp255(rgba[off + 1] + d);
@@ -54,7 +58,7 @@ export function quantizeRgbaFrame(rgba, width, height) {
       const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
       if (maxC - minC <= 10 && maxC > 12 && maxC < 243) {
         const lum = (r * 77 + g * 150 + b * 29) >> 8;
-        const gIdx = Math.max(0, Math.min(39, Math.round((lum * 41) / 255) - 1));
+        const gIdx = Math.max(0, Math.min(transparent ? 38 : 39, Math.round((lum * 41) / 255) - 1));
         out[idx++] = 216 + gIdx;
       } else {
         const ri = (r * 5 + 127) / 255 | 0;
@@ -156,7 +160,7 @@ function pushU16(out, v) {
 
 // Encode each frame immediately. The browser can form a Blob directly from the
 // compressed chunks without retaining the RGBA frames or copying the entire GIF.
-export function createGifEncoder({ width, height, delayCs = 8 }) {
+export function createGifEncoder({ width, height, delayCs = 8, transparent = false }) {
   if (!width || !height) throw new Error("Invalid GIF dimensions");
   const chunks = [];
   const header = [];
@@ -165,7 +169,7 @@ export function createGifEncoder({ width, height, delayCs = 8 }) {
   // Logical Screen Descriptor
   pushU16(header, width);
   pushU16(header, height);
-  header.push(0xf7, 0x00, 0x00); // Global color table (256 colors), 8-bit color res
+  header.push(0xf7, transparent ? 255 : 0, 0x00); // Global color table, background index, aspect
   chunks.push(new Uint8Array(header));
   chunks.push(PALETTE);
 
@@ -181,16 +185,17 @@ export function createGifEncoder({ width, height, delayCs = 8 }) {
   const safeDelay = Math.max(2, Math.min(65535, Math.round(delayCs)));
   const headerCount = chunks.length;
 
-  function addFrame(rgba) {
+  function addFrame(rgba, frameDelayCs = safeDelay) {
     if (rgba.length !== width * height * 4) throw new Error("Invalid RGBA frame size");
-    const indexed = quantizeRgbaFrame(rgba, width, height);
+    const indexed = quantizeRgbaFrame(rgba, width, height, transparent);
     const lzw = lzwEncode(indexed);
 
     // Graphic Control Extension + Image Descriptor + LZW min code size
     const frameHead = [];
-    frameHead.push(0x21, 0xf9, 0x04, 0x04);
-    pushU16(frameHead, safeDelay);
-    frameHead.push(0x00, 0x00);
+    // Fully replace transparent frames (disposal 2) so previous pixels don't bleed through.
+    frameHead.push(0x21, 0xf9, 0x04, transparent ? 0x09 : 0x04);
+    pushU16(frameHead, frameDelayCs);
+    frameHead.push(transparent ? 255 : 0, 0x00);
 
     frameHead.push(0x2c);
     pushU16(frameHead, 0);

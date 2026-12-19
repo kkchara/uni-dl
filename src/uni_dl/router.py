@@ -131,6 +131,11 @@ def plan_route(req: DownloadRequest) -> list[str]:
     host = (parsed.hostname or "").lower()
     path_low = parsed.path.lower()
 
+    # A Ugoira must be reconstructed from the animation archive. A generic
+    # fallback may otherwise report a successful download of the poster.
+    if req.media_hint == "ugoira":
+        return ["gallery"]
+
     # 1. Explicit stream manifests -> yt-dlp
     if any(path_low.endswith(ext) for ext in _STREAM_EXTS):
         return ["ytdlp"]
@@ -224,7 +229,8 @@ def execute(
                 on_progress(0.0, step_note)
             # Direct and CN downloads can keep browser cookies in memory. Sniff may
             # dispatch yt-dlp for a manifest and therefore also needs a cookie jar.
-            if eng in ("gallery", "ytdlp", "sniff") and req.cookies and not effective_req.cookies_file:
+            needs_jar = eng in ("ytdlp", "sniff") or (eng == "gallery" and req.media_hint != "ugoira")
+            if needs_jar and req.cookies and not effective_req.cookies_file:
                 temp_cookie_path = write_netscape_cookies(req.cookies)
                 if temp_cookie_path is not None:
                     effective_req = replace(req, cookies_file=str(temp_cookie_path))

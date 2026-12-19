@@ -172,7 +172,7 @@
       if (ACTION_LABEL.test(label)) return true;
       if (el === start && !el.childElementCount && ACTION_LABEL.test(el.textContent.trim())) return true;
       if (el === control) {
-        // X puts a transparent role=button layer over a GIF, often without
+        // Some players put a transparent role=button layer over a GIF, often without
         // a play label or a video descendant. Only exempt the media surface.
         if (gifRect) {
           const bounds = el.getBoundingClientRect();
@@ -527,7 +527,49 @@
     return null;
   }
 
+  // Pixiv renders Ugoira on a canvas. Reading its pixels would capture just
+  // the current frame (and can fail entirely for a cross-origin canvas).
+  function pixivPlayerAtPoint(stack, loc, ox, oy, x, y) {
+    if (!/^(?:www\.)?pixiv\.net$/i.test(loc.hostname)) return null;
+    const start = stack[0];
+    if (start.closest('nav, [role="navigation"], [role="menu"]')) return null;
+    const player = start.closest('[data-testid*="ugoira" i], [class*="ugoira" i], [id*="ugoira" i]');
+    const link = start.closest("a[href]")?.getAttribute("href");
+    const page = link ? toAbsHttp(link, loc.href) : loc.href;
+    const id = /^https?:\/\/(?:www\.)?pixiv\.net\/(?:[\w-]+\/)?artworks\/(\d+)(?=[/?#]|$)/i.exec(page)?.[1]
+      || /^https:\/\/[\w.-]+\.pximg\.net\/.*\/(\d+)_ugoira\d+[_.]/i.exec(page)?.[1];
+    if (!id) return null;
+    const scope = player || start.closest("figure") || start.parentElement;
+    const surface = stack.find(el => el.tagName === "CANVAS") ||
+      (scope && !scope.matches("html, body, main") && scope.querySelector("canvas")) ||
+      player?.querySelector("img, video");
+    if (!surface || (!player && surface.closest("aside, header, footer") && !link)) return null;
+    const rect = getRectWithOffset(surface, ox, oy);
+    if (!pointInRect(rect, x, y, 0) || (!player && (rect.width < 96 || rect.height < 96))) return null;
+    return {
+      rect, badge: "Pixiv 动图 → GIF",
+      payload: { mode: "image", targetKind: "canvas", pixivId: id, pixivUgoira: !!player,
+        pageUrl: loc.href, title: document.title }
+    };
+  }
+
   function inspectImageTarget(stack, doc, loc, ox, oy, x, y, link = null) {
+    const hit = inspectImageMedia(stack, doc, loc, ox, oy, x, y, link);
+    if (hit?.payload.targetKind === "direct-image" && /(?:^|\.)pixiv\.net$/i.test(loc.hostname)) {
+      // A recommendation can point to a different work than the current page.
+      const src = new URL(hit.payload.url);
+      const match = /(?:^|\.)pximg\.net$/i.test(src.hostname) &&
+        /\/(\d+)_(ugoira\d+|p\d+)(?:[_.])/i.exec(src.pathname);
+      if (match) {
+        hit.payload.pixivId = match[1];
+        hit.payload.pixivUgoira = /^ugoira/i.test(match[2]);
+        if (hit.payload.pixivUgoira) hit.badge = "Pixiv 动图 → GIF";
+      }
+    }
+    return hit;
+  }
+
+  function inspectImageMedia(stack, doc, loc, ox, oy, x, y, link) {
     const baseHref = loc.href;
     const start = stack[0] || null;
 
@@ -798,7 +840,9 @@
     const { stack, doc, loc, ox, oy } = collectHitStack(x, y);
     const start = stack[0];
     if (!start || start.matches("html, body")) return null;
-    const gif = mode === "image" ? tweetGifAtPoint(stack, doc, loc, ox, oy, x, y) : null;
+    const gif = mode === "image"
+      ? tweetGifAtPoint(stack, doc, loc, ox, oy, x, y) || pixivPlayerAtPoint(stack, loc, ox, oy, x, y)
+      : null;
     if (isUnrelatedControl(start, gif?.rect)) return null;
     if (gif) return gif;
     // Only a click on the dock is a shortcut for downloading the whole page.

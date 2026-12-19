@@ -9,10 +9,12 @@ import {
   extractDouyinStandalone,
   extractGenericStandalone,
   extractKuaishouStandalone,
+  extractPixivUgoira,
   extractTwitterStandalone,
   extractXhsStandalone,
   guessExtFromUrl,
   isHttpUrl,
+  resolvePixivImage,
   resolveTweetVideo,
   sanitizeFilename,
   upgradeImageUrl
@@ -1343,6 +1345,10 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl,
     action = "mergeHls";
     engine = "standalone-hls";
     message = mode === "audio" ? "正在提取 HLS 音轨..." : "正在拉取并合并 HLS 流分片...";
+  } else if (item.kind === "ugoira") {
+    action = "convertUgoira";
+    engine = "standalone-ugoira";
+    message = "正在按原始帧间隔合成 Pixiv 动图...";
   } else if (item.convertToGif || (mode === "image" && isVideo)) {
     action = "convertToGif";
     engine = "standalone-gif";
@@ -1369,7 +1375,7 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl,
     const ruleId = await addTempHeaderRule(item.url, headers, isHls ? "hls" : "fetch");
     let output;
     try {
-      output = await callOffscreen({ taskId, action, url: item.url, extractAudio: mode === "audio" });
+      output = await callOffscreen({ taskId, action, url: item.url, frames: item.frames, extractAudio: mode === "audio" });
     } catch (err) {
       assertTaskRunning(taskId);
       if (action !== "extractAudio" || !isHttpUrl(item.fallbackAudioUrl)) throw err;
@@ -1450,6 +1456,12 @@ async function _runStandaloneDownloadInner(payload, tabId) {
       );
     }
     return { ok: true, modeUsed: "standalone", count: cleanUrls.length, label: `图集 ${cleanUrls.length} 张`, detail: "已通过浏览器独立下载" };
+  }
+
+  if (payload.targetKind === "ugoira") {
+    const item = await extractPixivUgoira(payload.url, fetchTextWithHeaders);
+    const res = await executeStandaloneItem(item, titleBase, 0, 1, "image", pageUrl, tabId);
+    return { ok: true, modeUsed: "standalone", count: 1, label: "Pixiv 动图 GIF", detail: res.detail };
   }
 
   // 2b. Single direct GIF <video> (e.g. Twitter tweet_video/*.mp4) -> convert ONLY this clip to real .gif!
@@ -1602,6 +1614,8 @@ async function handleDropAction(payload, tabId) {
   const mode = payload.mode || "video"; // video | audio | image
   const localReady = await canUseLocalBoost(settings, true);
 
+  if (mode === "image") payload = await resolvePixivImage(payload, fetchTextWithHeaders);
+
   // Resolve a single X player before selecting either transport. Never submit
   // the whole tweet URL for an individual GIF, including in local boost mode.
   if (mode === "image" && payload.targetKind === "gif-video" && !payload.isSingleDirect &&
@@ -1674,20 +1688,15 @@ async function handleDropAction(payload, tabId) {
       // Twitter/X GIFs, Pixiv Ugoira, Imgur, Tenor, Giphy, and LivePhotos save as genuine .gif (never .mp4)
       // while static JPG/PNG/WebP images pass through untouched!
       const asGif = mode === "image";
-      const mediaHint =
-        payload.targetKind === "direct-image"
-          ? "image"
-          : payload.targetKind === "gif-video" && payload.isSingleDirect
-            ? "video"
-            : payload.targetKind === "media-url"
-              ? mode === "audio"
-                ? "audio"
-                : "video"
-              : "page";
+      let mediaHint = "page";
+      if (payload.targetKind === "ugoira") mediaHint = "ugoira";
+      else if (payload.targetKind === "direct-image") mediaHint = "image";
+      else if (payload.targetKind === "gif-video" && payload.isSingleDirect) mediaHint = "video";
+      else if (payload.targetKind === "media-url") mediaHint = mode === "audio" ? "audio" : "video";
       try {
         const res = await sendToLocalDaemon(settings, {
           url: targetUrl,
-          engine: payload.streamKind === "hls" ? "ytdlp" : "auto",
+          engine: mediaHint === "ugoira" ? "gallery" : payload.streamKind === "hls" ? "ytdlp" : "auto",
           referer: payload.pageUrl || targetUrl,
           title_hint: mediaHint === "page" ? payload.title || "" : "",
           media_hint: mediaHint,
@@ -1706,7 +1715,7 @@ async function handleDropAction(payload, tabId) {
             ? "MP3 音频"
             : payload.targetKind === "direct-image"
               ? "单图原图"
-              : payload.targetKind === "gif-video"
+              : payload.targetKind === "gif-video" || mediaHint === "ugoira"
                 ? "动图 GIF"
                 : mode === "image"
                   ? "图集 / GIF"
@@ -1763,7 +1772,8 @@ async function handleBatchAction(payload, tabId) {
   const errors = [];
   for (const u of urls) {
     try {
-      const r = await runStandaloneDownload({ mode, targetKind: "permalink", url: u, pageUrl: u }, tabId);
+      const item = { mode, targetKind: "permalink", url: u, pageUrl: u };
+      const r = await runStandaloneDownload(mode === "image" ? await resolvePixivImage(item, fetchTextWithHeaders) : item, tabId);
       okCount += r.count || 1;
     } catch (err) {
       if (err.name === "AbortError") throw err;

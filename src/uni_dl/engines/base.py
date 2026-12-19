@@ -74,7 +74,7 @@ class DownloadRequest:
     referer: str = ""
     user_agent: str = ""
     title_hint: str = ""
-    media_hint: str = ""  # image | video | audio | page | ""
+    media_hint: str = ""  # image | video | audio | page | ugoira | ""
     extra_ytdlp_args: list[str] = field(default_factory=list)
     extra_gallery_args: list[str] = field(default_factory=list)
 

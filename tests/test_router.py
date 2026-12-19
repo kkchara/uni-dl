@@ -35,6 +35,7 @@ def test_cn_social_routing():
 def test_gallery_and_mixed_social_routing():
     assert plan_route(_req("https://x.com/alice/status/123456")) == ["gallery", "ytdlp"]
     assert plan_route(_req("https://www.pixiv.net/artworks/12345678")) == ["gallery", "ytdlp"]
+    assert plan_route(_req("https://www.pixiv.net/artworks/12345678", media_hint="ugoira", as_gif=True)) == ["gallery"]
     assert plan_route(_req("https://weibo.com/12345/AbCdEf")) == ["gallery", "ytdlp"]
     assert plan_route(_req("https://www.instagram.com/p/C123456/")) == ["gallery", "ytdlp"]
     assert plan_route(_req("https://www.tiktok.com/@alice/photo/73000000000")) == ["gallery", "ytdlp"]

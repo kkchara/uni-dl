@@ -38,7 +38,7 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
         messages.push(msg);
         if (msg.action === "cancel" || msg.action === "revoke") return { ok: true };
         return { ok: true, blobUrl: "blob:" + msg.taskId, frameCount: 3, segmentCount: 2,
-          ext: msg.action === "convertToGif" ? "gif" : msg.extractAudio ? "aac" : "ts" };
+          ext: ["convertToGif", "convertUgoira"].includes(msg.action) ? "gif" : msg.extractAudio ? "aac" : "ts" };
       }
     },
     offscreen: { createDocument: noop, closeDocument: noop },
@@ -79,6 +79,9 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
       return Response.json({ tasks: [{ id: "new", status: "done", created_at: Date.now() / 1000 }] });
     }
     if (url.endsWith("/api/download")) return Response.json({ ok: true, count: 1 });
+    if (url.startsWith("https://www.pixiv.net/ajax/illust/") && browser.pixiv) {
+      return Response.json(browser.pixiv[url.split("/illust/")[1]] || { error: true });
+    }
     if (url.startsWith("https://cdn.syndication.twimg.com/tweet-result?") && browser.tweet) {
       return Response.json(browser.tweet);
     }
@@ -135,6 +138,99 @@ for (const modePref of ["standalone", "local"]) {
     }
   });
 }
+
+const art = "https://www.pixiv.net/artworks/12345";
+const archive = "https://i.pximg.net/img-zip-ugoira/img/12345_ugoira1920x1080.zip";
+const frames = [{ file: "000000.jpg", delay: 80 }, { file: "000001.jpg", delay: 125 }];
+const pixiv = {
+  "12345": { body: { illustType: 2 } },
+  "12345/ugoira_meta": { body: { originalSrc: archive, src: archive.replace("1920", "600"), frames } },
+  "45678": { body: { illustType: 0 } }
+};
+
+for (const modePref of ["standalone", "local"]) {
+  test("Pixiv canvas, poster, recommendation and artwork resolve the animation in " + modePref, async t => {
+    const { drop, downloads, messages, requests, rules } = await setup(t, { modePref }, [], { pixiv });
+    const picks = [
+      { targetKind: "canvas", pageUrl: art, pixivId: "12345" },
+      { targetKind: "direct-image", pageUrl: art, pixivId: "12345", pixivUgoira: true,
+        url: "https://i.pximg.net/img-original/12345_ugoira0.png" },
+      { targetKind: "direct-image", pageUrl: art + "9", pixivId: "12345",
+        url: "https://i.pximg.net/img-master/12345_p0_square1200.jpg" },
+      { targetKind: "permalink", url: "https://www.pixiv.net/en/artworks/12345?lang=en" },
+      { targetKind: "page", pageUrl: art, url: art }
+    ];
+    for (const pick of picks) {
+      const result = await drop({ mode: "image", ...pick });
+      assert.equal(result.ok, true, result.error);
+    }
+    assert.ok(!requests.some(r => r.url.endsWith("/api/save-data")));
+    const jobs = requests.filter(r => r.url.endsWith("/api/download")).map(r => JSON.parse(r.body));
+    assert.ok(requests.filter(r => r.url.includes("/ajax/")).every(r => r.credentials === "include"));
+    if (modePref === "local") {
+      assert.equal(jobs.length, picks.length);
+      for (const j of jobs) {
+        assert.deepEqual([j.url, j.referer, j.engine, j.media_hint, j.category, j.as_gif],
+          [art, art, "gallery", "ugoira", "image", true]);
+      }
+      assert.equal(downloads.length, 0);
+      assert.equal(messages.length, 0);
+    } else {
+      assert.equal(jobs.length, 0);
+      assert.equal(messages.length, picks.length);
+      assert.equal(downloads.length, picks.length);
+      for (const m of messages) assert.deepEqual([m.action, m.url, m.frames], ["convertUgoira", archive, frames]);
+      for (const d of downloads) assert.equal(d.filename, "uni-dl/image/12345_ugoira.gif");
+      const rule = rules.find(r => r.addRules?.[0].condition.urlFilter === "|" + archive + "|").addRules[0];
+      assert.equal(rule.action.requestHeaders.find(h => h.header === "referer").value, "https://www.pixiv.net/");
+      assert.ok(rules.some(r => !r.addRules && r.removeRuleIds.includes(rule.id)));
+    }
+  });
+  test("Pixiv ordinary pages remain single-image drops in " + modePref, async t => {
+    const { drop, downloads, messages, requests } = await setup(t, { modePref }, [], { pixiv });
+    const urls = [0, 1].map(n => "https://i.pximg.net/img-original/45678_p" + n + ".png");
+    for (const url of urls) {
+      const result = await drop({ mode: "image", targetKind: "direct-image", url, pageUrl: art, pixivId: "45678" });
+      assert.equal(result.ok, true, result.error);
+    }
+    const jobs = requests.filter(r => r.url.endsWith("/api/download")).map(r => JSON.parse(r.body));
+    assert.deepEqual((modePref === "local" ? jobs : downloads).map(item => item.url), urls);
+    assert.equal(messages.length, 0);
+    assert.equal(requests.filter(r => r.url.includes("/ajax/")).length, 1);
+  });
+}
+
+test("auto mode keeps the Ugoira selection if the daemon goes offline before submission", async t => {
+  const { drop, downloads, messages } = await setup(t, { modePref: "auto" }, [], { pixiv });
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (url.endsWith("/api/download")) throw new TypeError("offline");
+    return original(url, init);
+  };
+  const result = await drop({ mode: "image", targetKind: "canvas", pageUrl: art, pixivId: "12345" });
+  assert.equal(result.modeUsed, "standalone", result.error);
+  assert.deepEqual(messages.map(m => m.action), ["convertUgoira"]);
+  assert.deepEqual(downloads.map(d => d.filename), ["uni-dl/image/12345_ugoira.gif"]);
+});
+
+test("unavailable or incomplete Pixiv Ugoira never silently downloads a single frame", async t => {
+  const { drop, downloads, messages } = await setup(t, {}, [], { pixiv: {
+    "12345": { body: { id: "12345" } },
+    "111/ugoira_meta": { body: { src: archive, frames: frames.slice(0, 1) } },
+    "222/ugoira_meta": { body: { src: "https://i.pximg.net.other.test/fake.zip", frames } }
+  } });
+  const poster = await drop({ mode: "image", pageUrl: art, targetKind: "direct-image", pixivId: "12345",
+    url: "https://i.pximg.net/img-master/12345_p0_square1200.jpg" });
+  assert.equal(poster.ok, false);
+  assert.match(poster.error, /Pixiv/);
+  for (const pixivId of ["111", "222", "333"]) {
+    const result = await drop({ mode: "image", pageUrl: art, targetKind: "canvas", pixivId });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /Pixiv/);
+  }
+  assert.equal(messages.length, 0);
+  assert.equal(downloads.length, 0);
+});
 
 test("half-hour check works with no open panel and only offers releases from the project", async t => {
   const browser = { release: { tag_name: "v0.5.10", html_url: "https://elsewhere.test/" } };

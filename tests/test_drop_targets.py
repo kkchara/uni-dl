@@ -186,6 +186,63 @@ def test_dock_hit_testing(tmp_path):
     fixture('<section id="noteContainer"><p id="note">Note</p></section><span id="footer">Footer</span>');
     check("note", "image"); check("footer", "image");
 
+    // A Pixiv canvas is often the Ugoira player. The background needs its
+    // artwork ID even when the displayed frame cannot be exported as a PNG.
+    const pixiv = seen.pixiv = {captures: 0};
+    function pixivDrop(id) {
+      const p = drop(id, "image");
+      pixiv[id] = p ? {kind: p.targetKind, id: p.pixivId, animated: !!p.pixivUgoira,
+        url: p.url, exported: !!p.dataUrl} : null;
+    }
+    function trackCapture(canvas) {
+      const original = canvas.toDataURL.bind(canvas);
+      canvas.toDataURL = (...args) => { pixiv.captures++; return original(...args); };
+    }
+    useSite("https://www.pixiv.net/artworks/111111111");
+    fixture('<main><figure><canvas id="artwork" width="480" height="320"></canvas></figure></main>' +
+      '<aside><canvas id="decoration" width="32" height="32"></canvas></aside>' +
+      '<button id="heart" aria-label="Like">Like</button><p id="blank">Other</p>');
+    trackCapture(document.getElementById("artwork"));
+    pixivDrop("artwork"); pixivDrop("decoration"); pixivDrop("heart"); pixivDrop("blank");
+    fixture('<main><figure style="position:relative;width:480px;height:320px">' +
+      '<canvas style="pointer-events:none" width="480" height="320"></canvas>' +
+      '<div class="cover" role="button" id="shielded"></div>' +
+      '<button id="pixivLike" aria-label="Like" style="position:absolute;bottom:0;right:0">Like</button></figure></main>');
+    trackCapture(document.querySelector("canvas"));
+    pixivDrop("shielded"); pixivDrop("pixivLike");
+    useSite("https://www.pixiv.net/en/artworks/222222222?lang=en");
+    fixture('<main><figure data-testid="ugoira-player">' +
+      '<canvas id="tainted" width="480" height="320"></canvas></figure></main>');
+    document.getElementById("tainted").toDataURL = () => {
+      pixiv.captures++;
+      throw new DOMException("tainted", "SecurityError");
+    };
+    pixivDrop("tainted");
+
+    const cdn = "https://i.pximg.net/";
+    const art = "img/2026/01/02/03/04/05/";
+    const preview = cdn + "img-master/" + art + "222222222_ugoira0_master1200.jpg";
+    fixture('<main><figure><img id="preview" data-src="' + preview + '"></figure></main>');
+    pixivDrop("preview");
+    fixture('<main><figure><a href="' + preview + '"><canvas id="linkedCanvas" width="480" height="320"></canvas>' +
+      '</a></figure><figure class="ugoira-player"><img id="blobPoster" data-src="blob:https://www.pixiv.net/frame"></figure></main>');
+    trackCapture(document.querySelector("canvas"));
+    pixivDrop("linkedCanvas"); pixivDrop("blobPoster");
+    useSite("https://www.pixiv.net/artworks/555555555");
+    const original = cdn + "img-original/" + art + "555555555_p1.png";
+    const card = cdn + "c/250x250_80_a2/img-master/" + art + "333333333_p0_square1200.jpg";
+    fixture('<main><figure><img data-src="' + original.replace("_p1", "_p0") + '">' +
+      '<img id="second" data-src="' + original + '"></figure></main>' +
+      '<aside><a href="/artworks/333333333"><img id="recommended" data-src="' + card + '">' +
+      '<span id="cardTitle">Recommended</span></a>' +
+      '<a href="/users/444444444"><img id="avatar" data-src="' + cdn + 'user-profile/' + art + '444444444.png"></a></aside>');
+    for (const id of ["second", "recommended", "cardTitle", "avatar"]) pixivDrop(id);
+
+    useSite("https://media.test/artworks/111111111");
+    fixture('<main><figure><canvas id="drawing" width="480" height="320"></canvas></figure></main>');
+    const drawing = drop("drawing", "image");
+    seen.drawing = [drawing?.targetKind, drawing?.pixivId, drawing?.dataUrl?.startsWith("data:image/png;")];
+
     useSite("https://media.test/");
     fixture('<video style="width:100vw;height:100vh" data-src="film.mp4"></video>');
     const zone = panel.querySelector(".cancel-zone");
@@ -259,6 +316,25 @@ def test_dock_hit_testing(tmp_path):
     assert hits["indexedGif"] == ["image", "gif-video", 2, "https://x.com/test/status/9878"]
     assert hits["douyin-audio"] == ["permalink", "https://www.douyin.com/video/123456789012345678"]
     assert hits["note-image"] == ["permalink", "https://www.xiaohongshu.com/explore/" + "a" * 24]
+    pixiv = hits["pixiv"]
+    assert pixiv["captures"] == 0
+    assert pixiv["artwork"] == pixiv["shielded"] == {
+        "kind": "canvas", "id": "111111111", "animated": False, "exported": False,
+    }
+    assert pixiv["tainted"] == {"kind": "canvas", "id": "222222222", "animated": True, "exported": False}
+    assert pixiv["preview"]["kind"] == "direct-image"
+    assert pixiv["preview"]["id"] == "222222222" and pixiv["preview"]["animated"]
+    assert pixiv["linkedCanvas"]["id"] == "222222222" and not pixiv["linkedCanvas"]["exported"]
+    assert pixiv["blobPoster"] == pixiv["tainted"]
+    assert pixiv["second"]["id"] == "555555555"
+    assert pixiv["second"]["kind"] == "direct-image" and not pixiv["second"]["animated"]
+    assert pixiv["second"]["url"].endswith("/555555555_p1.png")
+    assert pixiv["recommended"]["id"] == "333333333" and not pixiv["recommended"]["animated"]
+    assert pixiv["cardTitle"]["kind"] == "permalink"
+    assert pixiv["cardTitle"]["url"] == "https://www.pixiv.net/artworks/333333333"
+    assert not (pixiv["avatar"] or {}).get("id") and not (pixiv["decoration"] or {}).get("id")
+    assert pixiv["heart"] is None and pixiv["blank"] is None and pixiv["pixivLike"] is None
+    assert hits["drawing"] == ["canvas", None, True]
     assert hits["cancelZone"] == [True, "拖动到此处取消", True]
     assert hits["drawerRestored"]
     assert hits["canceled"] == [0, True, True]

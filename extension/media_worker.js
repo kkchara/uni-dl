@@ -1,6 +1,7 @@
 /* Media actions shared by the Chrome offscreen document and Firefox background page. */
 import { createGifEncoder } from "./gif_encoder.js";
 import { extractAudioFromMp4 } from "./mp4_audio.js";
+import { encodeUgoira } from "./ugoira.js";
 
 const MAX_BYTES = 260 * 1024 * 1024;
 const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
@@ -334,6 +335,14 @@ async function handleConvertToGif(msg, job) {
   }
 }
 
+async function handleConvertUgoira(msg, job) {
+  const { chunks } = await readMedia(msg.url, job);
+  if (chunks.length > 1) checkBudget(job.bytes); // Temporary copy while joining the ZIP.
+  const archive = joinChunks(chunks);
+  chunks.length = 0;
+  return encodeUgoira(archive, msg.frames, job.controller.signal, bytes => reserve(job, bytes));
+}
+
 async function handleCreateBlob(msg, job) {
   if (msg.text !== undefined) {
     return { blob: new Blob([msg.text], { type: msg.mime || "application/octet-stream" }) };
@@ -364,6 +373,7 @@ export async function runMediaAction(msg) {
       case "mergeHls": result = await handleMergeHls(msg, job); break;
       case "extractAudio": result = audioFromChunks((await readMedia(msg.url, job)).chunks); break;
       case "convertToGif": result = await handleConvertToGif(msg, job); break;
+      case "convertUgoira": result = await handleConvertUgoira(msg, job); break;
       case "createBlob": result = await handleCreateBlob(msg, job); break;
       default: throw new Error("Unknown media action: " + msg.action);
     }
