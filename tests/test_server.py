@@ -88,6 +88,11 @@ def test_server_auth_cors_and_queue(tmp_path: Path, monkeypatch):
         assert hdrs.get("Access-Control-Allow-Origin") == "chrome-extension://abcdef"
 
         auth = {"Authorization": "Bearer secret-test-token"}
+        # Chrome sends the extension Origin for POST but may omit it for GET.
+        client = {"X-UniDL-Client": "uni-dl-extension"}
+        for origin, wanted in [("", 401), ("https://example.org", 401), ("chrome-extension://abcdef", 200)]:
+            status, _, _ = _req(f"{base}/api/tasks", method="POST", headers={**client, "Origin": origin})
+            assert status == wanted
 
         # Probe route via local API
         status, _, data = _req(
@@ -121,6 +126,11 @@ def test_server_auth_cors_and_queue(tmp_path: Path, monkeypatch):
             time.sleep(0.05)
 
         assert len(tasks) == 2
+        status, _, one = _req(
+            f"{base}/api/tasks/{tasks[0]['id']}", method="POST",
+            headers={**client, "Origin": "chrome-extension://abcdef"},
+        )
+        assert status == 200 and one["task"]["id"] == tasks[0]["id"]
         assert all(item["status"] == "done" for item in tasks)
         assert all(item["title"] == "Demo Video" for item in tasks)
     finally:
@@ -163,6 +173,68 @@ def test_server_strict_token_when_extension_auto_auth_disabled(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         qm.shutdown(wait=False)
+
+
+def test_download_controls_and_refresh_keep_original_file_task(tmp_path, monkeypatch):
+    calls = []
+    started = threading.Event()
+
+    def execute(req, cancel, **kw):
+        calls.append(req)
+        started.set()
+        if len(calls) == 1:
+            cancel.wait(4)
+        return DownloadResult(len(calls) == 4, req.url, "direct", error="HTTP 403")
+
+    monkeypatch.setattr("uni_dl.router.execute", execute)
+    cfg = Config(download_dir=str(tmp_path), video_dir=str(tmp_path / "video"), port=0)
+    mgr = QueueManager(1, tmp_path / "history.json")
+    srv = create_server(cfg, mgr, config_path=None)
+    base = f"http://127.0.0.1:{srv.server_port}/api"
+    auth = {"Authorization": "Bearer " + cfg.token}
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert _req(base + "/health")[2]["task_controls"]
+        url = "https://example.test/installer.zip"
+        payload = {"media_hint": "file", "url": url + "?sig=expired!",
+                   "cookies": [{"value": "original-session"}], "referer": url, "user_agent": "old"}
+        for invalid in ("https://invalid.test/article", "https://x:y@example.test/a.zip"):
+            assert _req(base + "/download", "POST", auth, {**payload, "url": invalid})[0] == 400
+        st, _, data = _req(base + "/download", "POST", auth, payload)
+        assert st == 202 and started.wait(2)
+        task = data["tasks"][0]
+        assert task["media_hint"] == "file" and task["can_pause"] and task["engine_plan"] == ["direct"]
+        tid = task["id"]
+        endpoint = f"{base}/tasks/{tid}"
+        queued = _req(base + "/download", "POST", auth, {"url": "https://example.test/queued.mp4"})[2]
+        waiting = f"{base}/tasks/{queued['tasks'][0]['id']}"
+        assert _req(waiting + "/promote", "POST", auth)[0] == 200
+        assert _req(waiting + "/cancel", "POST", auth)[0] == 200
+        assert _req(endpoint + "/pause", "POST")[0] == 401
+        assert _req(endpoint + "/pause", "POST", auth)[0] == 200
+        mgr._pool.submit(lambda: None).result(3)
+        assert _req(endpoint, headers=auth)[2]["task"]["can_resume"]
+        srv.updating = True
+        assert _req(endpoint + "/resume", "POST", auth)[0] == 503
+        srv.updating = False
+        assert _req(endpoint + "/resume", "POST", auth)[0] == 200
+        mgr._pool.submit(lambda: None).result(3)
+        assert _req(endpoint, headers=auth)[2]["task"]["can_retry"]
+        assert _req(endpoint + "/retry", "POST", auth)[0] == 200
+        mgr._pool.submit(lambda: None).result(3)
+        for invalid in ("", "file:///tmp/a", url + ".exe", "https://other.test/installer.zip"):
+            assert _req(endpoint + "/refresh", "POST", auth, {"url": invalid})[0] == 400
+        st, _, data = _req(endpoint + "/refresh", "POST", auth, {"url": url + "?sig=new", "output_dir": "ignored"})
+        assert st == 200 and data["task"]["id"] == tid and "active_count" in data
+        mgr._pool.submit(lambda: None).result(3)
+        assert mgr.get(tid).status == "done" and _req(endpoint + "/retry", "POST", auth)[0] == 409
+        assert len(calls) == 4 and all(r.transfer_id == tid and r.output_dir == str(tmp_path) for r in calls)
+        assert calls[0].url == payload["url"] and calls[-1].url == url + "?sig=new"
+        assert not (calls[-1].cookies or calls[-1].user_agent or calls[-1].referer)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        mgr.shutdown(wait=True)
 
 
 def test_health_and_admission_during_silent_update(tmp_path, monkeypatch):

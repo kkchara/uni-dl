@@ -18,7 +18,7 @@ from uni_dl.config import Config
 def service(tmp_path, monkeypatch):
     cfg = Config(download_dir=str(tmp_path / "out"))
     srv = SimpleNamespace(
-        config=cfg, queue_mgr=SimpleNamespace(active_count=lambda: 0),
+        config=cfg, queue_mgr=SimpleNamespace(active_count=lambda: 0, has_paused=lambda: False),
         update_lock=threading.Lock(), updating=False, update_status={},
         shutdown=lambda: pytest.fail("unexpected shutdown"),
     )
@@ -74,6 +74,12 @@ def test_disabled_and_foreground_never_install(service, monkeypatch):
     assert not daemon._check_and_apply(service, stop, None, startup=True, deadline=0)
     assert service.update_status["latest_version"] == "1.1.0"
     assert not service.update_status["restart_pending"]
+
+
+def test_paused_downloads_defer_silent_restart(service):
+    service.queue_mgr.has_paused = lambda: True
+    assert not daemon._check_and_apply(service, threading.Event(), {}, startup=False, deadline=0)
+    assert service.update_status["restart_pending"] and not service.updating
 
 
 def test_waits_for_idle_and_keeps_gate_until_restart(service, monkeypatch):

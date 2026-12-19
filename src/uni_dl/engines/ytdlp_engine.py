@@ -49,6 +49,7 @@ def build_command(req: DownloadRequest, out_dir: Path) -> list[str]:
         "-m",
         "yt_dlp",
         "--newline",
+        "--progress",  # --print would otherwise suppress speed and ETA.
         "--no-warnings",
         "--no-playlist",
         "--windows-filenames",

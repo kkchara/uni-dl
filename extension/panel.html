@@ -175,9 +175,11 @@
         <div class="queue-title-wrap">
           <span class="section-label inline">下载队列</span>
           <span id="active-badge" class="count-pill hidden">0</span>
+          <span id="task-bulk"></span>
         </div>
         <button id="btn-clear-done" class="ghost-btn" type="button">清空已完成</button>
       </div>
+      <div id="task-feedback" role="status" class="feedback hidden"></div>
       <div id="task-list" class="task-list">
         <div class="empty-state">暂无下载任务</div>
       </div>
@@ -203,6 +205,16 @@
           </span>
           <span class="switch">
             <input id="input-cookies" type="checkbox" checked />
+            <span class="slider"></span>
+          </span>
+        </label>
+        <label class="switch-row">
+          <span class="switch-copy">
+            <span class="switch-title">普通文件接管（本机加速）</span>
+            <span class="switch-sub">默认关闭。本机服务在线时只接管左键点击的压缩包、安装包和文档等直链，右键另存和其他下载不受影响。</span>
+          </span>
+          <span class="switch">
+            <input id="input-capture-files" type="checkbox" />
             <span class="slider"></span>
           </span>
         </label>

@@ -37,6 +37,7 @@ const DEFAULT_SETTINGS = {
   token: "",
   modePref: "auto", // auto (local boost if online, else standalone) | standalone | local
   sendCookies: true,
+  captureFiles: false,
   silentBrowserDownload: true,
   theme: "auto",
   dockPinned: false,
@@ -59,7 +60,10 @@ const activeBlobUrls = new Map(); // downloadId -> blobUrl
 const activeDownloadIds = new Set(); // active chrome.downloads IDs
 const cancelingDownloadIds = new Set();
 const dnrCleanupByDownload = new Map(); // downloadId -> ruleId
-const taskOriginTabs = new Map(); // taskId -> tabId
+const taskOriginTabs = new Map(); // bounded, memory-only source information
+const browserSamples = new WeakMap();
+const browserRetries = new WeakMap(); // closures only, never persist credentials or frame lists
+let refreshTarget = null; // one explicit, time-limited rebind at a time
 const watchedLocalTaskIds = new Set(); // boost taskIds we want completion toasts for
 const notifiedTaskIds = new Set(); // dedupe completion toasts
 const activeRuleIds = new Set();
@@ -121,7 +125,7 @@ async function restoreRuntime() {
   await clearStaleHeaderRules();
   let interrupted = false;
   for (const task of standaloneTasks) {
-    if (task.status !== "running") continue;
+    if (!liveBrowserTask(task)) continue;
     if (task.downloadId == null) {
       Object.assign(task, { status: "failed", error: "扩展重启，媒体处理已中断，请重试" });
       interrupted = true;
@@ -133,7 +137,7 @@ async function restoreRuntime() {
   if (interrupted) saveStandaloneTasks();
   if (activeDownloadIds.size) {
     await reconcileActiveBrowserDownloads();
-    if (activeDownloadIds.size && d.silentBrowserDownload) suppressBrowserDownloadUi();
+    if (runningBrowserCount() && d.silentBrowserDownload) suppressBrowserDownloadUi();
     syncToolbarAnimation();
   }
   if (interrupted) scheduleOffscreenClose();
@@ -330,7 +334,7 @@ function suppressBrowserDownloadUi() {
 
 function restoreBrowserDownloadUi() {
   if (typeof chrome.downloads?.setUiOptions !== "function") return;
-  if (activeDownloadIds.size > 0) return;
+  if (runningBrowserCount() > 0) return;
   try {
     chrome.downloads.setUiOptions({ enabled: true })?.catch?.(() => {});
   } catch {
@@ -338,9 +342,9 @@ function restoreBrowserDownloadUi() {
   }
 }
 
-function rememberTaskOrigin(taskId, tabId) {
+function rememberTaskOrigin(taskId, tabId, origin = {}) {
   if (!taskId || !tabId) return;
-  taskOriginTabs.set(taskId, tabId);
+  taskOriginTabs.set(taskId, { tabId, ...origin });
   if (taskOriginTabs.size > 120) {
     const firstKey = taskOriginTabs.keys().next().value;
     taskOriginTabs.delete(firstKey);
@@ -354,8 +358,8 @@ function notifyTaskOutcome(task) {
     const firstKey = notifiedTaskIds.keys().next().value;
     notifiedTaskIds.delete(firstKey);
   }
-  const originTabId = taskOriginTabs.get(task.id) || lastActiveWebTabId;
-  taskOriginTabs.delete(task.id);
+  const originTabId = taskOriginTabs.get(task.id)?.tabId || lastActiveWebTabId;
+  if (task.status !== "failed") taskOriginTabs.delete(task.id);
   if (!originTabId) return;
   const payload = {
     type: "UNIDL_TASK_FINISHED",
@@ -367,7 +371,7 @@ function notifyTaskOutcome(task) {
       error: task.error || "",
       downloadId: task.downloadId || null,
       files: Array.isArray(task.files) ? task.files : [],
-      mode: task.mode || (task.audio_only ? "audio" : task.as_gif ? "image" : "video")
+      mode: task.mode || (task.media_hint === "file" ? "file" : task.audio_only ? "audio" : task.as_gif ? "image" : "video")
     }
   };
   chrome.tabs.sendMessage(originTabId, payload).catch?.(() => {});
@@ -405,6 +409,7 @@ async function getSettings() {
     token: (s.token || "").trim(),
     modePref: ["auto", "standalone", "local"].includes(s.modePref) ? s.modePref : "auto",
     sendCookies: s.sendCookies !== false,
+    captureFiles: s.captureFiles === true,
     silentBrowserDownload: s.silentBrowserDownload !== false,
     theme: s.theme || "auto",
     dockPinned: Boolean(s.dockPinned),
@@ -427,7 +432,7 @@ function getStandaloneSubdir(settings, mode) {
 function saveStandaloneTasks() {
   // Cap completed history without losing live tasks (and their cancel handles).
   let finished = 0;
-  standaloneTasks = standaloneTasks.filter((t) => t.status === "running" || ++finished <= MAX_LOCAL_TASKS);
+  standaloneTasks = standaloneTasks.filter((t) => liveBrowserTask(t) || ++finished <= MAX_LOCAL_TASKS);
   chrome.storage.local.set({ standaloneTasks }).catch(() => {});
 }
 
@@ -454,9 +459,13 @@ function recordStandaloneTask(task) {
 
 function updateStandaloneTask(id, patch) {
   const item = standaloneTasks.find((t) => t.id === id);
-  if (!item || item.status !== "running") return;
+  if (!item || !liveBrowserTask(item)) return;
   Object.assign(item, patch);
-  if (item.status !== "running") delete item.blobUrl;
+  if (!liveBrowserTask(item)) {
+    delete item.blobUrl;
+    browserSamples.delete(item);
+    if (item.status !== "failed") browserRetries.delete(item);
+  }
   saveStandaloneTasks();
 }
 
@@ -571,7 +580,7 @@ function renderDynamicIcon(kind, frameIdx = 0) {
 }
 
 function getTotalActiveDownloads() {
-  return inFlightStandaloneJobs + activeDownloadIds.size + localDaemonActiveCount;
+  return inFlightStandaloneJobs + runningBrowserCount() + localDaemonActiveCount;
 }
 
 function restoreStaticIcon() {
@@ -650,11 +659,57 @@ function syncToolbarAnimation(modeHint = "") {
   }
 }
 
+function liveBrowserTask(task) {
+  return task?.status === "running" || task?.status === "paused";
+}
+
+function runningBrowserCount() {
+  return standaloneTasks.filter(t => t.status === "running" && activeDownloadIds.has(t.downloadId)).length;
+}
+
+function browserTaskView(t) {
+  const native = t.downloadId != null && !t.blobUrl;
+  return {
+    ...t,
+    can_pause: native && t.status === "running" && !!chrome.downloads.pause,
+    can_resume: native && t.status === "paused" && !!chrome.downloads.resume,
+    can_retry: t.status === "failed" && browserRetries.has(t)
+  };
+}
+
+function setBrowserPaused(task, paused) {
+  if (!liveBrowserTask(task) || paused === (task.status === "paused")) return;
+  browserSamples.delete(task);
+  updateStandaloneTask(task.id, { status: paused ? "paused" : "running", message: paused ? "已暂停" : "正在下载…" });
+  syncToolbarAnimation("standalone");
+  if (paused) restoreBrowserDownloadUi();
+  else getSettings().then(s => { if (s.silentBrowserDownload && runningBrowserCount()) suppressBrowserDownloadUi(); });
+}
+
+function recordBrowserProgress(item) {
+  const task = standaloneTasks.find(t => t.downloadId === item.id && liveBrowserTask(t));
+  if (!task) return;
+  if (typeof item.paused === "boolean") setBrowserPaused(task, item.paused);
+  if (task.status !== "running" || !(item.bytesReceived >= 0)) return;
+  const now = Date.now(), bytes = item.bytesReceived, total = item.totalBytes;
+  const last = browserSamples.get(task);
+  if (last && now - last.at < 500) return;
+  browserSamples.set(task, { at: now, bytes });
+  const speed = last ? (bytes - last.bytes) * 1000 / (now - last.at) : 0;
+  const size = n => n < 1048576 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB";
+  task.progress = total > 0 ? Math.min(99.9, bytes * 100 / total) : null;
+  // Samples are for the visible queue only. No per-tick writes to extension storage.
+  task.message = size(bytes) + (total > 0 ? " / " + size(total) : "") +
+    (speed > 0 ? " · " + size(speed) + "/s" : "") +
+    (speed > 0 && total > bytes ? " · 剩 " + Math.ceil((total - bytes) / speed) + " 秒" : "");
+}
+
 async function checkBrowserDownload(id, removedIsFinal) {
   try {
     const [item] = await chrome.downloads.search({ id });
     if (!item && !removedIsFinal) return;
-    finishBrowserDownload(id, item?.state || "interrupted", item?.error || (!item ? "未找到浏览器下载记录" : ""));
+    if (item?.state === "in_progress") recordBrowserProgress(item);
+    else finishBrowserDownload(id, item?.state || "interrupted", item?.error || (!item ? "未找到浏览器下载记录" : ""));
   } catch {
     // Leave the task active and retry on the next poll.
   }
@@ -665,7 +720,12 @@ async function reconcileActiveBrowserDownloads() {
   const tracked = [...activeDownloadIds];
   try {
     const inProgress = await chrome.downloads.search({ state: "in_progress" });
-    const liveIds = new Set(inProgress.map((d) => d.id));
+    const liveIds = new Set();
+    for (const item of inProgress) {
+      if (!activeDownloadIds.has(item.id)) continue;
+      liveIds.add(item.id);
+      recordBrowserProgress(item);
+    }
     await Promise.all(tracked.filter((id) => !liveIds.has(id)).map((id) => checkBrowserDownload(id, true)));
   } catch {
     // Retry when the downloads API is available again.
@@ -686,9 +746,15 @@ function startLocalTaskWatcher() {
       const tasks = Array.isArray(td.tasks) ? td.tasks : [];
       for (const t of tasks) {
         if (!watchedLocalTaskIds.has(t.id)) continue;
+        if (t.can_refresh && await renewExpiredLink(settings, t)) {
+          td.active_count = (td.active_count || 0) + 1;
+          continue;
+        }
         if (t.status === "done" || t.status === "failed") {
           watchedLocalTaskIds.delete(t.id);
           notifyTaskOutcome({ ...t, source: "boost" });
+        } else if (t.status === "paused") {
+          watchedLocalTaskIds.delete(t.id);
         } else if (t.status === "canceled") {
           watchedLocalTaskIds.delete(t.id);
           taskOriginTabs.delete(t.id);
@@ -703,10 +769,8 @@ function startLocalTaskWatcher() {
         localWatchTimer = null;
         watchedLocalTaskIds.clear();
         syncToolbarAnimation();
-        if (prev > 0) {
-          const latest = tasks[0];
-          flashToolbarOutcome(!latest || latest.status !== "failed");
-        }
+        const latest = tasks.find(t => t.status === "done" || t.status === "failed");
+        if (prev > 0 && latest && !tasks.some(t => t.status === "paused")) flashToolbarOutcome(latest.status !== "failed");
       }
     } catch {
       clearInterval(localWatchTimer);
@@ -831,6 +895,8 @@ try {
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabStreams.delete(tabId);
   tabMeta.delete(tabId);
+  if (refreshTarget?.tabId === tabId) refreshTarget = null;
+  for (const [id, origin] of taskOriginTabs) if (origin.tabId === tabId) taskOriginTabs.delete(id);
   if (lastActiveWebTabId === tabId) lastActiveWebTabId = 0;
 });
 
@@ -877,8 +943,14 @@ function endpointPolicy(endpoint, token) {
 }
 
 function fetchDaemon(settings, path, { method = "GET", body, signal } = {}) {
-  const { error } = endpointPolicy(settings.endpoint, settings.token);
+  const { error, loopback } = endpointPolicy(settings.endpoint, settings.token);
   if (error) throw new Error(error);
+  // Chrome can omit the extension Origin from GET. New local servers also
+  // accept read-only POST for these queries and still verify the origin.
+  if (method === "GET" && loopback && !settings.token && daemonCache.taskControls &&
+      daemonCache.endpoint === settings.endpoint && /^\/api\/tasks(?:\/[a-f0-9]{12})?$/.test(path)) {
+    method = "POST";
+  }
   const headers = { "X-UniDL-Client": "uni-dl-extension" };
   if (body) headers["Content-Type"] = "application/json";
   if (settings.token && path !== "/api/health") headers.Authorization = `Bearer ${settings.token}`;
@@ -909,7 +981,8 @@ async function probeLocalDaemon(force = false, settings = null) {
       checked_at: update.checked_at, latest_version: update.latest_version,
       restart_pending: Boolean(update.restart_pending)
     } : null;
-    daemonCache = { ...base, online: true, autoAuth, needsToken, version: data.version || "", updateStatus };
+    daemonCache = { ...base, online: true, autoAuth, needsToken, version: data.version || "",
+      taskControls: data.task_controls === true, updateStatus };
   } catch {
     const { error } = endpointPolicy(settings.endpoint, settings.token);
     daemonCache = { ...base, online: false, autoAuth: false, needsToken: false, version: "", error };
@@ -968,11 +1041,11 @@ async function collectCookies(targetUrl, pageUrl) {
   return out;
 }
 
-async function sendToLocalDaemon(settings, payload) {
+async function sendToLocalDaemon(settings, payload, refreshId = "") {
   let cookies = [];
   if (settings.sendCookies && !payload.skipCookies && endpointPolicy(settings.endpoint, settings.token).loopback) {
     const primaryUrl = payload.url || (Array.isArray(payload.urls) ? payload.urls[0] : "");
-    cookies = await collectCookies(primaryUrl, payload.referer || "");
+    cookies = await collectCookies(primaryUrl, payload.media_hint === "file" ? "" : payload.referer || "");
   }
   const body = {
     ...payload,
@@ -981,7 +1054,8 @@ async function sendToLocalDaemon(settings, payload) {
   };
   delete body.skipCookies;
 
-  const resp = await fetchDaemon(settings, "/api/download", {
+  const path = refreshId ? "/api/tasks/" + encodeURIComponent(refreshId) + "/refresh" : "/api/download";
+  const resp = await fetchDaemon(settings, path, {
     method: "POST",
     body: JSON.stringify(body)
   });
@@ -991,6 +1065,10 @@ async function sendToLocalDaemon(settings, payload) {
     err.isHttpError = true;
     err.status = resp.status;
     throw err;
+  }
+  if (refreshId) {
+    if (!data.task?.id) throw new Error("更新链接失败，请查看任务列表");
+    return { ...data, count: 1, tasks: [data.task] };
   }
   return data;
 }
@@ -1167,7 +1245,7 @@ async function callOffscreen(payload) {
 async function cancelStandaloneTask(id) {
   await runtimeReady;
   const task = standaloneTasks.find((t) => t.id === id);
-  if (task?.status !== "running") throw new Error("任务已结束或不存在");
+  if (!liveBrowserTask(task)) throw new Error("任务已结束或不存在");
   if (task.downloadId != null) {
     cancelingDownloadIds.add(task.downloadId);
     try {
@@ -1198,7 +1276,7 @@ async function cancelStandaloneTask(id) {
 function finishBrowserDownload(id, state, error) {
   if (state !== "complete" && state !== "interrupted") return;
   if (!activeDownloadIds.delete(id)) return;
-  const task = standaloneTasks.find((t) => t.downloadId === id && t.status === "running");
+  const task = standaloneTasks.find((t) => t.downloadId === id && liveBrowserTask(t));
   const canceled = error === "USER_CANCELED" || cancelingDownloadIds.has(id);
   const status = state === "complete" ? "done" : canceled ? "canceled" : "failed";
   if (task) {
@@ -1224,8 +1302,15 @@ function finishBrowserDownload(id, state, error) {
 }
 
 chrome.downloads.onChanged.addListener((delta) => {
-  if (!delta.state) return;
-  runtimeReady.then(() => finishBrowserDownload(delta.id, delta.state.current, delta.error?.current));
+  if (!delta.state && !delta.paused) return;
+  runtimeReady.then(() => {
+    if (!activeDownloadIds.has(delta.id)) return;
+    if (delta.paused && (!delta.state || delta.state.current === "in_progress")) {
+      setBrowserPaused(standaloneTasks.find(t => t.downloadId === delta.id), delta.paused.current);
+      return;
+    }
+    finishBrowserDownload(delta.id, delta.state.current, delta.error?.current);
+  });
 });
 
 async function triggerBrowserDownload({ url, filename, referer, userAgent, blobUrl, taskId, mode = "video", tabId = 0 }) {
@@ -1317,8 +1402,16 @@ async function readLivePageState(tabId, platform) {
 // Standalone Execution Pipeline
 // ---------------------------------------------------------------------------
 
-async function withStandaloneTask(info, start) {
-  const task = recordStandaloneTask(info);
+async function withStandaloneTask(info, start, existing = null) {
+  const task = existing || recordStandaloneTask(info);
+  if (existing) {
+    Object.assign(task, { status: "running", message: info.message, error: "", progress: null, downloadId: null });
+    notifiedTaskIds.delete(task.id);
+    saveStandaloneTasks();
+  }
+  if (info.engine !== "standalone-dom" && info.engine !== "standalone-svg" && isHttpUrl(info.url)) {
+    browserRetries.set(task, () => withStandaloneTask(info, start, task));
+  }
   try {
     return await start(task.id);
   } catch (err) {
@@ -1600,19 +1693,101 @@ async function saveDomDataToLocalDaemon(payload, settings) {
   return data;
 }
 
-function trackSubmittedLocalTasks(tasks, tabId) {
+function trackSubmittedLocalTasks(tasks, tabId, origin) {
   if (!Array.isArray(tasks)) return;
   for (const t of tasks) {
     if (!t?.id) continue;
+    notifiedTaskIds.delete(t.id);
     watchedLocalTaskIds.add(t.id);
-    if (tabId) rememberTaskOrigin(t.id, tabId);
+    if (tabId) rememberTaskOrigin(t.id, tabId, origin);
   }
+}
+
+function resourceKey(value) {
+  try {
+    const u = new URL(value);
+    if (/^https?:$/.test(u.protocol) && !u.username && !u.password) return u.origin + u.pathname;
+  } catch { /* Not a network resource. */ }
+  return "";
+}
+
+// A new signed URL may already be present on the still-open original page.
+// Never reload a tab, pick another stream, or repeatedly retry a permissions error.
+async function renewExpiredLink(settings, task) {
+  const origin = taskOriginTabs.get(task.id);
+  if (!origin?.page || origin.refreshed || origin.endpoint !== settings.endpoint ||
+      !/\b(?:401|403|410)\b/.test(task.error || "") || !endpointPolicy(settings.endpoint, settings.token).loopback) return false;
+  origin.refreshed = true;
+  try {
+    const [{ result: url }] = await chrome.scripting.executeScript({
+      target: { tabId: origin.tabId },
+      args: [origin.page, resourceKey(origin.url), task.media_hint === "file"],
+      func: (page, key, file) => {
+        if (location.href !== page || !key) return "";
+        const links = new Set();
+        for (const el of document.querySelectorAll(file ? "a[href]" : "video, audio, source")) {
+          const value = el.currentSrc || el.src || el.href;
+          if (!value) continue;
+          const u = new URL(value, document.baseURI);
+          if (u.origin + u.pathname === key) links.add(u.href);
+        }
+        return links.size === 1 ? [...links][0] : "";
+      }
+    });
+    if (!url || url === origin.url || resourceKey(url) !== resourceKey(origin.url)) return false;
+    await sendToLocalDaemon(settings, { url, media_hint: task.media_hint, referer: origin.referer }, task.id);
+    origin.url = url;
+    return true;
+  } catch { return false; }
+}
+
+function pendingRefresh(tabId, settings, file) {
+  if (refreshTarget?.expires < Date.now()) refreshTarget = null;
+  return refreshTarget?.tabId === tabId && refreshTarget.endpoint === settings.endpoint &&
+    refreshTarget.file === file ? refreshTarget : null;
+}
+
+async function sendDirectOrRefresh(settings, payload, tabId, page) {
+  const pending = pendingRefresh(tabId, settings, payload.media_hint === "file");
+  if (pending && (pending.key !== resourceKey(payload.url) || (pending.page && page !== pending.page))) {
+    throw new Error("请在原页面选择同一资源，或先取消换链");
+  }
+  if (pending) refreshTarget = null;
+  const res = await sendToLocalDaemon(settings, payload, pending?.id);
+  trackSubmittedLocalTasks(res.tasks, tabId, {
+    page, url: payload.url, referer: payload.referer, endpoint: settings.endpoint, refreshed: !!pending
+  });
+  return res;
+}
+
+async function captureFile(msg, sender) {
+  const settings = await getSettings();
+  const page = sender.tab?.url;
+  if (!settings.captureFiles || settings.modePref === "standalone" || !sender.tab?.id || sender.tab.incognito ||
+      sender.frameId > 0 || !resourceKey(page) || !resourceKey(msg.url) ||
+      !endpointPolicy(settings.endpoint, settings.token).loopback) return { ok: false };
+  const health = await probeLocalDaemon(false, settings);
+  if (!health.online || health.needsToken || !health.taskControls) return { ok: false };
+  const res = await sendDirectOrRefresh(settings, {
+    url: msg.url, engine: "direct", category: "file", media_hint: "file",
+    referer: msg.noReferrer ? "" : new URL(page).origin + "/"
+  }, sender.tab.id, page);
+  if (!res.count) return { ok: false };
+  localDaemonActiveCount = Math.max(localDaemonActiveCount, res.count);
+  syncToolbarAnimation("boost");
+  startLocalTaskWatcher();
+  return { ok: true };
 }
 
 async function handleDropAction(payload, tabId) {
   const settings = await getSettings();
   const mode = payload.mode || "video"; // video | audio | image
   const localReady = await canUseLocalBoost(settings, true);
+
+  const pending = pendingRefresh(tabId, settings, false);
+  if (pending && (!localReady || mode !== "video" || payload.targetKind !== "media-url")) {
+    throw new Error("正在换链，请连接本机服务并重新拖动到同一视频，或先取消换链");
+  }
 
   if (mode === "image") payload = await resolvePixivImage(payload, fetchTextWithHeaders);
 
@@ -1694,7 +1869,7 @@ async function handleDropAction(payload, tabId) {
       else if (payload.targetKind === "gif-video" && payload.isSingleDirect) mediaHint = "video";
       else if (payload.targetKind === "media-url") mediaHint = mode === "audio" ? "audio" : "video";
       try {
-        const res = await sendToLocalDaemon(settings, {
+        const res = await sendDirectOrRefresh(settings, {
           url: targetUrl,
           engine: mediaHint === "ugoira" ? "gallery" : payload.streamKind === "hls" ? "ytdlp" : "auto",
           referer: payload.pageUrl || targetUrl,
@@ -1704,8 +1879,7 @@ async function handleDropAction(payload, tabId) {
           quality: payload.quality,
           audio_only: mode === "audio",
           as_gif: asGif
-        });
-        trackSubmittedLocalTasks(res.tasks, tabId);
+        }, tabId, payload.pageUrl);
         localDaemonActiveCount = Math.max(localDaemonActiveCount, res.count || 1);
         syncToolbarAnimation("boost");
         startLocalTaskWatcher();
@@ -1728,7 +1902,7 @@ async function handleDropAction(payload, tabId) {
           detail: `路由 ${plan}`
         };
       } catch (localErr) {
-        if (settings.modePref === "local" || !isDaemonUnreachableError(localErr)) throw localErr;
+        if (pending || settings.modePref === "local" || !isDaemonUnreachableError(localErr)) throw localErr;
         daemonCache.online = false;
       }
     }
@@ -1789,6 +1963,80 @@ async function handleBatchAction(payload, tabId) {
     count: okCount,
     detail: errors.length ? `成功 ${okCount} 个，${errors.length} 条需本地加速` : `独立模式已开始下载 ${okCount} 个文件`
   };
+}
+
+async function controlTask(settings, { id, source, action }, tabId) {
+  if (source === "standalone") {
+    const task = standaloneTasks.find(t => t.id === id);
+    if (!task || !browserTaskView(task)["can_" + action]) throw new Error("任务状态已变化，请刷新后重试");
+    if (action === "retry") {
+      const result = await browserRetries.get(task)();
+      if (tabId && liveBrowserTask(task)) rememberTaskOrigin(id, tabId);
+      return result;
+    }
+    await chrome.downloads[action](task.downloadId);
+    setBrowserPaused(task, action === "pause");
+    return { ok: true };
+  }
+
+  if (source !== "boost" || settings.modePref === "standalone" || !id) throw new Error("本机任务不可用");
+  const path = "/api/tasks/" + encodeURIComponent(id);
+  const origin = taskOriginTabs.get(id);
+  if (action === "refresh") {
+    if (refreshTarget?.id === id && refreshTarget.expires > Date.now()) {
+      refreshTarget = null;
+      return { ok: true, detail: "已取消换链" };
+    }
+    const response = await fetchDaemon(settings, path);
+    const { task } = await response.json();
+    const key = resourceKey(task?.url);
+    if (!response.ok || !task?.can_refresh || !key) throw new Error("该任务暂时无法更新链接");
+    const targetTab = origin?.tabId || tabId;
+    if (!targetTab) throw new Error("请在原网页打开悬浮工具条，展开任务后点「换链接」");
+    const file = task.media_hint === "file";
+    if (file && !settings.captureFiles) throw new Error("请先在高级设置开启文件接管");
+    refreshTarget = { id, key, file, tabId: targetTab, page: origin?.page,
+      endpoint: settings.endpoint, expires: Date.now() + 30000 };
+    return { ok: true, detail: "请在 30 秒内回到原页面，" + (file ? "点击同一文件的新链接" : "把「视频」重新拖到同一媒体上") };
+  }
+  const resp = await fetchDaemon(settings, path + "/" + action, { method: "POST" });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.ok) throw new Error(data.error || "任务状态已变化，请刷新后重试");
+  if (refreshTarget?.id === id) refreshTarget = null;
+  if (action === "resume" || action === "retry") {
+    trackSubmittedLocalTasks([data.task], origin?.tabId || tabId, origin);
+    startLocalTaskWatcher();
+  }
+  localDaemonActiveCount = data.active_count || 0;
+  syncToolbarAnimation("boost");
+  return { ok: true };
+}
+
+async function handleTaskAction(msg, sender) {
+  const settings = await getSettings();
+  const tabId = isHttpUrl(sender.tab?.url) ? sender.tab.id : 0;
+  if (["pause", "resume", "retry", "refresh", "promote"].includes(msg.action)) {
+    return controlTask(settings, msg, tabId);
+  }
+  if (!["pause-all", "resume-all"].includes(msg.action)) throw new Error("未知任务操作");
+  const action = msg.action.split("-")[0];
+  const tasks = standaloneTasks.map(browserTaskView);
+  if (settings.modePref !== "standalone" && await canUseLocalBoost(settings)) {
+    const r = await fetchDaemon(settings, "/api/tasks");
+    if (!r.ok) throw new Error("无法读取本机任务列表");
+    const { tasks: rows } = await r.json();
+    for (const t of rows) tasks.push({ ...t, source: "boost" });
+  }
+  // Queue order is significant. Stop queued jobs before releasing a running slot.
+  let ok = 0, failed = 0;
+  tasks.sort((a, b) => Number(b.status === "queued") - Number(a.status === "queued"));
+  for (const { id, source, ...task } of tasks) {
+    if (!task["can_" + action]) continue;
+    try { await controlTask(settings, { id, source, action }, tabId); ok++; }
+    catch { failed++; }
+  }
+  if (!ok) throw new Error("没有可操作的任务，请刷新任务列表");
+  return { ok: true, detail: "已处理 " + ok + " 个任务" + (failed ? "，未处理 " + failed + " 个" : "") };
 }
 
 // ---------------------------------------------------------------------------
@@ -1926,10 +2174,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       const extActive = standaloneTasks.filter((t) => t.status === "running").length;
-      const active = (t) => Number(t.status === "running" || t.status === "queued");
-      const mergedTasks = [...standaloneTasks, ...localTasks]
-        .sort((a, b) => active(b) - active(a) || (b.created_at || 0) - (a.created_at || 0))
-        .slice(0, Math.max(25, activeCount + extActive));
+      const rank = t => ({ running: 3, pausing: 3, queued: 2, paused: 1 })[t.status] || 0;
+      if (refreshTarget?.expires < Date.now()) refreshTarget = null;
+      for (const t of localTasks) {
+        if (t.can_refresh && refreshTarget?.id === t.id && refreshTarget.endpoint === settings.endpoint) {
+          t.refresh_pending = true;
+        }
+      }
+      const mergedTasks = [...standaloneTasks.map(browserTaskView), ...localTasks];
+      const live = mergedTasks.filter(rank).length;
+      mergedTasks.sort((a, b) => rank(b) - rank(a) ||
+        (a.status === "queued" ? 0 : (b.created_at || 0) - (a.created_at || 0)));
 
       const senderIsWeb = Boolean(sender.tab?.url && /^https?:\/\//i.test(sender.tab.url));
       const streamTabId = senderIsWeb ? tabId : (tabId && tabStreams.has(tabId) ? tabId : lastActiveWebTabId);
@@ -1969,9 +2224,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sniffedCount: sniffedStreams.length,
         sniffedStreams,
         activeCount: activeCount + extActive,
-        tasks: mergedTasks.map(({ blobUrl, ...task }) => task)
+        tasks: mergedTasks.slice(0, Math.max(25, live)).map(({ blobUrl, ...task }) => task)
       });
     })().catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "UNIDL_TASK_ACTION") {
+    handleTaskAction(msg, sender).then(sendResponse).catch(err => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "UNIDL_FILE_CLICK") {
+    captureFile(msg, sender).then(sendResponse).catch(() => sendResponse({ ok: false }));
     return true;
   }
 
@@ -2105,7 +2370,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "UNIDL_CLEAR_TASKS") {
     (async () => {
       const settings = await getSettings();
-      standaloneTasks = standaloneTasks.filter((t) => t.status === "running");
+      standaloneTasks = standaloneTasks.filter(liveBrowserTask);
       saveStandaloneTasks();
       const daemon = await probeLocalDaemon(false, settings);
       if (settings.modePref !== "standalone" && daemon.online && !daemon.needsToken) {

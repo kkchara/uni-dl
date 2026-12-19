@@ -343,7 +343,7 @@ textarea { resize: vertical; min-height: 76px; }
 .sniff-actions { display: flex; gap: 5px; flex-shrink: 0; }
 
 .queue-section { display: flex; flex-direction: column; gap: 8px; }
-.queue-head { display: flex; align-items: center; justify-content: space-between; padding: 0 2px; }
+.queue-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 0 2px; }
 .queue-title-wrap { display: inline-flex; align-items: center; gap: 6px; }
 .count-pill {
   font-size: 11px;
@@ -387,20 +387,14 @@ textarea { resize: vertical; min-height: 76px; }
   flex-shrink: 0;
 }
 .task-badge.running, .task-badge.queued { background: var(--accent-soft); color: var(--accent); }
+.task-badge.pausing, .task-badge.paused { background: var(--warn-soft); color: var(--warn); }
 .task-badge.done { background: var(--ok-soft); color: var(--ok); }
 .task-badge.failed { background: var(--err-soft); color: var(--err); }
 .task-badge.canceled { background: var(--surface-subtle); color: var(--ink-muted); }
 
-.task-cancel {
-  width: 22px;
-  height: 22px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--ink-muted);
-  cursor: pointer;
-}
-.task-cancel:hover { background: var(--err-soft); color: var(--err); }
+.task-action { flex-shrink: 0; color: var(--accent); }
+.task-action:hover { background: var(--accent-soft); color: var(--accent-hover); }
+.task-action:disabled { opacity: .55; cursor: wait; }
 
 .task-sub {
   margin-top: 4px;

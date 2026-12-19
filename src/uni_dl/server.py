@@ -18,11 +18,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from . import APP_NAME, __version__, router
 from .config import CONFIG_FILE, Config, update_config
 from .engines.base import NO_WINDOW_FLAGS, DownloadRequest, sanitize_filename, write_unique_bytes
+from .engines.direct_engine import FILE_EXTS
 from .queue_mgr import QueueManager
 from .router import VALID_ENGINES
 from .urls import extract_urls
@@ -246,6 +247,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "app": APP_NAME,
                     "version": __version__,
+                    "task_controls": True,
                     "auth_required": bool(self.server.config.token),
                     "extension_auto_auth": self._extension_auto_auth(),
                     "auto_update_on_start": bool(self.server.config.auto_update_on_start),
@@ -306,10 +308,15 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path.rstrip("/")
+        # Extension GETs may omit Origin. Read-only POST uses the exact same
+        # authentication and response as GET, without trusting a bare client header.
+        if re.fullmatch(r"/api/tasks(?:/[a-f0-9]{12})?", path):
+            return self.do_GET()
         if not self._check_auth():
             return
 
-        if path in ("/api/download", "/api/save-data"):
+        control = re.fullmatch(r"/api/tasks/([a-f0-9]{12})/(pause|resume|retry|refresh|promote)", path)
+        if path in ("/api/download", "/api/save-data") or control:
             body = self._read_json_body()
             if body is None:
                 return
@@ -319,7 +326,9 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                                     {"ok": False, "error": "本机服务正在更新，请稍后重试"})
                     return
                 try:
-                    if path == "/api/download":
+                    if control:
+                        self._handle_task_control(*control.groups(), body)
+                    elif path == "/api/download":
                         self._handle_download(body)
                     else:
                         self._handle_save_data(body)
@@ -539,6 +548,26 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         )
         self._send_json(HTTPStatus.OK, {"ok": True, "path": str(dest), "filename": dest.name, "task": rec.to_dict()})
 
+    def _handle_task_control(self, tid: str, action: str, body: dict[str, Any]) -> None:
+        qm = self.server.queue_mgr
+        rec = qm.get(tid)
+        if rec is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "找不到下载任务"})
+            return
+        if action == "refresh":
+            ok = qm.refresh(
+                tid, str(body.get("url") or "").strip(), referer=str(body.get("referer") or ""),
+                user_agent=str(body.get("user_agent") or ""),
+                cookies=body.get("cookies") if isinstance(body.get("cookies"), list) else [],
+                proxy=self.server.config.effective_proxy(),
+            )
+        else:
+            ok = {"pause": qm.pause, "resume": qm.resume, "retry": qm.retry, "promote": qm.promote}[action](tid)
+        if not ok:
+            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "当前状态无法执行该操作"})
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "task": rec.to_dict(), "active_count": qm.active_count()})
+
     def _handle_download(self, body: dict[str, Any]) -> None:
         cfg = self.server.config
         raw_urls: list[str] = []
@@ -570,6 +599,16 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         title_hint = str(body.get("title_hint") or "").strip()
         media_hint = str(body.get("media_hint") or "").strip().lower()
         category = str(body.get("category") or "").strip().lower()
+        if media_hint == "file":
+            # Browser takeover supplies exactly one file URL, never share text.
+            file_url = str(body.get("url") or "").strip()
+            parsed = urlparse(file_url)
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname or "@" in parsed.netloc
+                    or any(ch.isspace() for ch in file_url) or audio_only or as_gif
+                    or parsed.params or Path(unquote(parsed.path)).suffix.lower() not in FILE_EXTS):
+                raise ValueError("不支持的文件接管链接")
+            urls = [file_url]
+            engine, category = "direct", "file"
         if not category:
             if audio_only or media_hint == "audio":
                 category = "audio"
@@ -619,4 +658,6 @@ def create_server(
 ) -> UniDLHTTPServer:
     config.ensure_dirs()
     qm = queue_mgr or QueueManager(max_workers=config.jobs)
-    return UniDLHTTPServer((config.host, config.port), config, qm, config_path=config_path)
+    server = UniDLHTTPServer((config.host, config.port), config, qm, config_path=config_path)
+    qm.recover(config.effective_proxy())
+    return server

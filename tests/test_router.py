@@ -13,6 +13,9 @@ def test_direct_media_routing():
     assert plan_route(_req("https://cdn.example.com/anim.gif")) == ["direct"]
     assert plan_route(_req("https://cdn.example.com/photo.webp")) == ["direct"]
     assert plan_route(_req("https://cdn.example.com/blob-no-ext", media_hint="image")) == ["direct"]
+    assert plan_route(_req("https://cdn.example.com/file.zip", media_hint="file")) == ["direct"]
+    assert plan_route(_req("https://cdn.example.com/image.ISO?token=test")) == ["direct"]
+    assert plan_route(_req("https://example.org/watch?name=demo.zip")) != ["direct"]
 
 
 def test_stream_manifests_route_to_ytdlp():

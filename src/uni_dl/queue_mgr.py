@@ -4,21 +4,40 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import router
 from .config import HISTORY_FILE, write_json_atomic
+from .engines import direct_engine
 from .engines.base import DownloadRequest, DownloadResult
 
 _HISTORY_LIMIT = 200
-_ACTIVE = ("queued", "running")
+_ACTIVE = ("queued", "running", "pausing", "paused")
 _log = logging.getLogger(__name__)
+
+
+class _Stop(threading.Event):
+    paused = False
+
+
+def _resource(url: str) -> str:
+    """Public identity for matching a new signed URL. Never persist its credentials."""
+    try:
+        u = urlsplit(url)
+        if u.scheme in ("http", "https") and u.hostname and "@" not in u.netloc:
+            return u._replace(query="", fragment="").geturl()
+    except ValueError:
+        pass
+    return ""
 
 
 @dataclass
@@ -28,7 +47,7 @@ class TaskRecord:
     output_dir: str
     engine_plan: list[str]
     engine_used: str = ""
-    status: str = "queued"  # queued | running | done | failed | canceled
+    status: str = "queued"  # queued | running | pausing | paused | done | failed | canceled
     progress: float | None = None
     message: str = "Queued"
     title: str = ""
@@ -37,11 +56,28 @@ class TaskRecord:
     audio_only: bool = False
     as_gif: bool = False
     quality: str = "best"
+    media_hint: str = ""
+    can_retry: bool = False
+    resumable: bool | None = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
+    @property
+    def direct(self) -> bool:
+        return self.engine_plan == ["direct"] and not self.audio_only and not self.as_gif
+
+    @property
+    def can_pause(self) -> bool:
+        return self.status == "queued" or (self.status == "running" and self.direct and self.resumable is not False)
+
+    def direct_request(self) -> DownloadRequest:
+        return DownloadRequest(self.url, self.output_dir, engine="direct", quality=self.quality,
+                               media_hint=self.media_hint, title_hint=self.title, transfer_id=self.id)
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return dict(asdict(self), can_pause=self.can_pause, can_resume=self.status == "paused",
+                    can_promote=self.status == "queued",
+                    can_refresh=self.direct and self.status == "failed" and bool(_resource(self.url)))
 
 
 class QueueManager:
@@ -55,7 +91,10 @@ class QueueManager:
         self._closed = False
         self._tasks: dict[str, TaskRecord] = {}
         self._order: list[str] = []
-        self._cancels: dict[str, threading.Event] = {}
+        self._cancels: dict[str, _Stop] = {}
+        self._pending: deque[str] = deque()
+        self._requests: dict[str, DownloadRequest] = {}  # Never serialize requests or cookies.
+        self._interrupted: set[str] = set()
         self._history_path = history_path
         self._load_history()
 
@@ -67,18 +106,84 @@ class QueueManager:
             if not isinstance(raw, list):
                 return
             known = {f.name for f in TaskRecord.__dataclass_fields__.values()}
-            for item in raw[-_HISTORY_LIMIT:]:
-                if not isinstance(item, dict) or not item.get("id"):
+            for item in raw:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                    continue
+                if not re.fullmatch(r"[0-9a-f]{12}", item["id"]) or item["id"] in self._tasks:
                     continue
                 filtered = {k: v for k, v in item.items() if k in known}
                 rec = TaskRecord(**filtered)
-                if rec.status in _ACTIVE:
+                rec.can_retry = False
+                if rec.direct and (rec.status in _ACTIVE or rec.status == "failed"):
+                    if item.get("restorable") and rec.url and _resource(rec.url) == rec.url:
+                        self._requests[rec.id] = rec.direct_request()
+                        if rec.status in ("running", "queued"):
+                            self._interrupted.add(rec.id)
+                        if rec.status == "failed":
+                            rec.can_retry = True
+                        else:
+                            rec.status, rec.message = "paused", "已暂停"
+                    else:
+                        rec.status, rec.error = "failed", "请重新拖动原文件以刷新下载地址"
+                        rec.message = "需要新链接"
+                elif rec.status in _ACTIVE:
                     rec.status = "canceled"
                     rec.message = "Interrupted by previous exit"
                 self._tasks[rec.id] = rec
                 self._order.append(rec.id)
         except (OSError, ValueError, TypeError):
             pass
+
+    def recover(self, proxy: str = "") -> None:
+        """Only start network jobs once this process owns the listening socket."""
+        for tid, req in list(self._requests.items()):
+            req.proxy = proxy
+            rec = self._tasks[tid]
+            if rec.status == "paused" and self._paused(rec) and tid in self._interrupted:
+                self.resume(tid)
+        self._interrupted.clear()
+
+    @staticmethod
+    def _paused(rec: TaskRecord) -> bool:
+        check = direct_engine.transfer_progress(rec.output_dir, rec.id) if rec.direct else None
+        rec.status, rec.message = "paused", "已暂停"
+        if check:
+            done, total = check
+            rec.progress = round(100 * done / total, 1)
+        elif rec.direct:
+            rec.progress, rec.message = 0, "已暂停，继续时从头下载"
+        return bool(check)
+
+    def _snapshot(self, rec: TaskRecord) -> dict[str, Any]:
+        row = asdict(rec)
+        req = self._requests.get(rec.id)
+        if rec.id in self._interrupted:
+            row["status"] = "running"
+        row["url"] = _resource(rec.url)
+        if req:
+            private = req.url != row["url"] or req.cookies or req.cookies_file or req.cookies_browser
+            if rec.direct:
+                row["restorable"] = bool(row["url"] and not private)
+            if private or req.proxy:
+                row["message"], row["error"] = "", ""
+        # Download errors and progress can include temporary links and proxy credentials.
+        for field_name in ("error", "message", "title"):
+            if "://" in row[field_name]:
+                row[field_name] = ""
+        return row
+
+    def _forget(self, tid: str) -> None:
+        rec = self._tasks.pop(tid)
+        self._requests.pop(tid, None)
+        if rec.direct and rec.status == "failed":
+            self._discard(rec.output_dir, tid)
+
+    @staticmethod
+    def _discard(folder: str, tid: str) -> None:
+        try:
+            direct_engine.discard_transfer(folder, tid)
+        except OSError:
+            _log.warning("Could not remove checkpoint for task %s", tid)
 
     def _save_history(self) -> None:
         # Serialize from snapshot to publish, but let downloads report progress during disk I/O.
@@ -90,14 +195,29 @@ class QueueManager:
                     if stale:
                         self._order = [tid for tid in self._order if tid not in stale]
                         for tid in stale:
-                            self._tasks.pop(tid, None)
+                            self._forget(tid)
                 if not self._history_path:
                     return
-                rows = [self._tasks[tid].to_dict() for tid in self._order[-_HISTORY_LIMIT:]]
+                rows = [self._snapshot(self._tasks[tid]) for tid in self._order]
             try:
                 write_json_atomic(self._history_path, rows)
             except OSError:
                 _log.warning("Failed to save download history", exc_info=True)
+
+    def _enqueue(self, rec: TaskRecord, req: DownloadRequest) -> None:
+        if self._closed:
+            raise RuntimeError("Download queue is shutting down")
+        ev = _Stop()
+        # Pick the job when a slot opens, so a queued job can be moved forward.
+        self._pool.submit(self._run_task)
+        self._pending.append(rec.id)
+        self._cancels[rec.id] = ev
+        self._requests[rec.id] = req
+        self._interrupted.discard(rec.id)
+        rec.status, rec.message = "queued", "Queued"
+        rec.resumable = None
+        rec.can_retry, rec.error = False, ""
+        rec.updated_at = time.time()
 
     def submit(self, req: DownloadRequest) -> TaskRecord:
         plan = router.plan_route(req)
@@ -111,15 +231,14 @@ class QueueManager:
             audio_only=req.audio_only,
             as_gif=req.as_gif,
             quality=req.quality,
+            media_hint=req.media_hint,
         )
-        cancel_ev = threading.Event()
         with self._lock:
-            if self._closed:
-                raise RuntimeError("Download queue is shutting down")
-            self._pool.submit(self._run_task, tid, req, cancel_ev)
+            self._enqueue(rec, replace(req, transfer_id=tid if rec.direct else ""))
             self._tasks[tid] = rec
             self._order.append(tid)
-            self._cancels[tid] = cancel_ev
+        if rec.direct:
+            self._save_history()
         return rec
 
     def record_instant_file(
@@ -156,11 +275,12 @@ class QueueManager:
         self._save_history()
         return rec
 
-    def _run_task(self, tid: str, req: DownloadRequest, cancel_ev: threading.Event) -> None:
+    def _run_task(self) -> None:
         with self._lock:
-            rec = self._tasks.get(tid)
-            if rec is None or cancel_ev.is_set():
+            if not self._pending:
                 return
+            tid = self._pending.popleft()
+            rec, req, cancel_ev = self._tasks[tid], self._requests[tid], self._cancels[tid]
             rec.status = "running"
             rec.message = f"Starting ({' -> '.join(rec.engine_plan)})"
             rec.updated_at = time.time()
@@ -168,13 +288,19 @@ class QueueManager:
         def _on_progress(pct: float | None, msg: str) -> None:
             with self._lock:
                 r = self._tasks.get(tid)
-                if r and r.status == "running":
+                if r and r.status == "running" and self._cancels.get(tid) is cancel_ev:
                     if pct is not None:
                         r.progress = round(pct, 1)
                     if msg:
                         r.message = msg[:160]
                     r.updated_at = time.time()
 
+        def _resumable(value: bool) -> None:
+            with self._lock:
+                if self._cancels.get(tid) is cancel_ev:
+                    rec.resumable = value
+
+        _on_progress.set_resumable = _resumable
         try:
             res = router.execute(req, on_progress=_on_progress, cancel=cancel_ev)
         except Exception as exc:
@@ -183,25 +309,30 @@ class QueueManager:
                 ok=False, url=req.url, engine=rec.engine_plan[0], error=str(exc) or type(exc).__name__,
             )
         with self._lock:
-            self._cancels.pop(tid, None)
             r = self._tasks.get(tid)
-            if r:
-                r.engine_used = res.engine
-                r.updated_at = time.time()
-                if cancel_ev.is_set():
-                    r.status = "canceled"
-                    r.message = "Cancelled"
-                elif res.ok:
-                    r.status = "done"
-                    r.progress = 100.0
-                    r.files = res.files
-                    r.title = res.title or r.title
-                    r.message = res.message or "Done"
-                    r.error = ""
-                else:
-                    r.status = "failed"
-                    r.error = res.error
-                    r.message = "Failed"
+            if not r or self._cancels.get(tid) is not cancel_ev:
+                if req.transfer_id and not cancel_ev.paused:
+                    self._discard(req.output_dir, tid)
+                return
+            self._cancels.pop(tid)
+            r.engine_used = res.engine
+            r.updated_at = time.time()
+            if res.ok:
+                # A pause may arrive after publication. Never queue a second copy.
+                r.status = "done"
+                r.progress = 100.0
+                r.files = res.files
+                r.title = res.title or r.title
+                r.message = res.message or "Done"
+                r.error = ""
+                self._requests.pop(tid, None)
+            elif cancel_ev.paused:
+                self._paused(r)
+            else:
+                r.status = "failed"
+                r.error = res.error
+                r.can_retry = True
+                r.message = "Failed"
         self._save_history()
 
     def get(self, tid: str) -> TaskRecord | None:
@@ -211,8 +342,10 @@ class QueueManager:
     def list_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             # Active jobs remain visible even in a batch larger than the history window.
-            active = list(reversed(self._cancels))
-            recent = [tid for tid in reversed(self._order) if tid not in self._cancels]
+            active = [tid for tid in reversed(self._order) if self._tasks[tid].status in ("running", "pausing")]
+            active.extend(self._pending)
+            active.extend(tid for tid in reversed(self._order) if self._tasks[tid].status == "paused")
+            recent = [tid for tid in reversed(self._order) if self._tasks[tid].status not in _ACTIVE]
             ids = active + recent[:max(0, limit - len(active))]
             return [self._tasks[tid].to_dict() for tid in ids]
 
@@ -220,13 +353,85 @@ class QueueManager:
         with self._lock:
             return len(self._cancels)
 
+    def has_paused(self) -> bool:
+        # Paused jobs occupy no worker, but may still require an in-memory session.
+        with self._lock:
+            return any(rec.status == "paused" for rec in self._tasks.values())
+
+    def promote(self, tid: str) -> bool:
+        with self._lock:
+            if tid not in self._pending:
+                return False
+            self._pending.remove(tid)
+            self._pending.appendleft(tid)
+            return True
+
+    def pause(self, tid: str) -> bool:
+        with self._lock:
+            rec = self._tasks.get(tid)
+            if not rec or not rec.can_pause or self._closed:
+                return False
+            ev = self._cancels[tid]
+            ev.paused = True
+            ev.set()
+            if rec.status == "queued":
+                self._pending.remove(tid)
+                self._cancels.pop(tid)
+                rec.status, rec.message = "paused", "已暂停"
+            else:
+                # Do not permit resume until the worker has closed its files.
+                rec.status, rec.message = "pausing", "正在暂停"
+            rec.updated_at = time.time()
+        self._save_history()
+        return True
+
+    def _restart(self, tid: str, expected: str, *, url: str = "", **headers: Any) -> bool:
+        with self._lock:
+            rec = self._tasks.get(tid)
+            req = self._requests.get(tid)
+            if not rec or rec.status != expected or self._closed:
+                return False
+            if url:
+                if not rec.direct or not _resource(url) or _resource(url) != _resource(rec.url):
+                    raise ValueError("新地址与原文件不匹配")
+                req = replace(req or rec.direct_request(), url=url, cookies_file="", cookies_browser="", **headers)
+                rec.url = url
+            if not req:
+                return False
+            self._enqueue(rec, req)
+            self._order.remove(tid)
+            self._order.append(tid)
+        self._save_history()
+        return True
+
+    def resume(self, tid: str) -> bool:
+        return self._restart(tid, "paused")
+
+    def retry(self, tid: str) -> bool:
+        return self._restart(tid, "failed")
+
+    def refresh(self, tid: str, url: str, *, referer: str = "", user_agent: str = "",
+                cookies: list[dict] | None = None, proxy: str = "") -> bool:
+        if not url or any(ch.isspace() for ch in url) or any(ch in referer + user_agent for ch in "\r\n"):
+            raise ValueError("需要有效的 HTTP(S) 文件地址")
+        return self._restart(tid, "failed", url=url, referer=referer, user_agent=user_agent,
+                             cookies=cookies or [], proxy=proxy)
+
     def cancel(self, tid: str) -> bool:
         with self._lock:
             rec = self._tasks.get(tid)
-            ev = self._cancels.pop(tid, None)
-            if not rec or ev is None:
+            if not rec or rec.status not in _ACTIVE or self._closed:
                 return False
-            ev.set()
+            ev = self._cancels.pop(tid, None)
+            if ev:
+                ev.paused = False
+                ev.set()
+            if rec.status == "queued":
+                self._pending.remove(tid)
+            if rec.direct and rec.status in ("paused", "queued"):
+                self._discard(rec.output_dir, tid)
+            self._requests.pop(tid, None)
+            self._interrupted.discard(tid)
             rec.status = "canceled"
             rec.message = "Cancelled"
             rec.updated_at = time.time()
@@ -242,8 +447,7 @@ class QueueManager:
                 if t and t.status in _ACTIVE:
                     keep_ids.append(tid)
                 else:
-                    self._tasks.pop(tid, None)
-                    self._cancels.pop(tid, None)
+                    self._forget(tid)
                     removed += 1
             self._order = keep_ids
         self._save_history()
@@ -253,11 +457,17 @@ class QueueManager:
         with self._lock:
             self._closed = True
             for tid, ev in self._cancels.items():
-                ev.set()
                 rec = self._tasks[tid]
-                rec.status = "canceled"
-                rec.message = "Cancelled"
+                if rec.direct:
+                    if not ev.paused:
+                        self._interrupted.add(tid)
+                    ev.paused = True
+                    rec.status, rec.message = "paused", "已暂停"
+                else:
+                    rec.status, rec.message = "canceled", "Cancelled"
+                ev.set()
                 rec.updated_at = time.time()
             self._cancels.clear()
+            self._pending.clear()
         self._pool.shutdown(wait=wait, cancel_futures=True)
         self._save_history()

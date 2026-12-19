@@ -9,14 +9,10 @@ from urllib.parse import urlparse
 
 from .cookies import remove_temp_cookie_file, write_netscape_cookies
 from .engines.base import DownloadRequest, DownloadResult, ProgressCallback
+from .engines.direct_engine import FILE_EXTS, is_direct_media_url
 
 VALID_ENGINES = ("auto", "ytdlp", "gallery", "cn", "direct", "sniff")
 
-_DIRECT_EXTS = {
-    ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".flv", ".avi",
-    ".gif", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".heic", ".bmp",
-    ".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac",
-}
 _CN_DOUYIN_RE = re.compile(r"(?:^|\.)(?:ies)?douyin\.com$", re.I)
 _CN_XHS_RE = re.compile(r"(?:^|\.)(?:xiaohongshu\.com|rednote\.com|xhslink\.(?:com|cn))$", re.I)
 _CN_KUAISHOU_RE = re.compile(r"(?:^|\.)(?:kuaishou\.com|kuaishouapp\.com|gifshow\.com|chenzhongtech\.com)$", re.I)
@@ -113,11 +109,6 @@ def _host_matches(host: str, domains: tuple[str, ...]) -> bool:
     return any(host == d or host.endswith("." + d) for d in domains)
 
 
-def _is_direct_url(path_low: str) -> bool:
-    dot = path_low.rfind(".")
-    return dot > path_low.rfind("/") and path_low[dot:] in _DIRECT_EXTS
-
-
 def plan_route(req: DownloadRequest) -> list[str]:
     """Decide ordered engine chain for a request (primary engine + automatic fallbacks)."""
     forced = (req.engine or "auto").strip().lower()
@@ -140,8 +131,10 @@ def plan_route(req: DownloadRequest) -> list[str]:
     if any(path_low.endswith(ext) for ext in _STREAM_EXTS):
         return ["ytdlp"]
 
-    # 2. Direct media file or browser right-click on direct image/audio
-    if req.media_hint in ("image", "audio") or _is_direct_url(path_low):
+    # 2. Explicit CLI file requests and direct media from the browser.
+    if req.media_hint in ("image", "audio", "file") or is_direct_media_url(url):
+        return ["direct"]
+    if not (req.audio_only or req.as_gif) and path_low.endswith(tuple(FILE_EXTS)):
         return ["direct"]
 
     # 3. Chinese social platforms (Douyin, Xiaohongshu, Kuaishou)

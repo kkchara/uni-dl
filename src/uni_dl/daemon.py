@@ -209,7 +209,7 @@ def _check_and_apply(
         # The HTTP submitter holds the same lock when admitting jobs. Do not
         # hold it during the network check, the idle wait or installation.
         with srv.update_lock:
-            if not srv.queue_mgr.active_count():
+            if not srv.queue_mgr.active_count() and not srv.queue_mgr.has_paused():
                 srv.updating = True
                 break
         if time.monotonic() >= deadline or stop.wait(1.0):
@@ -339,8 +339,9 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         stop_event.set()
+        # Keep ownership of the listening socket until transfer files are closed.
+        qm.shutdown(wait=True)
         srv.server_close()
-        qm.shutdown(wait=False)
         _clear_pid()
         _log(f"Daemon stopped pid={os.getpid()}")
 

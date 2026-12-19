@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { setImmediate as flush } from "node:timers/promises";
 
 const pageUrl = "https://page.test/watch";
@@ -25,7 +27,10 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
   const downloads = [], messages = [], requests = [], rules = [], alarms = [], badges = [], opened = [];
   const browsers = new Map(existingDownloads.map(item => [item.id, item]));
   let receive, changed, onAlarm, startup, clickAction;
-  t.mock.method(globalThis, "setInterval", () => 0);
+  t.mock.method(globalThis, "setInterval", (fn, ms) => {
+    if (ms === 1200) browser.watch = fn;
+    return 0;
+  });
   const timer = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (...args) => timer(...args).unref());
   const api = globalThis.chrome = {
@@ -62,9 +67,11 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
       onChanged: { addListener(fn) { changed = fn; } }, setUiOptions: noop, cancel: noop,
       download: async options => {
         const id = downloads.push(options);
-        browsers.set(id, { id, state: "in_progress" });
+        browsers.set(id, { id, state: "in_progress", paused: false });
         return id;
       },
+      pause: async id => { browsers.get(id).paused = true; },
+      resume: async id => { browsers.get(id).paused = false; },
       search: async ({ id, state }) => [...browsers.values()].filter(item => id ? id === item.id : item.state === state)
     }
   };
@@ -75,6 +82,7 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
     }
     if (url.endsWith("/manifest.json")) return Response.json({ version: browser.fileVersion || "0.5.1" });
     if (url.startsWith("https://api.github.com/") && browser.release) return Response.json(browser.release);
+    if (browser.local && url.includes("/api/")) return browser.local(url.split("/api/")[1], init);
     if (url.endsWith("/api/tasks")) {
       return Response.json({ tasks: [{ id: "new", status: "done", created_at: Date.now() / 1000 }] });
     }
@@ -91,7 +99,7 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
   const send = (type, extra = {}) => new Promise(done => receive({ type, ...extra }, { tab }, done));
   const drop = (payload) => send("UNIDL_DROP_DOWNLOAD", { payload: { pageUrl, ...payload } });
   const sniff = mode => send("UNIDL_DOWNLOAD_SNIFFED", { mode, stream, pageUrl });
-  return { state, api, messages, downloads, requests, rules, send, drop, sniff, changed,
+  return { state, api, messages, downloads, requests, rules, send, drop, sniff, changed, browsers,
     alarms, badges, opened, onAlarm, startup, clickAction };
 }
 
@@ -397,6 +405,168 @@ test("native cancel uses the stored browser id and ignores late completion", asy
   await flush();
   assert.equal(state.standaloneTasks[0].status, "canceled");
   assert.deepEqual(rules.at(-1).removeRuleIds, [rule.id]);
+});
+
+const action = (send, id, action, source = "standalone") =>
+  send("UNIDL_TASK_ACTION", { id, source, action });
+
+test("native pause, speed, bulk controls, clearing history and cancel while paused", async t => {
+  let now = 10000;
+  t.mock.method(Date, "now", () => now);
+  const { drop, send, browsers, changed, downloads } = await setup(t);
+  const payload = { mode: "video", targetKind: "media-url", url: mediaUrl };
+  await drop(payload);
+  await drop(payload);
+  assert.equal(downloads.length, 2); // no duplicate detection
+  const first = browsers.get(1);
+  Object.assign(first, { bytesReceived: 512, totalBytes: 4096 });
+  let info = await send("UNIDL_GET_STATE");
+  const { id } = info.tasks.find(row => row.downloadId === 1);
+  assert.ok(info.tasks.every(row => row.can_pause && !row.can_resume));
+  first.bytesReceived += 1024;
+  now += 1000;
+  const row = (await send("UNIDL_GET_STATE")).tasks.find(r => r.id === id);
+  assert.equal(row.progress, 37.5);
+  assert.match(row.message, /1 KB\/s.*剩 3 秒/);
+  assert.ok((await action(send, id, "pause")).ok);
+  assert.equal((await action(send, id, "pause")).ok, false);
+  assert.ok((await action(send, null, "pause-all")).ok);
+  await send("UNIDL_CLEAR_TASKS");
+  info = await send("UNIDL_GET_STATE");
+  assert.equal(info.activeCount, 0);
+  assert.equal(info.tasks.length, 2);
+  assert.ok(info.tasks.every(r => r.status === "paused" && r.can_resume));
+  assert.ok((await action(send, null, "resume-all")).ok);
+  assert.equal((await send("UNIDL_GET_STATE")).activeCount, 2);
+  first.paused = true;
+  changed({ id: 1, paused: { current: true } });
+  await flush();
+  assert.ok((await send("UNIDL_CANCEL_TASK", { id, source: "standalone" })).ok);
+  changed({ id: 1, state: { current: "complete" } });
+  await flush();
+  assert.equal((await send("UNIDL_GET_STATE")).tasks.find(r => r.id === id).status, "canceled");
+});
+
+test("native pause survives a worker restart and failed conversions retry with their original intent", async t => {
+  const { send, drop, api, messages, downloads } = await setup(t,
+    { standaloneTasks: [{ id: "kept", status: "paused", downloadId: 15 }] },
+    [{ id: 15, state: "in_progress", paused: true }]);
+  assert.ok((await action(send, "kept", "resume")).ok);
+  const post = api.runtime.sendMessage;
+  api.runtime.sendMessage = async () => ({ ok: false, error: "network" });
+  assert.equal((await drop({ mode: "image", targetKind: "gif-video", isSingleDirect: true, url: mediaUrl })).ok, false);
+  api.runtime.sendMessage = post;
+  const job = (await send("UNIDL_GET_STATE")).tasks.find(t => t.status === "failed");
+  assert.ok(job.can_retry && !job.can_pause);
+  assert.ok((await action(send, job.id, "retry")).ok);
+  assert.deepEqual(messages.map(m => m.action), ["convertToGif"]);
+  assert.deepEqual(downloads.map(d => d.filename), ["uni-dl/image/media.gif"]);
+  const active = (await send("UNIDL_GET_STATE")).tasks.find(t => t.id === job.id);
+  assert.ok(!active.can_retry && !active.can_pause && active.status === "running");
+});
+
+test("opt-in ordinary links are sent only to a capable loopback daemon", async t => {
+  const browser = { health: { task_controls: true } };
+  const { send, requests } = await setup(t, { modePref: "auto" }, [], browser);
+  const url = "https://files.test/setup.zip?sig=one";
+  const click = () => send("UNIDL_FILE_CLICK", { url });
+  const save = settings => send("UNIDL_SAVE_SETTINGS", { settings });
+  assert.equal((await click()).ok, false);
+  await send("UNIDL_GET_STATE");
+  assert.equal(requests.find(r => r.url.endsWith("/api/tasks")).method, "POST");
+  await save({ captureFiles: true });
+  assert.ok((await click()).ok);
+  await save({ modePref: "standalone" });
+  assert.equal((await click()).ok, false);
+  await save({ modePref: "auto", endpoint: "https://remote.test", token: "test" });
+  assert.equal((await click()).ok, false);
+  browser.health.task_controls = false;
+  await save({ endpoint: "http://127.0.0.1:17890" });
+  assert.equal((await click()).ok, false);
+  const jobs = requests.filter(r => r.url.endsWith("/api/download")).map(r => JSON.parse(r.body));
+  assert.deepEqual(jobs.map(j => [j.url, j.category, j.media_hint, j.engine]), [[url, "file", "file", "direct"]]);
+});
+
+test("file capture leaves normal clicks alone and hands failed submissions back to the browser", async () => {
+  let change, listener, fallback, handled = 0;
+  const chrome = {
+    storage: {
+      local: { get: async defaults => defaults },
+      onChanged: { addListener: callback => { change = callback; } }
+    },
+    runtime: { id: "fixture", sendMessage: async () => ({ ok: ++handled === 1 }) }
+  };
+  const window = {
+    addEventListener: (type, fn) => { if (type === "click") listener = fn; },
+    removeEventListener: () => { listener = null; }
+  };
+  const document = { createElement: () => ({ click() { fallback = this; } }) };
+  runInNewContext(readFileSync(new URL("../extension/file_links.js", import.meta.url), "utf8"),
+    { chrome, window, document });
+  await flush();
+  assert.equal(listener, null);
+  change({ captureFiles: { newValue: true } }, "local");
+  const anchor = Object.assign(new URL("https://example.org/data.ZIP?token=demo"), {
+    download: "file.zip", hasAttribute: key => key === "download", relList: { contains: () => false }
+  });
+  const event = { isTrusted: true, button: 0, cancelable: true, target: { closest: () => anchor } };
+  let prevented = 0;
+  event.preventDefault = () => { prevented++; };
+  for (const override of [{ isTrusted: false }, { ctrlKey: true }, { defaultPrevented: true }, { button: 2 }]) {
+    await listener({ ...event, ...override });
+  }
+  const href = anchor.href;
+  for (const u of ["blob:https://a.test/id", "https://a.test/watch?x=.zip", mediaUrl]) {
+    anchor.href = u;
+    await listener(event);
+  }
+  assert.equal(prevented, 0);
+  anchor.href = href;
+  await listener(event);
+  assert.equal(prevented, 1);
+  assert.ok(!fallback);
+  await listener(event);
+  assert.equal(fallback.href, href);
+  assert.equal(fallback.download, anchor.download);
+  change({ modePref: { newValue: "standalone" } }, "local");
+  assert.equal(listener, null);
+});
+
+test("expired link is refreshed at most once from the original tab, then can be explicitly rebound", async t => {
+  const id = "a123456789ab", url = mediaUrl + "?sig=old";
+  const task = { id, status: "failed", url, can_refresh: true, media_hint: "video", error: "HTTP 403" };
+  const browser = {
+    local: endpoint => {
+      if (endpoint === "download") return Response.json({ ok: true, count: 1, tasks: [task] });
+      if (endpoint === "tasks") return Response.json({ ok: true, active_count: 0, tasks: [task] });
+      if (endpoint.startsWith("tasks/" + id)) return Response.json({ ok: true, task, active_count: 1 });
+      throw Error("unexpected endpoint " + endpoint);
+    }
+  };
+  const { api, send, drop, requests } = await setup(t, { modePref: "local" }, [], browser);
+  const drag = url => drop({ mode: "video", targetKind: "media-url", url });
+  const urls = () => requests.filter(r => r.url.endsWith("/refresh")).map(r => JSON.parse(r.body).url);
+  api.scripting = { executeScript: async ({ target, args }) => {
+    assert.equal(target.tabId, tab.id);
+    assert.equal(args[0], pageUrl);
+    return [{ result: mediaUrl + "?sig=new" }];
+  }};
+  assert.ok((await drag(url)).ok);
+  await browser.watch();
+  await browser.watch();
+  assert.deepEqual(urls(), [mediaUrl + "?sig=new"]);
+  assert.ok((await action(send, id, "refresh", "boost")).ok);
+  assert.equal((await send("UNIDL_GET_STATE")).tasks[0].refresh_pending, true);
+  assert.equal((await drag(mediaUrl + ".other")).ok, false);
+  assert.ok((await drag(mediaUrl + "?sig=manual")).ok);
+  assert.deepEqual(urls(), [mediaUrl + "?sig=new", mediaUrl + "?sig=manual"]);
+  assert.equal(requests.filter(r => r.url.endsWith("/api/download")).length, 1);
+  assert.ok(!(await send("UNIDL_GET_STATE")).tasks[0].refresh_pending);
+  for (const a of ["pause", "resume", "retry", "promote"]) {
+    assert.ok((await action(send, id, a, "boost")).ok);
+    assert.equal(requests.at(-1).url.split("/").pop(), a);
+  }
+  assert.equal((await action(send, id, "shutdown", "boost")).ok, false);
 });
 
 test("daemon rejection is surfaced instead of confirming cancellation", async t => {

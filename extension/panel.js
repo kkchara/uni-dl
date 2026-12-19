@@ -9,6 +9,7 @@ let latestSniffTabUrl = "";
 let latestSniffTabTitle = "";
 let currentThemePref = "auto";
 let updatePageHint = null;
+let taskNoticeTimer;
 const cancelArmUntil = new Map();
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -306,8 +307,34 @@ function renderState(state) {
   renderTasks(latestTasks);
 }
 
+function taskAction(action, label, task = {}) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "ghost-btn task-action";
+  btn.textContent = btn.title = label;
+  btn.onclick = async (ev) => {
+    ev.stopPropagation(); // Don't also arm the row's double-click to cancel.
+    btn.disabled = true;
+    if (task.id) cancelArmUntil.delete(task.id);
+    else cancelArmUntil.clear();
+    const res = await sendMsg({ type: "UNIDL_TASK_ACTION", id: task.id, source: task.source, action });
+    const notice = $("task-feedback");
+    notice.textContent = res.ok ? res.detail || "" : res.error || "操作失败";
+    notice.className = "feedback " + (!notice.textContent ? "hidden" : res.ok ? "ok" : "err");
+    clearTimeout(taskNoticeTimer);
+    if (notice.textContent) taskNoticeTimer = setTimeout(() => notice.classList.add("hidden"), 6000);
+    await refresh();
+    btn.disabled = false;
+  };
+  return btn;
+}
+
 function renderTasks(tasks) {
   const box = $("task-list");
+  const bulk = $("task-bulk");
+  bulk.replaceChildren();
+  if (tasks.filter(t => t.can_pause).length > 1) bulk.append(taskAction("pause-all", "全部暂停"));
+  if (tasks.filter(t => t.can_resume).length > 1) bulk.append(taskAction("resume-all", "全部继续"));
   if (!tasks.length) {
     box.innerHTML = '<div class="empty-state">暂无下载任务 · 在任意网页按 Alt+Shift+D 呼出拖放工具条</div>';
     return;
@@ -316,10 +343,10 @@ function renderTasks(tasks) {
   for (const [k, exp] of cancelArmUntil) {
     if (exp <= now) cancelArmUntil.delete(k);
   }
-  const statusMap = { queued: "排队中", running: "下载中", done: "已完成", failed: "失败", canceled: "已取消" };
+  const statusMap = { queued: "排队中", running: "下载中", pausing: "暂停中", paused: "已暂停", done: "已完成", failed: "失败", canceled: "已取消" };
   box.innerHTML = "";
   for (const t of tasks) {
-    const isActive = t.status === "queued" || t.status === "running";
+    const isActive = ["queued", "running", "pausing", "paused"].includes(t.status);
     const isDone = t.status === "done";
     const isArmed = isActive && (cancelArmUntil.get(t.id) || 0) > Date.now();
 
@@ -336,16 +363,22 @@ function renderTasks(tasks) {
 
     const title = document.createElement("div");
     title.className = "task-title";
-    title.textContent = t.title || t.url || "媒体文件";
+    const file = t.media_hint === "file" || t.mode === "file";
+    title.textContent = t.title || (file ? shortStreamLabel(t.url || "", "文件") : t.url) || (file ? "文件" : "媒体文件");
     title.title = t.url || "";
 
     const badge = document.createElement("span");
     badge.className = `task-badge ${isArmed ? "armed" : t.status || "running"}`;
-    const pct = t.status === "running" && typeof t.progress === "number" ? ` ${Math.round(t.progress)}%` : "";
+    const pct = isActive && t.status !== "queued" && typeof t.progress === "number" ? ` ${Math.round(t.progress)}%` : "";
     badge.textContent = isArmed ? "再点取消" : (statusMap[t.status] || t.status) + pct;
 
     top.appendChild(title);
     top.appendChild(badge);
+    if (t.can_promote && t.status === "queued" && t.source === "boost") top.append(taskAction("promote", "置顶", t));
+    if (t.can_pause) top.append(taskAction("pause", "暂停", t));
+    if (t.can_resume) top.append(taskAction("resume", "继续", t));
+    if (t.can_retry && !t.refresh_pending) top.append(taskAction("retry", "重试", t));
+    if (t.can_refresh || t.refresh_pending) top.append(taskAction("refresh", t.refresh_pending ? "取消换链" : "换链接", t));
 
     const handleTwoClickCancel = async () => {
       const until = cancelArmUntil.get(t.id) || 0;
@@ -371,7 +404,7 @@ function renderTasks(tasks) {
       card.onclick = handleTwoClickCancel;
     } else if (isDone) {
       card.onclick = async () => {
-        const category = t.mode || (t.audio_only ? "audio" : t.as_gif ? "image" : "video");
+        const category = file ? "file" : t.mode || (t.audio_only ? "audio" : t.as_gif ? "image" : "video");
         const res = await sendMsg({
           type: "UNIDL_REVEAL_TASK",
           id: t.id,
@@ -393,16 +426,18 @@ function renderTasks(tasks) {
 
     const eng = document.createElement("span");
     eng.className = "eng-tag";
-    eng.textContent = `${t.source === "boost" ? "本地加速" : "独立模式"} · ${t.engine_used || "auto"}`;
+    eng.textContent = `${t.source === "boost" ? "本地加速" : "独立模式"} · ${file ? "文件" : t.engine_used || "auto"}`;
 
     const msg = document.createElement("span");
-    msg.className = `task-msg ${t.status === "failed" ? "err" : ""}`;
-    if (t.status === "failed") {
+    msg.className = `task-msg ${t.status === "failed" && !t.refresh_pending ? "err" : ""}`;
+    if (t.refresh_pending) {
+      msg.textContent = file ? "请在 30 秒内再次点击同一文件的链接" : "请在 30 秒内回到原页面，重新拖到同一媒体";
+    } else if (t.status === "failed") {
       msg.textContent = t.error || "下载失败";
     } else if (isDone) {
       msg.textContent = t.message ? `${t.message} · 点击查看文件` : "点击打开文件管理器查看";
     } else if (isActive) {
-      msg.textContent = isArmed ? "已选中，再次点击立即取消" : `${t.message || "下载中"} · 点击两次取消`;
+      msg.textContent = isArmed ? "已选中，再次点击立即取消" : `${t.message || statusMap[t.status]} · 点击两次取消`;
     } else {
       msg.textContent = t.message || "";
     }
@@ -413,12 +448,12 @@ function renderTasks(tasks) {
     card.appendChild(top);
     card.appendChild(sub);
 
-    if (t.status === "running") {
+    if (t.status === "running" || ((t.status === "paused" || t.status === "pausing") && typeof t.progress === "number")) {
       const track = document.createElement("div");
       track.className = "progress-track";
       const fill = document.createElement("div");
       fill.className = "progress-fill";
-      fill.style.width = `${typeof t.progress === "number" ? Math.max(6, Math.min(100, t.progress)) : 35}%`;
+      fill.style.width = `${typeof t.progress === "number" ? Math.max(0, Math.min(100, t.progress)) : 35}%`;
       track.appendChild(fill);
       card.appendChild(track);
     }
@@ -459,6 +494,7 @@ async function init() {
     $("input-endpoint").value = state.settings.endpoint || "http://127.0.0.1:17890";
     $("input-token").value = state.settings.token || "";
     $("input-cookies").checked = state.settings.sendCookies !== false;
+    $("input-capture-files").checked = state.settings.captureFiles === true;
   }
 
   $("pref-group").addEventListener("click", async (ev) => {
@@ -602,7 +638,8 @@ async function init() {
       settings: {
         endpoint: $("input-endpoint").value.trim() || "http://127.0.0.1:17890",
         token: $("input-token").value.trim(),
-        sendCookies: $("input-cookies").checked
+        sendCookies: $("input-cookies").checked,
+        captureFiles: $("input-capture-files").checked
       }
     });
     if (!res.ok) return showFeedback(res.error || "保存设置失败", "err");

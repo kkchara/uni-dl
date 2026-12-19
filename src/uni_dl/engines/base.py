@@ -74,9 +74,10 @@ class DownloadRequest:
     referer: str = ""
     user_agent: str = ""
     title_hint: str = ""
-    media_hint: str = ""  # image | video | audio | page | ugoira | ""
+    media_hint: str = ""  # image | video | audio | page | ugoira | file | ""
     extra_ytdlp_args: list[str] = field(default_factory=list)
     extra_gallery_args: list[str] = field(default_factory=list)
+    transfer_id: str = ""  # Queue-owned identifier for a resumable direct download.
 
 
 @dataclass

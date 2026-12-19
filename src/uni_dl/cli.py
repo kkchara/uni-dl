@@ -481,8 +481,9 @@ def _cmd_serve(argv: list[str]) -> int:
     finally:
         stop_event.set()
         srv.shutdown()
+        # Finish writing checkpoints before another server can bind and resume.
+        qm.shutdown(wait=True)
         srv.server_close()
-        qm.shutdown(wait=False)
     return 0
 
 

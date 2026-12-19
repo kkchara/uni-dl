@@ -52,6 +52,7 @@ jobs:
         shell: bash
         run: |
           node --check extension/dock.js
+          node --check extension/file_links.js
           node --check extension/panel.js
           for f in mp4_audio.js gif_encoder.js ugoira.js standalone.js media_worker.js offscreen.js background.js; do
             node --input-type=module --check < "extension/$f"
