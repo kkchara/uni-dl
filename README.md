@@ -1,7 +1,41 @@
 # uni-dl (`udl`)
 
-> 免配置拖放下载浏览器插件（独立模式 + 本机自动加速双模引擎） + 万能无头命令行媒体下载路由器  
-> 按住「视频 / 音频 / 泛图片」拖到媒体或帖子上，看到高亮后松手下载。
+[![uni-dl 免费开源万能下载器，用视频、音频、泛图片三个按钮拖放下载](docs/media/live-wide.jpg)](https://github.com/kkchara/uni-dl/releases/latest)
+
+<p align="center">
+  <a href="https://github.com/kkchara/uni-dl/releases/latest"><strong>下载浏览器扩展</strong></a>　·
+  <a href="#快速上手">安装指南</a>　·
+  <a href="#命令行用法">命令行用法</a>　·
+  <a href="docs/media/">宣传图与动图</a>
+</p>
+
+**想存什么，就拖什么。** 按 `Alt + Shift + D` 唤出工具条，把「视频」「音频」或「泛图片」拖到网页里的内容上，看到高亮后松手。
+
+同一段视频，拖「音频」只存音轨，拖「视频」保存视频，拖「泛图片」就能做成 GIF。扩展可独立使用，也能自动连接本机 `udl` 服务加速下载。
+
+<p align="center">
+  <img src="docs/media/quick-cuts.gif" width="592" alt="10 秒看六次拖放，依次保存城市车流、咖啡拉花、吉他图片、滑板短片、鱼群动图和海岸航拍">
+</p>
+
+<details>
+<summary><strong>只想存一张，还是整组都要？</strong> 展开看两次拖放的区别</summary>
+
+把「泛图片」拖到海报上，只保存选中的那一张。拖到帖子标题上，整组高亮，松手就能一起保存。
+
+![同一个泛图片按钮，拖到单张海报和帖子标题时分别高亮一张和整组](docs/media/single-vs-gallery.gif)
+
+</details>
+
+<details>
+<summary>另一款 3D 封面与竖屏宣传图</summary>
+
+![uni-dl 3D 版宣传图，按住工具条上的按钮直接拖放](docs/media/orb-wide.jpg)
+
+[3D 版竖屏封面](docs/media/orb-vertical.jpg) · [实拍版竖屏封面](docs/media/live-vertical.jpg)
+
+</details>
+
+演示在本地模拟页面上使用真实扩展录制，已剪短等待时间。实际支持情况取决于站点和媒体类型，部分站点需要登录或本机加速。[素材与署名](docs/media/#素材来源)
 
 ## 核心亮点
 
