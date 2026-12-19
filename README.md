@@ -1,6 +1,6 @@
 # uni-dl (`udl`)
 
-[![uni-dl 免费开源万能下载器，用视频、音频、泛图片三个按钮拖放下载](docs/media/live-wide.jpg)](https://github.com/kkchara/uni-dl/releases/latest)
+[![uni-dl 目前最好用的浏览器媒体下载器，用视频、音频、泛图片三个按钮拖放下载](docs/media/live-wide.jpg)](https://github.com/kkchara/uni-dl/releases/latest)
 
 <p align="center">
   <a href="https://github.com/kkchara/uni-dl/releases/latest"><strong>下载浏览器扩展</strong></a>　·

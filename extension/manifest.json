@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "uni-dl 拖放下载器",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "description": "免配置拖放下载任意网页视频、音频与泛图片（内置独立引擎 + 本机 udl 零配置自动加速）",
   "permissions": [
     "activeTab",
