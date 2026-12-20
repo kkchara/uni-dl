@@ -37,13 +37,18 @@ def test_dock_hit_testing(tmp_path):
     <style>
       * { margin: 0 }
       article, section, .player { width: 400px }
-      img { width: 160px; height: 160px }
+      img { display: inline-block; width: 160px; height: 160px }
       video, .player { width: 320px; height: 200px }
       .player { position: relative }
       .cover { position: absolute; inset: 0 }
       button { width: 100px; height: 60px }
     </style>
     <body><script>
+    window.addEventListener("error", event => {
+      const out = document.createElement("pre");
+      out.textContent = JSON.stringify({error: event.error?.stack || event.message});
+      document.body.append(out);
+    });
     const submitted = [], probes = [];
     const attach = Element.prototype.attachShadow;
     Element.prototype.attachShadow = function (options) {
@@ -99,16 +104,21 @@ def test_dock_hit_testing(tmp_path):
       const original = window.requestAnimationFrame;
       const media = window.matchMedia;
       const pending = [];
-      const tick = () => pending.splice(0).forEach(fn => fn(performance.now()));
+      // Keep the trail lifetime and the mocked animation frames on one clock.
+      let clock = performance.now();
+      const tick = () => { clock += 16; pending.splice(0).forEach(fn => fn(clock)); };
       try {
+        Object.defineProperty(performance, "now", {value: () => clock, configurable: true});
         window.matchMedia = query => query.includes("prefers-reduced-motion") ? {matches:reduce} : media.call(window, query);
         window.requestAnimationFrame = fn => pending.push(fn);
         begin(mode, center(document.getElementById(id)));
         tick(); tick();
         const ghost = panel.getElementById("ghost");
         previews[id + "-" + mode] = ghost.querySelector("#ghost-detail").textContent;
-        if (ghost.querySelector("img, video") || !ghost.textContent.includes("松手下载")) throw Error(id);
-        if (reduce ? panel.querySelector(".drag-trail") : !panel.querySelector(".drag-trail path[d]")) throw Error("trail");
+        if (ghost.querySelector("img, video") || !ghost.textContent.includes("松手下载")) {
+          throw Error(id + " " + ghost.textContent + " at " + center(document.getElementById(id)));
+        }
+        if (reduce ? panel.querySelector(".drag-trail") : !panel.querySelector(".drag-trail path[d]")) throw Error("trail " + id);
         if (id === "clip" && mode === "video") {
           point(window, "pointermove", center(document.getElementById("like")));
           tick();
@@ -117,6 +127,7 @@ def test_dock_hit_testing(tmp_path):
         window.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape"}));
         if (submitted.length || panel.querySelector(".drag-trail, #ghost.show")) throw Error("drag cleanup");
       } finally {
+        delete performance.now;
         window.requestAnimationFrame = original;
         window.matchMedia = media;
       }
@@ -408,6 +419,7 @@ def test_dock_hit_testing(tmp_path):
     output = re.search(r"<pre>(.*?)</pre>", proc.stdout)
     assert output, (proc.stderr[-800:], proc.stdout[-800:])
     hits = json.loads(html.unescape(output[1]))
+    assert "error" not in hits, hits
     assert hits["previews"] == {
         "clip-video": "当前 1920×1080 · 03:42",
         "clip-audio": "提取音轨 · 03:42",
