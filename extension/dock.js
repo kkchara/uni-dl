@@ -1,6 +1,6 @@
 /* uni-dl In-Page Drag-to-Element Floating Dock
  * Zero DOM footprint until toggled via toolbar click or Alt+Shift+D.
- * Three direct draggable pills: 视频 (video), 音频 (audio), 泛图片 (broad image/GIF/SVG/Canvas/gallery).
+ * Three draggable pills. Click to select an area or drag directly to a target.
  */
 (() => {
   if (window.__UNIDL_DOCK_LOADED__) return;
@@ -10,7 +10,7 @@
   const MODE_META = {
     video: { label: "视频", color: "#3478ff", light: "#70caff" },
     audio: { label: "音频", color: "#00a783", light: "#58edb6" },
-    image: { label: "泛图片", color: "#f27b12", light: "#ffd05c" }
+    image: { label: "图片", color: "#f27b12", light: "#ffd05c" }
   };
 
   let hostEl = null;
@@ -111,18 +111,53 @@
     return `<?xml version="1.0" encoding="UTF-8"?>\n${new XMLSerializer().serializeToString(clone)}`;
   }
 
-  function imgToDataUrl(imgEl) {
+  // Reading original bytes preserves animated GIF / WebP / APNG frames. Do
+  // not draw an <img> to canvas: browsers would silently flatten it to PNG.
+  async function blobImageDataUrl(src) {
+    if (!/^blob:/i.test(src)) throw new Error("图片源已切换，请重新拖动");
+    const response = await fetch(src);
+    if (!response.ok) throw new Error("该 Blob 图片已失效，请刷新页面后重试");
+    const blob = await response.blob();
+    let type = blob.type.split(";")[0].trim();
+    // Object URLs made from a plain ArrayBuffer often omit the MIME type.
+    if (!type || type === "application/octet-stream") {
+      const head = String.fromCharCode(...new Uint8Array(await blob.slice(0, 16).arrayBuffer()));
+      if (/^GIF8[79]a/.test(head)) type = "image/gif";
+      else if (head.startsWith("\x89PNG\r\n\x1a\n")) type = "image/png";
+      else if (head.startsWith("\xff\xd8\xff")) type = "image/jpeg";
+      else if (head.startsWith("RIFF") && head.slice(8, 12) === "WEBP") type = "image/webp";
+    }
+    if (!/^image\/(?:png|apng|jpe?g|webp|gif|avif|svg\+xml|bmp)$/i.test(type)) {
+      throw new Error("无法确认图片原始格式，请打开原图后重试");
+    }
+    const original = blob.slice(0, blob.size, type === "image/apng" ? "image/png" : type);
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error("未能读取 Blob 图片"));
+      reader.readAsDataURL(original);
+    });
+  }
+
+  function captureVideoFrame(video) {
+    if (!video || video.readyState < 2 || video.seeking || !video.videoWidth || !video.videoHeight) {
+      throw new Error("当前画面还没加载，请播放视频后再截取");
+    }
+    if (video.mediaKeys) throw new Error("该视频受保护，无法截取画面");
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
     try {
-      const w = imgEl.naturalWidth || imgEl.width;
-      const h = imgEl.naturalHeight || imgEl.height;
-      if (!w || !h) return "";
-      const c = document.createElement("canvas");
-      c.width = w;
-      c.height = h;
-      c.getContext("2d").drawImage(imgEl, 0, 0, w, h);
-      return c.toDataURL("image/png");
-    } catch {
-      return "";
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("当前页面无法创建画布");
+      ctx.drawImage(video, 0, 0);
+      // Preserve SecurityError so that only a tainted canvas triggers the
+      // cross-origin frame decoder, never an unrelated page or sniffed stream.
+      const png = canvas.toDataURL("image/png");
+      if (!png.startsWith("data:image/png;base64,")) throw new Error("未能导出当前画面");
+      return png;
+    } finally {
+      canvas.width = canvas.height = 0;
     }
   }
 
@@ -201,7 +236,7 @@
     const type = (anchor.getAttribute("type") || "").toLowerCase();
     const image = /\.(?:jpe?g|png|gif|webp|avif|bmp|heic|svg)$/i.test(pathname) || type.startsWith("image/")
       || /^(?:jpe?g|png|gif|webp|avif)$/i.test(searchParams.get("format"));
-    const video = /\.(?:mp4|webm|m4v|mov|flv|mkv|avi|m3u8|mpd)$/i.test(pathname) || type.startsWith("video/");
+    const video = /\.(?:mp4|webm|m4v|mov|flv|mkv|avi|m3u8|mpd|gifv)$/i.test(pathname) || type.startsWith("video/");
     const audio = /\.(?:aac|mp3|m4a|opus|ogg|wav|flac)$/i.test(pathname) || type.startsWith("audio/");
     const post = isSinglePostPage(href) || /^\/(?:embed|photo|live)\/[\w-]+/i.test(pathname)
       || (/(?:^|\.)weibo\.(?:com|cn)$/i.test(hostname) && pathname.startsWith("/detail/"))
@@ -209,6 +244,11 @@
       || (pathname === "/watch" && searchParams.has("v"))
       || (/^(?:youtu\.be|b23\.tv|v\.douyin\.com|v\.kuaishou\.com|xhslink\.(?:com|cn)|v[tm]\.tiktok\.com)$/i.test(hostname) && pathname.length > 1);
     if ((image && mode !== "image") || (audio && mode !== "audio") || !(image || video || audio || post)) return null;
+    if (mode === "image" && video && !image) {
+      // A bare video link has no displayed frame. Links around real players
+      // are resolved from the player itself by inspectImageTarget.
+      return isAnimationSource(href) ? singleGifResult(getRectWithOffset(anchor, ox, oy), href, baseHref) : null;
+    }
     const targetKind = image ? "direct-image" : video || audio ? "media-url" : "permalink";
     return {
       rect: getRectWithOffset(anchor, ox, oy),
@@ -388,12 +428,32 @@
     return "";
   }
 
-  function deriveDirectGifVideoUrl(videoEl, baseHref) {
-    return directMediaSrc(videoEl, baseHref) ||
-      tweetGifFromPoster(videoEl.poster || videoEl.getAttribute("poster"));
+  function isGifUrl(url) {
+    return /(?:\.gif|[?&]format=gif)(?:[?#&]|$)/i.test(url);
+  }
+
+  // Autoplay, loop and muted are common on ordinary videos as well. Require
+  // an animation source or a semantic marker on this specific player.
+  function isAnimationSource(url) {
+    return isGifUrl(url) || /^https?:\/\/(?:video\.twimg\.com\/tweet_video\/|(?:media\d*|i)\.giphy\.com\/media\/|media\d*\.tenor\.com\/)/i.test(url) ||
+      /\.gifv(?:[?#]|$)/i.test(url);
+  }
+
+  const ANIMATION_MARKER = '[data-testid="gifPlayer"], [data-media-type="animated_gif"], [data-type="gif" i], ' +
+    '[aria-label~="GIF" i], [aria-label="动图"], [class~="gif" i], .gif-player, .giphy-gif, .gifv';
+
+  function frameResult(video, rect, pageUrl) {
+    return {
+      rect, elRef: video, lazyCapture: "video-frame", badge: "视频画面",
+      payload: { mode: "image", targetKind: "canvas", pageUrl, title: document.title }
+    };
   }
 
   function singleGifResult(rect, url, pageUrl, elRef) {
+    if (isGifUrl(url)) {
+      return { rect, elRef, badge: "单个动图",
+        payload: { mode: "image", targetKind: "direct-image", streamExt: "gif", url, pageUrl, title: document.title } };
+    }
     return {
       rect, elRef, badge: "单个动图",
       payload: { mode: "image", targetKind: "gif-video", isGifHint: true, isSingleDirect: true,
@@ -413,17 +473,24 @@
       for (const el of slot.querySelectorAll('video, img, [style*="tweet_video_thumb"]')) candidates.add(el);
     }
     let posterHit = null;
-    let playerRect = null;
+    let playerRect = null, player = null;
+    const marked = !!(stack[0].closest(ANIMATION_MARKER) || slot?.querySelector(ANIMATION_MARKER));
     for (const el of candidates) {
       const r = getRectWithOffset(el, ox, oy);
       if (!pointInRect(r, x, y, 0)) continue;
       if (el.tagName === "VIDEO") {
-        const url = deriveDirectGifVideoUrl(el, loc.href);
-        if (/^https?:\/\/video\.twimg\.com\/tweet_video\//i.test(url) ||
-            (url && slot?.matches('[data-testid="gifPlayer"]'))) {
+        const url = directMediaSrc(el, loc.href);
+        const poster = el.poster || el.getAttribute("poster");
+        const animation = tweetGifFromPoster(poster);
+        if (animation) return singleGifResult(r, animation, loc.href, el);
+        if (url && (isAnimationSource(url) || marked)) {
           return singleGifResult(r, url, loc.href, el);
         }
-        if (!url) playerRect = r;
+        if (url || (!marked && /^https?:\/\/pbs\.twimg\.com\/(?:ext_tw_video_thumb|amplify_video_thumb)\//i.test(poster))) {
+          return frameResult(el, r, loc.href);
+        }
+        player = el;
+        playerRect = r;
       } else {
         const poster = el.tagName === "IMG" ? el.currentSrc || el.src || bestFromSrcset(el.srcset, loc.href)
                                              : extractBgImageUrl(el, loc.href);
@@ -433,7 +500,7 @@
     }
     if (posterHit) return posterHit;
     if (!playerRect && slot && !slot.querySelector("video") &&
-        (slot.matches('[data-testid="gifPlayer"]') || stack[0].closest('a[href*="/status/"][href*="/video/"]'))) {
+        (marked || stack[0].closest('a[href*="/status/"][href*="/video/"]'))) {
       playerRect = getRectWithOffset(slot, ox, oy);
     }
     if (!playerRect) return null;
@@ -447,10 +514,16 @@
       resolveSocialCard(stack[0], doc, loc)?.url || loc.href;
     const match = href.match(/^(https?:\/\/(?:[\w-]+\.)*(?:x|twitter)\.com\/(?:[^/?#]+\/)*status\/\d+)(?:\/video\/(\d+))?(?:[/?#]|$)/i);
     if (!match) return null;
+    const identity = { url: match[1], twitterMediaIndex: Number(match[2]) || undefined };
+    if (!marked) {
+      // A blob alone cannot tell an X GIF from an ordinary X video. Resolve
+      // metadata only on release and never switch to an unrelated post item.
+      return { ...frameResult(player, playerRect, loc.href), badge: "X 媒体", tweetProbe: identity };
+    }
     return {
       rect: playerRect, badge: "单个动图",
-      payload: { mode: "image", targetKind: "gif-video", isGifHint: true, twitterMediaIndex: Number(match[2]) || undefined,
-                 url: match[1], pageUrl: loc.href, title: document.title }
+      payload: { mode: "image", targetKind: "gif-video", isGifHint: true, ...identity,
+                 pageUrl: loc.href, title: document.title }
     };
   }
 
@@ -465,7 +538,8 @@
         payload: { mode: "image", targetKind: "data-url", dataUrl: rawSrc, pageUrl: baseHref, title: imgEl.alt || document.title }
       };
     }
-    const httpUrl = bestFromSrcset(imgEl.srcset, baseHref) || toAbsHttp(rawSrc, baseHref);
+    const gif = [rawSrc, imgEl.src].find(src => src && isGifUrl(src));
+    const httpUrl = toAbsHttp(gif, baseHref) || bestFromSrcset(imgEl.srcset, baseHref) || toAbsHttp(rawSrc, baseHref);
     if (httpUrl) {
       return {
         rect: r,
@@ -480,7 +554,7 @@
         badge: "Blob 图片",
         elRef: imgEl,
         lazyCapture: "img-blob",
-        payload: { mode: "image", targetKind: "canvas", pageUrl: baseHref, title: imgEl.alt || document.title }
+        payload: { mode: "image", targetKind: "data-url", pageUrl: baseHref, title: imgEl.alt || document.title }
       };
     }
     return null;
@@ -488,23 +562,13 @@
 
   function buildSingleGifVideoResult(videoEl, doc, loc, ox, oy, baseHref) {
     const r = getRectWithOffset(videoEl, ox, oy);
-    const direct = deriveDirectGifVideoUrl(videoEl, baseHref);
-    if (direct) return { ...singleGifResult(r, direct, baseHref, videoEl), badge: "视频画面" };
-    const card = resolveSocialCard(videoEl, doc, loc);
-    const targetUrl = card?.url || baseHref;
-    return {
-      rect: r,
-      badge: "视频画面",
-      elRef: videoEl,
-      payload: {
-        mode: "image",
-        targetKind: "gif-video",
-        isGifHint: true,
-        url: targetUrl,
-        pageUrl: baseHref,
-        title: document.title
-      }
-    };
+    const direct = tweetGifFromPoster(videoEl.poster || videoEl.getAttribute("poster")) ||
+      directMediaSrc(videoEl, baseHref);
+    if (isAnimationSource(direct) || videoEl.closest(ANIMATION_MARKER)) {
+      if (!direct) return { ...singleGifResult(r, "", baseHref, videoEl), unavailableAnimation: true };
+      return singleGifResult(r, direct, baseHref, videoEl);
+    }
+    return frameResult(videoEl, r, baseHref);
   }
 
   function findPointHitMediaInside(root, x, y, ox, oy, doc, loc, baseHref) {
@@ -556,6 +620,12 @@
   }
 
   function inspectImageTarget(stack, doc, loc, ox, oy, x, y, link = null) {
+    // Region selection enumerates the image itself, not its enclosing link.
+    // Prefer an explicitly linked animation to a static poster.
+    if (!link && stack[0]?.matches("img, picture")) {
+      const anchor = stack[0].closest("a[href]");
+      if (anchor) link = dropLink(anchor, loc.href, "image", ox, oy);
+    }
     const hit = inspectImageMedia(stack, doc, loc, ox, oy, x, y, link);
     if (hit?.payload.targetKind === "direct-image" && /(?:^|\.)pixiv\.net$/i.test(loc.hostname)) {
       // A recommendation can point to a different work than the current page.
@@ -574,6 +644,7 @@
   function inspectImageMedia(stack, doc, loc, ox, oy, x, y, link) {
     const baseHref = loc.href;
     const start = stack[0] || null;
+    if (link && (link.payload.targetKind === "gif-video" || isGifUrl(link.payload.url))) return link;
 
     // 0. Known single-item media slots (X/Twitter tweetPhoto & videoPlayer, Weibo grid cell, IG shield, XHS/Douyin slide, Tenor/Giphy/Imgur)
     if (start && start.closest) {
@@ -581,7 +652,8 @@
         '[data-testid="videoPlayer"], [data-testid="videoComponent"], [data-testid="gifPlayer"], .xgplayer, .Gif, .giphy-gif'
       );
       if (videoSlot) {
-        const v = videoSlot.querySelector("video");
+        const v = Array.from(videoSlot.querySelectorAll("video"))
+          .find(el => pointInRect(getRectWithOffset(el, ox, oy), x, y, 0));
         if (v) return buildSingleGifVideoResult(v, doc, loc, ox, oy, baseHref);
       }
       const photoSlot = start.closest(
@@ -854,7 +926,6 @@
       : null;
     if (isUnrelatedControl(start, gif?.rect)) return null;
     if (gif) return gif;
-    // Only a click on the dock is a shortcut for downloading the whole page.
     // A navigation link inside a post must not fall through to the entire post.
     const anchor = start.closest("a[href]");
     const linked = anchor && dropLink(anchor, loc.href, mode, ox, oy);
@@ -908,7 +979,7 @@
 
   // Drag previews use only metadata already present on the hit element. No
   // requests, pixel capture or measurements of the CSS box for file dimensions.
-  function describeDrop(target, engineMode) {
+  function describeDrop(target) {
     const { payload, elRef: el } = target;
     const { mode, targetKind: kind, url = "" } = payload;
     const time = mediaTime(el?.duration);
@@ -920,16 +991,18 @@
       const size = el?.videoWidth && el.videoHeight ? `当前 ${el.videoWidth}×${el.videoHeight}` : "保存视频";
       return detail(size, time);
     }
+    if (target.tweetProbe) return "识别动图或视频画面";
+    if (target.lazyCapture === "video-frame") {
+      if (!el?.videoWidth || !el.videoHeight) return "请先播放视频再截图";
+      return detail("截取当前帧", el.videoWidth + "×" + el.videoHeight);
+    }
     if (payload.pixivUgoira || (payload.pixivId && kind === "canvas")) {
       const count = target.frameCount;
       return Number.isInteger(count) && count >= 2 && count <= 2000
         ? `生成 GIF · ${count} 帧` : "按原帧间隔生成 GIF";
     }
-    if (kind === "gif-video" || kind === "media-url") {
-      // Match the browser encoder's clip limit in media_worker.js.
-      if (engineMode === "standalone" && time && el.duration > 18) return "生成 GIF · 前 18 秒";
-      return detail("生成 GIF", time && `原片 ${time}`);
-    }
+    if (target.unavailableAnimation) return "请先加载动图";
+    if (kind === "gif-video") return detail("保存完整 GIF", time);
     if (kind === "gallery-urls") {
       // Both existing transports cap DOM galleries at 30 after URL normalization.
       if (payload.urls.length > 30) return `识别 ${payload.urls.length} 张 · 最多 30 张`;
@@ -954,17 +1027,20 @@
 
   function finalizePayload(target) {
     if (!target) return null;
+    if (target.unavailableAnimation) throw new Error("尚未识别完整动图地址，请播放动图后再试");
     const payload = { ...target.payload };
-    if (target.lazyCapture === "canvas" && target.elRef) {
+    if (target.lazyCapture === "video-frame") {
+      payload.dataUrl = captureVideoFrame(target.elRef);
+      payload.videoFrame = true;
+    } else if (target.lazyCapture === "canvas" && target.elRef) {
       try {
         payload.dataUrl = target.elRef.toDataURL("image/png");
       } catch {
         throw new Error("该 Canvas 包含跨域受限像素，浏览器安全策略禁止直接导出");
       }
     } else if (target.lazyCapture === "img-blob" && target.elRef) {
-      const dataUrl = imgToDataUrl(target.elRef);
-      if (!dataUrl) throw new Error("未能导出该 Blob 图片");
-      payload.dataUrl = dataUrl;
+      return blobImageDataUrl(target.elRef.currentSrc || target.elRef.src)
+        .then(dataUrl => ({ ...payload, dataUrl }));
     } else if (target.lazyCapture === "svg" && target.elRef) {
       payload.svgText = serializeSvg(target.elRef);
     }
@@ -1039,14 +1115,19 @@
 
     /* Main Floating Pill Bar */
     .dock {
+      --dock-scale: 1.1;
       position: fixed;
       z-index: 2147483646;
       display: flex;
       flex-direction: column;
       align-items: flex-end;
-      gap: 8px;
+      max-width: calc(100% - 16px);
+      gap: 9px;
       pointer-events: auto;
     }
+    /* Scale the surfaces, never the viewport or the hit-testing coordinate space. */
+    .dock > * { zoom: var(--dock-scale); max-width: 100%; }
+    .dock.above { flex-direction: column-reverse; }
     .dock.dragging-action { pointer-events: none; }
     /* Preserve the full footprint, including an open drawer, for the drop hit test. */
     .dock.dragging-action > :not(.cancel-zone) { visibility: hidden; }
@@ -1122,7 +1203,7 @@
       align-items: center;
       gap: 5px;
       height: 30px;
-      padding: 0 10px;
+      padding: 0 12px;
       border-radius: 8px;
       border: 1px solid transparent;
       background: var(--bg-sub);
@@ -1143,6 +1224,20 @@
     .pill[data-mode="audio"]:hover { border-color: var(--ok-border); color: var(--ok); }
     .pill[data-mode="image"]:hover { border-color: var(--warn-border); color: var(--warn); }
     .pill svg { flex-shrink: 0; }
+    @media (max-width: 445px) {
+      .bar { gap: 2px; padding-inline: 4px; }
+      .bar .pill { gap: 3px; padding-inline: 6px; }
+    }
+    @media (max-width: 380px) {
+      .bar .pill { padding-inline: 3px; }
+      .bar .sep { display: none; }
+      .bar .icon-btn { padding: 0; width: 25px; }
+      .bar .grip { gap: 3px; padding-inline: 2px; }
+      .drawer .tasks-head { flex-wrap: wrap; }
+    }
+    @media (max-width: 330px) {
+      .bar .pill svg { display: none; }
+    }
 
     .sep {
       width: 1px;
@@ -1348,6 +1443,10 @@
     /* Expandable Mini Drawer (dynamically synced to exact .bar width) */
     .drawer {
       width: 368px;
+      max-height: calc(var(--drawer-room, 90vh) / var(--dock-scale));
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
       background: var(--bg);
       border: 1px solid var(--border);
       border-radius: 12px;
@@ -1359,6 +1458,7 @@
       backdrop-filter: blur(12px);
     }
     .drawer.open { display: flex; }
+    .drawer > * { flex-shrink: 0; }
 
     .drawer-head {
       display: flex;
@@ -1598,6 +1698,69 @@
     }
     .drag-trail path { pointer-events: none; }
 
+    /* The area picker lives in the same shadow tree as the dock. */
+    .root.selecting > :not(.region-layer) { visibility: hidden; }
+    .region-layer {
+      position: fixed; inset: 0; z-index: 2147483647;
+      pointer-events: auto; cursor: crosshair; touch-action: none;
+      overflow: hidden; user-select: none; overscroll-behavior: none;
+      --shade: rgba(7, 12, 26, .50);
+      --edge: color-mix(in srgb, var(--drag) 75%, white);
+    }
+    .region-layer:not(.drawing) { background: var(--shade); }
+    .region-layer > * { position: absolute; pointer-events: none; }
+    .region-box {
+      display: none; box-shadow: 0 0 0 1.5px white, 0 0 0 3px var(--drag), 0 0 0 200vmax var(--shade);
+      background: color-mix(in srgb, var(--drag) 6%, transparent);
+      border-radius: 4px;
+    }
+    .drawing .region-box { display: block; }
+    .region-box::before, .region-box::after {
+      content: ""; position: absolute; width: 8px; height: 8px;
+      border: 2px solid white; background: var(--drag); border-radius: 50%;
+    }
+    .region-box::before { top: -6px; left: -6px; }
+    .region-box::after { bottom: -6px; right: -6px; }
+    .region-target {
+      border-radius: 9px;
+      box-shadow: inset 0 0 0 3px var(--drag), inset 0 0 0 4px #ffffffc9, 0 0 0 1px #ffffffaf;
+      background: linear-gradient(135deg, color-mix(in srgb, var(--drag) 26%, transparent), transparent 65%);
+    }
+    .region-target::before {
+      content: attr(data-number); position: absolute; top: 4px; left: 4px;
+      display: grid; place-items: center; padding: 0 4px;
+      min-width: 13px; height: 21px; border-radius: 12px;
+      font: 700 12px/1 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+      background: var(--drag); color: white; border: 1.5px solid white;
+      box-shadow: 0 1px 6px #0005;
+    }
+    .region-hud {
+      left: 50%; top: 24px; transform: translateX(-50%);
+      display: flex; align-items: center; gap: 11px;
+      max-width: calc(100vw - 24px); padding: 10px 14px 10px 10px;
+      background: linear-gradient(120deg, color-mix(in srgb, var(--drag) 18%, #131a27), #101621f2 80%);
+      border: 1px solid #ffffff38; box-shadow: 0 4px 16px #0004, 0 14px 35px -10px #0006;
+      border-radius: 17px; color: white; white-space: nowrap;
+      font-size: 14px; font-weight: 650; line-height: 1.45;
+      backdrop-filter: blur(14px);
+    }
+    .region-hud.low { top: auto; bottom: 24px; }
+    .region-hud strong { color: var(--drag-light); margin-left: 9px; font-variant-numeric: tabular-nums; }
+    .region-hud small { display: block; font-size: 12px; font-weight: 450; color: #e0e7f3; }
+    .region-hud kbd {
+      font: 600 11px/1.7 system-ui; color: #fff; border: 1px solid #ffffff4f;
+      border-radius: 5px; background: #ffffff14; padding: 0 6px; margin-left: 5px;
+    }
+    .region-cross { top: 0; left: 0; }
+    .region-cross::before, .region-cross::after {
+      content: ""; position: absolute; background: #ffffff5c; box-shadow: 0 0 1px #10162399;
+    }
+    .region-cross::before { width: 200vw; left: -100vw; height: 1px; }
+    .region-cross::after { height: 200vh; top: -100vh; width: 1px; }
+    @media (max-width: 350px) {
+      .region-hud { gap: 7px; padding: 8px; white-space: normal; }
+      .region-hud .ghost-icon { display: none; }
+    }
     /* Cursor preview. Only local text and the existing action icon. */
     .ghost {
       position: fixed;
@@ -1644,17 +1807,18 @@
       right: 20px;
       bottom: 20px;
       z-index: 2147483647;
-      pointer-events: auto;
       display: flex;
-      align-items: flex-start;
-      gap: 9px;
-      min-width: 230px;
-      max-width: 340px;
-      padding: 10px 13px;
+      align-items: center;
+      gap: 12px;
+      min-width: min(286px, 100% - 40px);
+      max-width: min(394px, 100% - 40px);
+      min-height: 73px;
+      padding: 14px 17px;
+      line-height: 1.45;
       background: var(--bg);
       color: var(--fg);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 15px;
       box-shadow: var(--shadow);
       opacity: 0;
       transform: translateY(10px);
@@ -1664,30 +1828,32 @@
     .toast.show { opacity: 1; transform: translateY(0); pointer-events: auto; }
     .toast.clickable { cursor: pointer; }
     .toast.clickable:hover { border-color: var(--ok-border); }
-    .toast-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex-shrink: 0; background: var(--ok); }
-    .toast-dot.err { background: var(--err); }
-    .toast-dot.busy { background: var(--accent); }
     .toast-body { min-width: 0; flex: 1; }
-    .toast-title { font-size: 12.5px; font-weight: 600; }
-    .toast-sub { font-size: 11.5px; color: var(--fg-sub); margin-top: 2px; word-break: break-word; }
-    .toast.clickable {
-      min-width: min(286px, 100vw - 40px);
-      max-width: min(394px, 100vw - 40px);
-      padding: 14px 17px; gap: 12px;
-      align-items: center;
-      border-radius: 15px;
-      line-height: 1.45;
-    }
-    .toast.clickable .toast-title { font-size: 14.5px; font-weight: 650; }
-    .toast.clickable .toast-sub {
+    .toast-title { font-size: 14.5px; font-weight: 650; overflow-wrap: anywhere; }
+    .toast-sub {
+      color: var(--fg-sub);
       font-size: 13px; margin-top: 3px; overflow-wrap: anywhere;
       display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
     }
-    .toast.clickable .toast-dot {
-      display: grid; place-items: center;
-      width: 34px; height: 34px; margin: 0; border-radius: 50%;
-      background: var(--ok-soft); color: var(--ok);
+    .toast-sub:empty { display: none; }
+    .toast-dot {
+      display: grid; place-items: center; flex-shrink: 0;
+      width: 34px; height: 34px; border-radius: 50%;
+      background: var(--accent-soft); color: var(--accent);
     }
+    .toast-dot::after { content: "i"; font: 700 18px/1 Georgia, serif; }
+    .toast-dot.err { background: var(--err-soft); color: var(--err); }
+    .toast-dot.err::after { content: "!"; }
+    .toast-dot.busy::after {
+      content: ""; width: 14px; height: 14px;
+      border: solid 2px currentColor; border-right-color: transparent;
+      border-radius: 50%;
+    }
+    @keyframes unidl-busy { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: no-preference) {
+      .toast.show .toast-dot.busy::after { animation: unidl-busy 850ms linear infinite; }
+    }
+    .toast.clickable .toast-dot { background: var(--ok-soft); color: var(--ok); }
     .toast.clickable .toast-dot::after {
       content: ""; width: 13px; height: 7px;
       border: solid currentColor; border-width: 0 0 2.5px 2.5px;
@@ -1739,10 +1905,14 @@
     }
   }
 
-  function clampDockPos(pos) {
-    const barW = shadow?.getElementById("bar")?.getBoundingClientRect().width || 370;
-    const maxRight = Math.max(8, window.innerWidth - Math.min(barW, window.innerWidth - 16) - 8);
-    const maxTop = Math.max(8, window.innerHeight - 52);
+  function dockViewport() {
+    return document.compatMode === "BackCompat" ? document.body : document.documentElement;
+  }
+
+  function clampDockPos(pos, bar = shadow?.getElementById("bar")?.getBoundingClientRect()) {
+    const viewport = dockViewport();
+    const maxRight = Math.max(8, (viewport?.clientWidth || innerWidth) - (bar?.width || 412) - 8);
+    const maxTop = Math.max(8, (viewport?.clientHeight || innerHeight) - (bar?.height || 46) - 8);
     const right = Number.isFinite(pos?.right) ? pos.right : 20;
     const top = Number.isFinite(pos?.top) ? pos.top : 16;
     return {
@@ -1755,9 +1925,16 @@
     if (!shadow) return;
     const dock = shadow.getElementById("dock");
     if (!dock) return;
-    dockPos = clampDockPos(dockPos);
+    const bar = shadow.getElementById("bar").getBoundingClientRect();
+    dockPos = clampDockPos(dockPos, bar);
+    const below = (dockViewport()?.clientHeight || innerHeight) - dockPos.top - bar.height;
+    const above = dockPos.top > below;
+    dock.classList.toggle("above", above);
+    // Leave the 9px gap plus an 8px viewport margin on the roomier side.
+    dock.style.setProperty("--drawer-room", Math.max(0, Math.max(below, dockPos.top) - 17) + "px");
     dock.style.right = `${dockPos.right}px`;
-    dock.style.top = `${dockPos.top}px`;
+    dock.style.top = above ? "auto" : dockPos.top + "px";
+    dock.style.bottom = above ? below + "px" : "auto";
   }
 
   function formatBytesShort(bytes) {
@@ -1792,10 +1969,8 @@
     const bar = shadow.getElementById("bar");
     const drawer = shadow.getElementById("drawer");
     if (!bar || !drawer) return;
-    const rect = bar.getBoundingClientRect();
-    if (rect.width > 0) {
-      drawer.style.width = `${rect.width}px`;
-    }
+    // Both surfaces share the same zoom. Copy the layout width before scaling.
+    drawer.style.width = getComputedStyle(bar).width;
   }
 
   function revealTaskInManager(task) {
@@ -2042,7 +2217,7 @@
     if (!tasks.length) {
       const empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = "拖到媒体或帖子，看到高亮后松手下载";
+      empty.textContent = "单击框选，或把按钮拖到媒体上下载";
       listEl.appendChild(empty);
       return;
     }
@@ -2185,9 +2360,303 @@
     };
   }
 
+  // Freeze the image at pointer-up, before awaiting any metadata or earlier jobs.
+  // Only the media URL belonging to this player may supply a cross-origin frame.
+  function prepareDrop(target) {
+    if (target.lazyCapture !== "video-frame") return finalizePayload(target);
+    const video = target.elRef;
+    const frameTime = video?.currentTime;
+    const src = video && directMediaSrc(video, target.payload.pageUrl);
+    let frame, failure;
+    try { frame = finalizePayload(target); }
+    catch (err) { failure = err; }
+    const still = (url) => {
+      if (frame) return frame;
+      if (failure?.name !== "SecurityError") throw failure;
+      if (!isHttpUrl(url) || !Number.isFinite(frameTime) || video?.mediaKeys) {
+        throw new Error("无法读取该视频画面，请在原视频页重试");
+      }
+      return { ...target.payload, targetKind: "video-frame", url, frameTime };
+    };
+    if (!target.tweetProbe) return still(src);
+    return sendMsg({ type: "UNIDL_TWEET_KIND", ...target.tweetProbe }).then(info => {
+      if (!info.ok || typeof info.animated !== "boolean") {
+        throw new Error(info.error || "无法确认动图或视频，请先播放该媒体再试");
+      }
+      if (!info.animated) return still(info.url);
+      if (!isHttpUrl(info.url)) throw new Error("未找到完整动图");
+      return { ...target.payload, targetKind: "gif-video", url: info.url, isSingleDirect: true, isGifHint: true };
+    });
+  }
+
+  function submitDrop(target, label) {
+    const fail = err => showToast(label + "捕获失败", err.message || String(err), "err", 4200);
+    try {
+      const result = prepareDrop(target);
+      if (result?.then) {
+        showToast("正在识别 · " + label, target.badge, "busy", 0);
+        result.then(payload => triggerDownload(payload, target.badge)).catch(fail);
+      } else if (result) triggerDownload(result, target.badge);
+    } catch (err) { fail(err); }
+  }
+
+  // The regular social-card drag can intentionally expand to an entire post.
+  // An area pick must stay scoped to individual visible media and media links.
+  function regionCandidates(mode) {
+    const items = [];
+    const selector = mode === "image"
+      ? 'img, video, canvas, svg, iframe, a[href], [data-testid="gifPlayer"], [role="img"], [style*="background" i], div, figure, span, li'
+      : 'video, audio, iframe, a[href]';
+    const viewport = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+    function scan(doc, ox, oy, clip) {
+      const loc = doc === document ? location : doc.location;
+      const clips = new Map();
+      function clipOf(node) {
+        if (!node || node === doc.documentElement) return clip;
+        if (clips.has(node)) return clips.get(node);
+        const style = getComputedStyle(node);
+        const parent = style.position === "fixed" ? clip : clipOf(node.parentElement);
+        let bounds = parent;
+        if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+          const rect = getRectWithOffset(node, ox, oy);
+          bounds = { ...parent };
+          if (style.overflowX !== "visible") {
+            bounds.left = Math.max(parent.left, rect.left);
+            bounds.right = Math.min(parent.right, rect.right);
+          }
+          if (style.overflowY !== "visible") {
+            bounds.top = Math.max(parent.top, rect.top);
+            bounds.bottom = Math.min(parent.bottom, rect.bottom);
+          }
+        }
+        clips.set(node, bounds);
+        return bounds;
+      }
+      for (const node of doc.querySelectorAll(selector)) {
+        const kind = node.localName;
+        const anchor = kind === "a";
+        if (mode === "video" && kind === "audio") continue;
+        const r = getRectWithOffset(node, ox, oy);
+        if (r.right <= clip.left || r.bottom <= clip.top || r.left >= clip.right || r.top >= clip.bottom ||
+            (!anchor && (r.width < 20 || r.height < 16))) continue;
+        let target;
+        if (anchor) {
+          target = dropLink(node, loc.href, mode, ox, oy);
+          if (!target || node.querySelector(mode === "image" ? "img, video, canvas, svg" : "audio, video")) continue;
+          if (target.payload.targetKind === "permalink" && (mode === "image" ||
+              !/\/(?:watch\?v=|video\/|shorts\/|reel\/|bangumi\/play\/|short-video\/)|youtu\.be\/|b23\.tv\//i.test(target.payload.url))) continue;
+        } else if (mode === "image" && !node.matches("img,video,canvas,svg,iframe")) {
+          if ((!node.matches("[data-testid=gifPlayer]") && !extractBgImageUrl(node, loc.href)) ||
+              node.querySelector("img,video,canvas")) continue;
+        }
+        if (node.closest('nav, [role=navigation], [role=menu], [aria-hidden=true], [inert]') ||
+            (node.checkVisibility && !node.checkVisibility({ opacityProperty: true, visibilityProperty: true }))) continue;
+        const bounds = clipOf(node.parentElement);
+        const left = Math.max(r.left, bounds.left), top = Math.max(r.top, bounds.top);
+        const right = Math.min(r.right, bounds.right), bottom = Math.min(r.bottom, bounds.bottom);
+        if (right <= left || bottom <= top) continue;
+        const visible = { left, top, right, bottom, width: right - left, height: bottom - top };
+        if (kind === "iframe" && node.contentDocument?.body) {
+          scan(node.contentDocument, r.left + node.clientLeft, r.top + node.clientTop, visible);
+          continue;
+        }
+        if (kind === "iframe" && mode === "image") continue;
+        if (isUnrelatedControl(node) || (kind === "svg" && (node.closest("button, [role=button], a, svg svg") ||
+            r.width < 32 || r.height < 32))) continue;
+
+        // Ignore content behind modals, clipped carousel slides and hidden players.
+        const x = (left + right) / 2, y = (top + bottom) / 2;
+        const hit = doc.elementsFromPoint(x - ox, y - oy).find(n => n !== hostEl);
+        if (!hit) continue;
+        if (!node.contains(hit) && !hit.contains(node)) {
+          if (hit.matches("img,video,audio,canvas,iframe,[role=dialog]") ||
+              (!node.closest(PLAYER_SELECTOR + ", " + GALLERY_SELECTOR)?.contains(hit) &&
+               (hit.parentElement !== node.parentElement || hit.parentElement === doc.body))) continue;
+        }
+        if (!anchor && mode === "image") {
+          const stack = [node];
+          target = tweetGifAtPoint(stack, doc, loc, ox, oy, x, y) ||
+            pixivPlayerAtPoint(stack, loc, ox, oy, x, y) ||
+            inspectImageTarget(stack, doc, loc, ox, oy, x, y);
+        } else if (!anchor) {
+          const direct = directMediaSrc(node, loc.href);
+          target = direct && kind !== "iframe" ? {
+            payload: { mode, targetKind: "media-url", url: direct, pageUrl: loc.href, title: node.title || doc.title }
+          } : inspectVideoOrAudioTarget([node], doc, loc, ox, oy, mode, x, y);
+        }
+        const p = target?.payload;
+        if (!p || p.targetKind === "page" || p.targetKind === "gallery-urls" ||
+            (mode === "image" && p.targetKind === "permalink")) continue;
+        const key = target.tweetProbe || (p.twitterMediaIndex ? p : null);
+        const identity = key ? key.url + "#" + (key.twitterMediaIndex || "") :
+          p.url || p.dataUrl || (p.pixivId ? "pixiv:" + p.pixivId : target.elRef || node);
+        items.push({ node, target, rect: visible, identity });
+      }
+    }
+    scan(document, 0, 0, viewport);
+    return items.sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
+  }
+
+  function setBox(node, box) {
+    Object.assign(node.style, {
+      left: box.left + "px", top: box.top + "px",
+      width: box.width + "px", height: box.height + "px"
+    });
+  }
+
+  async function submitRegion(selected, mode) {
+    const size = selected.length;
+    if (size === 1) return submitDrop(selected[0], MODE_META[mode].label);
+    const selectedAt = Date.now();
+    // Read live frames immediately. Do not hold multiple large network transfers open.
+    const jobs = selected.map(target => {
+      try {
+        return Promise.resolve(prepareDrop(target)).catch(error => ({ error }));
+      } catch (error) { return { error }; }
+    });
+    let accepted = 0, problem = "";
+    showToast("正在提交 " + size + " 项" + MODE_META[mode].label, "按框选顺序加入队列", "busy", 0);
+    for (let i = 0; i < size; i++) {
+      const payload = await jobs[i];
+      jobs[i] = null;
+      if (payload.error) { problem ||= payload.error.message; continue; }
+      const res = await sendMsg({ type: "UNIDL_DROP_DOWNLOAD",
+        payload: { ...payload, regionIndex: i + 1, regionCount: size, selectedAt } });
+      if (res.ok) accepted++;
+      else problem ||= res.error || "部分资源暂时无法下载";
+    }
+    if (shadow) {
+      showToast("框选提交 " + accepted + " / " + size + " 项",
+        problem || "展开任务列表可查看进度", problem ? "err" : "ok", 4200);
+      refreshState();
+    }
+  }
+
+  function beginRegion(pill) {
+    const mode = pill.dataset.mode;
+    const meta = MODE_META[mode];
+    const root = shadow.getElementById("root");
+    const count = el("strong", { id: "region-count", "aria-live": "polite" });
+    const hint = el("small", { text: "按住拖动框选，松手下载" });
+    const hud = el("div", { className: "region-hud" }, [
+      el("span", { className: "ghost-icon" }, [pill.querySelector("svg").cloneNode(true)]),
+      el("div", {}, [el("span", { text: "框选" + meta.label }), count, hint]),
+      el("kbd", { text: "Esc 取消" })
+    ]);
+    const cross = el("div", { className: "region-cross", hidden: true });
+    const box = el("div", { className: "region-box" });
+    const layer = el("div", { id: "region-layer", className: "region-layer" }, [box, cross, hud]);
+    root.style.setProperty("--drag", meta.color);
+    root.style.setProperty("--drag-light", meta.light);
+    root.classList.add("selecting");
+    root.appendChild(layer);
+    const controller = new AbortController();
+    const events = { capture: true, signal: controller.signal };
+    let start = null, items = [], raf = 0, x = 0, y = 0;
+
+    function cancel() {
+      controller.abort();
+      if (raf) cancelAnimationFrame(raf);
+      layer.remove();
+      root.classList.remove("selecting");
+      cancelActiveDrag = null;
+    }
+    function stop(e) {
+      if (e.cancelable) e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+    function at(e) {
+      x = Math.max(0, Math.min(innerWidth, e.clientX));
+      y = Math.max(0, Math.min(innerHeight, e.clientY));
+    }
+    function draw() {
+      raf = 0;
+      cross.hidden = false;
+      cross.style.transform = "translate3d(" + x + "px," + y + "px,0)";
+      if (y < 104) hud.classList.add("low");
+      else if (y > 154) hud.classList.remove("low");
+      if (!start) return;
+      const left = Math.min(x, start.x), top = Math.min(y, start.y);
+      const width = Math.abs(start.x - x), height = Math.abs(start.y - y);
+      const active = width >= 3 && height >= 3;
+      layer.classList.toggle("drawing", active);
+      setBox(box, { left, top, width, height });
+      const picks = new Map();
+      for (const item of items) {
+        const r = item.rect;
+        if (!active || !item.node.isConnected || r.left >= left + width || r.right <= left ||
+            r.top >= top + height || r.bottom <= top) {
+          if (item.mark) item.mark.hidden = true;
+          continue;
+        }
+        if (!picks.has(item.identity)) picks.set(item.identity, { n: picks.size + 1, target: item.target });
+        if (!item.mark) {
+          item.mark = el("div", { className: "region-target" });
+          setBox(item.mark, r);
+          layer.insertBefore(item.mark, cross);
+        }
+        item.mark.hidden = false;
+        const number = String(picks.get(item.identity).n);
+        if (item.mark.dataset.number !== number) item.mark.dataset.number = number;
+      }
+      const text = "已选 " + picks.size + " 项";
+      if (count.textContent !== text) {
+        count.textContent = text;
+        hint.textContent = picks.size ? "松手下载选中项" : "拖过需要保存的媒体";
+      }
+      return Array.from(picks.values(), p => p.target);
+    }
+    cancelActiveDrag = cancel;
+    window.addEventListener("pointerdown", e => {
+      stop(e);
+      if (e.button !== 0 || start) return;
+      at(e);
+      start = { x, y, id: e.pointerId };
+      if (e.isTrusted) {
+        try { layer.setPointerCapture(e.pointerId); } catch { /* pointer lost */ }
+      }
+      try { items = regionCandidates(mode); }
+      catch {
+        cancel();
+        showToast("暂时无法框选", "请重新框选，或拖到单个媒体上下载", "err");
+        return;
+      }
+      if (!raf) raf = requestAnimationFrame(draw);
+    }, events);
+    window.addEventListener("pointermove", e => {
+      if (start && start.id !== e.pointerId) return;
+      stop(e);
+      at(e);
+      if (!raf) raf = requestAnimationFrame(draw);
+    }, events);
+    window.addEventListener("pointerup", e => {
+      stop(e);
+      if (!start || e.pointerId !== start.id || e.button !== 0) return;
+      at(e);
+      if (raf) cancelAnimationFrame(raf);
+      const selected = draw();
+      cancel();
+      if (selected.length) submitRegion(selected, mode);
+      else showToast("未选中" + meta.label, "单击按钮重新框选", "ok", 2100);
+    }, events);
+    window.addEventListener("keydown", e => {
+      if (e.key === "Escape") { stop(e); cancel(); }
+    }, events);
+    window.addEventListener("contextmenu", e => { stop(e); cancel(); }, events);
+    window.addEventListener("wheel", stop, { ...events, passive: false });
+    window.addEventListener("scroll", () => { if (start) cancel(); }, events);
+    for (const type of ["blur", "resize", "pointercancel"]) window.addEventListener(type, cancel, events);
+  }
+
   function setupActionPillDrag(pill) {
     const mode = pill.dataset.mode;
     const meta = MODE_META[mode];
+
+    pill.addEventListener("click", ev => {
+      // A physical press is already handled by pointerup. Keyboard activation
+      // has no pointer sequence and should enter the same area picker.
+      if (!ev.detail && !cancelActiveDrag && isOpen) beginRegion(pill);
+    });
 
     pill.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0 || cancelActiveDrag) return;
@@ -2269,7 +2738,7 @@
           tagWidth = hlTag.offsetWidth;
         }
         hlTag.style.left = Math.min(Math.max(8 - left, 0), innerWidth - 8 - left - tagWidth) + "px";
-        positionPreview(describeDrop(resolved, lastState?.engineMode));
+        positionPreview(describeDrop(resolved));
       };
 
       const cleanup = () => {
@@ -2339,12 +2808,8 @@
         const dropTarget = currentTarget;
 
         if (!dragging) {
-          // Quick click fallback -> download current page's media for this mode
           hl.classList.remove("show");
-          triggerDownload(
-            { mode, targetKind: "page", url: location.href, pageUrl: location.href, title: document.title },
-            `当前页 ${meta.label}`
-          );
+          beginRegion(pill);
           return;
         }
 
@@ -2357,12 +2822,7 @@
         hl.classList.add("pulse");
         setTimeout(() => { if (hl.classList.contains("pulse")) hl.classList.remove("show", "pulse"); }, 250);
 
-        try {
-          const payload = finalizePayload(dropTarget);
-          if (payload) triggerDownload(payload, dropTarget.badge);
-        } catch (err) {
-          showToast(`${meta.label}捕获失败`, err.message || String(err), "err", 4200);
-        }
+        submitDrop(dropTarget, meta.label);
       };
 
       const onCancel = (cev) => {
@@ -2400,7 +2860,7 @@
       const onMove = (mev) => {
         const dx = mev.clientX - startX;
         const dy = mev.clientY - startY;
-        dockPos = clampDockPos({ right: startRight - dx, top: startTop + dy });
+        dockPos = { right: startRight - dx, top: startTop + dy };
         applyDockPosition();
       };
       const onUp = () => {
@@ -2570,17 +3030,17 @@
             gripSvg,
             el("span", { id: "mode-dot", className: "mode-dot", title: "检测模式中..." })
           ]),
-          el("button", { className: "pill", type: "button", dataset: { mode: "video" }, title: "按住拖动到视频/卡片上松手下载 · 单击下载当前页" }, [
+          el("button", { className: "pill", type: "button", dataset: { mode: "video" }, title: "单击框选视频 · 拖到视频或作品卡片上下载" }, [
             videoSvg,
             el("span", { text: "视频" })
           ]),
-          el("button", { className: "pill", type: "button", dataset: { mode: "audio" }, title: "按住拖动到视频/音频上提取音轨 · 单击提取当前页" }, [
+          el("button", { className: "pill", type: "button", dataset: { mode: "audio" }, title: "单击框选音频 · 拖到视频上提取音轨" }, [
             audioSvg,
             el("span", { text: "音频" })
           ]),
-          el("button", { className: "pill", type: "button", dataset: { mode: "image" }, title: "按住拖动到图片/动图/Canvas/SVG/图集上下载" }, [
+          el("button", { className: "pill", type: "button", dataset: { mode: "image" }, title: "单击框选图片 · 拖到视频上截取当前帧，拖到动图上保存完整动画" }, [
             imageSvg,
-            el("span", { text: "泛图片" })
+            el("span", { text: "图片" })
           ]),
           el("span", { className: "sep" }),
           el("button", { id: "btn-theme", className: "icon-btn", type: "button", title: "切换暗夜模式" }, [
@@ -2595,7 +3055,7 @@
             closeSvg
           ])
         ]),
-        el("div", { id: "tip", className: "tip", text: "拖到媒体或帖子，看到高亮后松手下载" }),
+        el("div", { id: "tip", className: "tip", text: "单击框选，或把按钮拖到媒体上下载" }),
         el("div", { id: "drawer", className: "drawer" }, [
           el("div", { className: "drawer-head" }, [
             el("span", { id: "status-chip", className: "status-chip", text: "● 检测中..." }),

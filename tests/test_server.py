@@ -216,6 +216,10 @@ def test_media_naming_api(tmp_path, monkeypatch):
         st, _, capture = _req(base + "/save-data", "POST", auth, {
             **options, "page_url": page, "title": "海岸 " + page, "svg_text": "<svg/>"})
         assert st == 200 and capture["filename"] == f"album.test_海岸_{stamp}.svg"
+        st, _, frame = _req(base + "/save-data", "POST", auth, {
+            **options, "filename_index": 1, "page_url": page, "title": "画面", "data_url": "data:image/png;base64,iVBORw0KGgo="})
+        assert st == 200 and frame["filename"] == f"album.test_画面_{stamp}_01.png"
+        assert download(url=urls[1], referer=page, filename_index=2) == [f"album.test_b_{stamp}_02 (2).gif"]
     finally:
         srv.shutdown()
         srv.server_close()

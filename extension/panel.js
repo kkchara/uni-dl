@@ -600,7 +600,7 @@ async function init() {
       }
     });
     if (res.ok) {
-      showDirFeedback("已保存视频 / 音频 / 泛图片默认下载目录", "ok");
+      showDirFeedback("已保存视频 / 音频 / 图片默认下载目录", "ok");
       refresh(true);
     } else {
       showDirFeedback(res.error || "保存失败，请确认本机 udl 服务已重启到最新版", "err");

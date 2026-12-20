@@ -58,6 +58,28 @@ def test_task_controls_in_panel_and_dock(tmp_path):
         receive({type:"UNIDL_TOGGLE_DOCK", theme:"dark"}, {}, () => {});
         dock.getElementById("btn-drawer").click();
         await tick();
+        const box = id => dock.getElementById(id).getBoundingClientRect();
+        const bar = box("bar"), drawer = box("drawer");
+        verify(bar.height >= 45 && bar.height <= 48 && drawer.bottom <= innerHeight,
+          "scaled toolbar and drawer must fit");
+        verify(Math.abs(drawer.width - bar.width) < 1 && Math.abs(drawer.left - bar.left) < 1,
+          "drawer not aligned with toolbar");
+        const panelWidth = Math.min(748, document.documentElement.clientWidth);
+        verify(Math.abs(document.querySelector(".page").getBoundingClientRect().width - panelWidth) < 1,
+          "management page scale");
+        const noticeSize = () => ["toast", "toast-dot", "toast-title"].map(id => box(id).height);
+        dock.getElementById("batch-text").value = "https://media.test/sample.mp4";
+        dock.getElementById("btn-batch-video").click();
+        verify(dock.querySelector(".toast.show .toast-dot.busy"), "missing busy indicator");
+        const busy = noticeSize();
+        await tick();
+        verify(events.pop()?.type === "UNIDL_BATCH" && !dock.querySelector(".toast.clickable"), "queue feedback");
+        const queued = noticeSize();
+        receive({type:"UNIDL_TASK_FINISHED", task:{status:"done", title:"sample.mp4"}}, {}, () => {});
+        const complete = noticeSize();
+        verify(box("toast").width >= 286 && complete[0] >= 72 && complete[1] === 34 &&
+          complete.every((v,i) => Math.abs(v - busy[i]) < 1 && Math.abs(v - queued[i]) < 1),
+          "mismatched notice sizing");
         const capture = document.getElementById("input-capture-files");
         verify(!capture.checked && capture.closest("details"), "default file capture");
         capture.click();
@@ -145,7 +167,7 @@ def test_task_controls_in_panel_and_dock(tmp_path):
     proc = subprocess.run(
         [chrome, "--headless", "--dump-dom", f"--user-data-dir={tmp_path / 'isolated'}",
          "--no-first-run", "--disable-extensions", "--disable-background-networking",
-         "--host-resolver-rules=MAP * ~NOTFOUND", "--virtual-time-budget=1000", path.as_uri()],
+         "--host-resolver-rules=MAP * ~NOTFOUND", "--window-size=1100,720", "--virtual-time-budget=1000", path.as_uri()],
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=30,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )

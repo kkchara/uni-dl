@@ -266,20 +266,23 @@ async function handleMergeHls(msg, job) {
 function waitForVideo(video, event, signal, start) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => finish(new Error("加载动图视频或定位帧超时")), 15000);
+    const timer = setTimeout(() => finish(new Error("加载视频或定位帧超时")), 15000);
     const onReady = () => finish();
-    const onError = () => finish(new Error("浏览器无法解码该视频流为 GIF"));
+    const onError = () => finish(new Error("浏览器无法解码该视频源"));
+    const onEncrypted = () => finish(new DOMException("不支持受保护的视频", "NotSupportedError"));
     const onAbort = () => finish(signal.reason);
     function finish(error) {
       clearTimeout(timer);
       video.removeEventListener(event, onReady);
       video.removeEventListener("error", onError);
+      video.removeEventListener("encrypted", onEncrypted);
       signal.removeEventListener("abort", onAbort);
       if (error) reject(error);
       else resolve();
     }
     video.addEventListener(event, onReady);
     video.addEventListener("error", onError);
+    video.addEventListener("encrypted", onEncrypted);
     signal.addEventListener("abort", onAbort);
     try {
       start();
@@ -289,12 +292,95 @@ function waitForVideo(video, event, signal, start) {
   });
 }
 
+// URL suffixes are optional. Keep original GIF/WebP/APNG bytes and animation
+// timing instead of exporting a single composited frame or assuming JPEG.
+function originalImage(source) {
+  let head = "";
+  for (const chunk of source.chunks) {
+    head += String.fromCharCode(...chunk.subarray(0, 16 - head.length));
+    if (head.length === 16) break;
+  }
+  let ext;
+  if (/^GIF8[79]a/.test(head)) ext = "gif";
+  else if (head.startsWith("RIFF") && head.slice(8, 12) === "WEBP") ext = "webp";
+  else if (head.startsWith("\x89PNG\r\n\x1a\n")) ext = "png";
+  else if (head.startsWith("\xff\xd8\xff")) ext = "jpg";
+  else if (/^ftyp(?:avif|avis)/.test(head.slice(4))) ext = "avif";
+  else if (head.startsWith("BM")) ext = "bmp";
+  else if (/^image\/svg\+xml\b/i.test(source.mime)) ext = "svg";
+  if (!ext) return null;
+  const subtype = { jpg: "jpeg", svg: "svg+xml" }[ext] || ext;
+  return { blob: new Blob(source.chunks, { type: "image/" + subtype }), ext };
+}
+
+async function captureFrame(msg, job) {
+  const { signal } = job.controller;
+  const at = msg.frameTime;
+  if (!Number.isFinite(at) || at < 0 || !/^https?:\/\//i.test(msg.url)) throw new Error("视频地址或时间无效");
+  let decoded = false;
+  async function decode(src, crossOrigin) {
+    const video = document.createElement("video");
+    let canvas;
+    video.muted = video.playsInline = true;
+    video.preload = "metadata";
+    if (crossOrigin) video.crossOrigin = "anonymous";
+    try {
+      await waitForVideo(video, "loadedmetadata", signal, () => { video.src = src; });
+      const { videoWidth: w, videoHeight: h, duration } = video;
+      if (!w || !h || !Number.isFinite(duration) || duration <= 0 || at > duration + 0.1 || video.mediaKeys) {
+        throw new DOMException("无法确认该视频的当前帧", "NotSupportedError");
+      }
+      // Allow the media stack to request just metadata and the needed range.
+      await waitForVideo(video, "seeked", signal, () => {
+        video.currentTime = Math.min(at, Math.max(0, duration - 0.001));
+      });
+      if (video.readyState < 2 || Math.abs(video.currentTime - at) > 0.1) {
+        throw new DOMException("无法定位到指定画面", "NotSupportedError");
+      }
+      decoded = true;
+      // This canvas exists only for the synchronous draw and PNG export.
+      checkBudget(w * h * 4);
+      canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(video, 0, 0, w, h);
+      const dataUrl = canvas.toDataURL("image/png");
+      if (!dataUrl.startsWith("data:image/png;base64,")) throw new Error("无法导出当前帧");
+      return { ok: true, dataUrl };
+    } finally {
+      if (canvas) canvas.width = canvas.height = 0;
+      video.removeAttribute("src");
+      video.load();
+    }
+  }
+  try {
+    return await decode(msg.url, true);
+  } catch (err) {
+    signal.throwIfAborted();
+    if (err.name === "NotSupportedError" || (decoded && err.name !== "SecurityError")) throw err;
+  }
+  // Some hosts reject the <video> CORS request. Use the same bounded fetch
+  // as GIF conversion for a direct source; never snapshot the user's screen.
+  const source = await readMedia(msg.url, job);
+  const blob = new Blob(source.chunks, { type: source.mime || "video/mp4" });
+  source.chunks.length = 0;
+  const src = URL.createObjectURL(blob);
+  try { return await decode(src, false); }
+  finally { URL.revokeObjectURL(src); }
+}
+
 async function handleConvertToGif(msg, job) {
   if (typeof document === "undefined") {
     throw new Error("当前浏览器上下文不支持离线 GIF 转码，请启动本机 udl 后台");
   }
   const { signal } = job.controller;
   const source = await readMedia(msg.url, job);
+  const image = originalImage(source);
+  if (image) {
+    if (!["gif", "webp", "avif"].includes(image.ext)) throw new Error("只找到预览图，无法保存完整动图");
+    return image;
+  }
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
@@ -304,27 +390,34 @@ async function handleConvertToGif(msg, job) {
   source.chunks.length = 0;
   try {
     await waitForVideo(video, "loadeddata", signal, () => { video.src = src; });
-    const duration = Number.isFinite(video.duration) && video.duration > 0 ? Math.min(video.duration, 18) : 3;
+    const duration = video.duration;
+    if (!Number.isFinite(duration) || duration <= 0 || !video.videoWidth || !video.videoHeight) {
+      throw new Error("无法确认完整动图时长，请使用本机加速");
+    }
     const scale = Math.min(1, 480 / video.videoWidth, 960 / video.videoHeight);
     const width = Math.max(16, Math.round(video.videoWidth * scale));
     const height = Math.max(16, Math.round(video.videoHeight * scale));
     const fps = duration > 8 ? 10 : 12;
-    const frameCount = Math.max(2, Math.min(160, Math.round(duration * fps)));
-    const delayCs = Math.round(duration * 100 / frameCount);
+    // Limit work, not playback length. Distribute rounding over the entire
+    // animation to prevent a fixed per-frame delay from accumulating drift.
+    const frameCount = Math.max(2, Math.min(600, Math.round(duration * fps)));
+    const totalCs = Math.max(4, Math.round(duration * 100));
+    if (totalCs > frameCount * 65535) throw new Error("动图时长超出编码上限，请使用本机加速");
 
     const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    const encoder = createGifEncoder({ width, height, delayCs });
+    const encoder = createGifEncoder({ width, height });
     for (let i = 0; i < frameCount; i++) {
       signal.throwIfAborted();
-      const t = Math.min(Math.max(0, duration - 0.03), i / frameCount * duration);
+      const t = i === frameCount - 1 ? Math.max(0, duration - 0.001) : i / frameCount * duration;
       if (Math.abs(video.currentTime - t) >= 0.005) {
         await waitForVideo(video, "seeked", signal, () => { video.currentTime = t; });
       }
       ctx.drawImage(video, 0, 0, width, height);
-      reserve(job, encoder.addFrame(ctx.getImageData(0, 0, width, height).data));
+      const delayCs = Math.round((i + 1) * totalCs / frameCount) - Math.round(i * totalCs / frameCount);
+      reserve(job, encoder.addFrame(ctx.getImageData(0, 0, width, height).data, delayCs));
     }
     const blob = new Blob(encoder.finish(), { type: "image/gif" });
     return { blob, ext: "gif", width, height, frameCount };
@@ -370,6 +463,11 @@ export async function runMediaAction(msg) {
   try {
     let result;
     switch (msg.action) {
+      case "captureFrame": return await captureFrame(msg, job);
+      case "fetchImage":
+        result = originalImage(await readMedia(msg.url, job));
+        if (!result) throw new Error("未识别到有效的图片格式");
+        break;
       case "mergeHls": result = await handleMergeHls(msg, job); break;
       case "extractAudio": result = audioFromChunks((await readMedia(msg.url, job)).chunks); break;
       case "convertToGif": result = await handleConvertToGif(msg, job); break;

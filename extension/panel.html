@@ -50,11 +50,11 @@
       <div class="intro-copy">
         <div class="intro-title">网页拖放即下 · 零配置双模引擎</div>
         <p class="intro-desc">
-          在任意普通网页点击工具栏 <strong>uni-dl</strong> 图标（或按 <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>）呼出悬浮条，按住
+          点击 <strong>uni-dl</strong> 图标或按 <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> 呼出悬浮条。单击
           <span class="pill-chip video">视频</span>
           <span class="pill-chip audio">音频</span>
-          <span class="pill-chip image">泛图片</span>
-          中的任意按钮，拖到媒体或帖子上，看到高亮后松手下载。拖回面板即可取消。
+          <span class="pill-chip image">图片</span>
+          中的任意按钮即可框选批量下载，按 <kbd>Esc</kbd> 取消。也可以把按钮直接拖到媒体或帖子上。拖「图片」到普通视频可保存当前帧，拖到动图则保存完整动图。
         </p>
       </div>
       <div class="pref-rows">
@@ -89,7 +89,7 @@
 
     <section class="surface dir-card" id="dir-card">
       <div class="card-head">
-        <span class="section-label inline">默认下载位置（视频 / 音频 / 泛图片）</span>
+        <span class="section-label inline">默认下载位置（视频 / 音频 / 图片）</span>
         <span id="dir-mode-hint" class="hint-text">检测中...</span>
       </div>
 
@@ -108,7 +108,7 @@
           <button type="button" class="btn secondary sm" data-open="audio">打开</button>
         </div>
         <div class="dir-row">
-          <span class="pill-chip image">泛图片</span>
+          <span class="pill-chip image">图片</span>
           <input id="dir-local-image" type="text" placeholder="留空则使用默认总目录" spellcheck="false" />
           <button type="button" class="btn secondary sm" data-pick="image">选择...</button>
           <button type="button" class="btn secondary sm" data-open="image">打开</button>
@@ -130,7 +130,7 @@
           <input id="dir-ext-audio" type="text" placeholder="uni-dl/audio" spellcheck="false" />
         </div>
         <div class="dir-row">
-          <span class="pill-chip image">泛图片</span>
+          <span class="pill-chip image">图片</span>
           <input id="dir-ext-image" type="text" placeholder="uni-dl/image" spellcheck="false" />
         </div>
         <div class="dir-footer">

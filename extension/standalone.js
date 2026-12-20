@@ -1,5 +1,5 @@
 /* Pure-JS Standalone Media Parser & Resolver for uni-dl extension.
- * Enables zero-backend downloads for direct media, broad images (泛图片),
+ * Enables zero-backend downloads for direct media, images and animations,
  * Douyin, Xiaohongshu, Kuaishou, X/Twitter, Bilibili audio/durl, and
  * generic sniffed streams (MP4/WebM/M4A/MP3/HLS) inside Chrome/Edge.
  */
@@ -26,7 +26,7 @@ export function sanitizeFilename(name, maxLen = 72, fallback = "media") {
 
 export function guessExtFromUrl(url, fallback = "bin") {
   if (!url) return fallback;
-  const m = url.match(/\.(mp4|webm|mov|m4v|mkv|ts|m3u8|mp3|m4a|aac|ogg|opus|flac|wav|jpe?g|png|webp|gif|avif|svg|bmp)(?:[?#~&!]|$)/i);
+  const m = url.match(/\.(mp4|webm|mov|m4v|mkv|ts|m3u8|mp3|m4a|aac|ogg|opus|flac|wav|jpe?g|png|apng|webp|gif|avif|svg|bmp|ico|heic|heif)(?:[?#~&!]|$)/i);
   if (m) {
     const ext = m[1].toLowerCase();
     return ext === "jpeg" ? "jpg" : ext;
@@ -48,7 +48,7 @@ export function upgradeImageUrl(rawUrl) {
     // X / Twitter original quality image
     if (host === "pbs.twimg.com" && u.pathname.startsWith("/media/")) {
       u.searchParams.set("name", "orig");
-      if (!u.searchParams.get("format") && !/\.(jpg|jpeg|png|webp|gif)$/i.test(u.pathname)) {
+      if (!u.searchParams.get("format") && !/\.(jpg|jpeg|png|webp|gif|apng|avif)$/i.test(u.pathname)) {
         u.searchParams.set("format", "jpg");
       }
       return u.href;
@@ -71,6 +71,9 @@ export function upgradeImageUrl(rawUrl) {
 
     // Xiaohongshu watermark-free original key
     if (/\.xhscdn\.com$/i.test(host) && u.pathname.includes("!")) {
+      // Forced JPEG output would silently flatten an animated original.
+      if (/\.(?:gif|webp|apng|avif)(?:!|$)/i.test(u.pathname) ||
+          /^(?:gif|webp|apng|avif)$/i.test(u.searchParams.get("format"))) return rawUrl;
       const parts = u.pathname.split("/");
       const token = parts.slice(3).join("/").split("!")[0];
       if (token && token.length > 8) {
@@ -586,10 +589,10 @@ export async function extractKuaishouStandalone(url, mode, liveState, helpers) {
   };
 }
 
-async function fetchTweet(tweetId) {
+async function fetchTweet(tweetId, signal) {
   const token = ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, "");
   const apiUrl = `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&lang=en&token=${token}`;
-  const resp = await fetch(apiUrl);
+  const resp = await fetch(apiUrl, { signal });
   return resp.ok ? resp.json() : null;
 }
 
@@ -601,14 +604,22 @@ function tweetMp4(item) {
 
 // Never widen a single player drop to a whole gallery or an unrelated tab stream.
 export async function resolveTweetVideo(url, index) {
-  const id = url.match(/\/status\/(\d+)/)?.[1];
-  const data = id && await fetchTweet(id).catch(() => null);
+  const match = detectPlatform(url) === "twitter" &&
+    new URL(url).pathname.match(/\/status\/(\d+)(?:\/video\/(\d+))?(?:\/|$)/);
+  if (!match || (index != null && (!Number.isSafeInteger(index) || index < 1)) ||
+      (index != null && match[2] && index !== Number(match[2]))) {
+    throw new Error("未能确认推文媒体位置");
+  }
+  if (index == null && match[2]) index = Number(match[2]);
+  const data = await fetchTweet(match[1], AbortSignal.timeout(8000)).catch(() => null);
   const media = Array.isArray(data?.mediaDetails) ? data.mediaDetails : [];
   const clips = media.filter(item => ["animated_gif", "video"].includes(item.type));
   const selected = index == null ? (clips.length === 1 ? clips[0] : null) : media[index - 1];
-  const direct = clips.includes(selected) && tweetMp4(selected);
-  if (!direct) throw new Error("未能定位该动图，请先播放它，再拖动「泛图片」重试");
-  return direct;
+  if (!clips.includes(selected)) throw new Error("未能定位该媒体，请先播放它，再拖动「图片」重试");
+  const animated = selected.type === "animated_gif";
+  const direct = tweetMp4(selected);
+  if (animated && !direct) throw new Error("未找到该动图的完整地址，请先播放后重试");
+  return { animated, url: direct || "" };
 }
 
 export async function extractTwitterStandalone(url, mode, sniffedStreams) {

@@ -93,6 +93,7 @@ body {
 .hidden { display: none !important; }
 
 .page {
+  zoom: 1.1;
   max-width: 680px;
   margin: 0 auto;
   padding: 24px 18px 40px;
@@ -103,6 +104,8 @@ body {
 
 .topbar {
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   align-items: center;
   justify-content: space-between;
 }
@@ -238,6 +241,7 @@ kbd {
 .batch-card { display: flex; flex-direction: column; gap: 10px; }
 .batch-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -516,6 +520,17 @@ textarea { resize: vertical; min-height: 76px; }
   gap: 10px;
   flex-wrap: wrap;
   margin-top: 2px;
+}
+
+@media (max-width: 490px) {
+  .page { padding: 16px 10px 28px; }
+  .surface:not(.adv-card) { padding: 13px 10px; }
+  .card-head, .queue-title-wrap, .seg-group { flex-wrap: wrap; }
+  .seg-group .seg { flex: auto; }
+  .dir-row { gap: 5px; }
+  .dir-row .btn, .sniff-actions .btn { padding-inline: 6px; }
+  .dir-row .pill-chip { min-width: 40px; }
+  .hint-text, .feedback, .version-banner-text { overflow-wrap: anywhere; }
 }
 
 .filename-editor { border-top: 1px solid var(--border); padding-top: 10px; container-type: inline-size; }

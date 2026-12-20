@@ -154,6 +154,12 @@ class UniDLHTTPServer(ThreadingHTTPServer):
         return self.config.allow_extension_origin and ipaddress.ip_address(self.server_address[0]).is_loopback
 
 
+def _selection_index(body: dict[str, Any]) -> int:
+    """One-based position of a separately submitted item in a selection."""
+    value = body.get("filename_index", 0)
+    return value if type(value) is int and 0 < value < 2**31 else 0
+
+
 class UniDLRequestHandler(BaseHTTPRequestHandler):
     server: UniDLHTTPServer  # type: ignore[assignment]
 
@@ -515,7 +521,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         if template:
             title = re.sub(r"\.(?:jpe?g|png|webp|gif|avif|svg|bmp|ico|heic)$", "", clean_title(title), flags=re.I)
         stem = sanitize_filename(title, max_len=64, fallback="capture")
-        stem = render_stem(bind_template(template, "", page), stem)
+        stem = render_stem(bind_template(template, "", page, _selection_index(body), gallery=True), stem)
 
         svg_text = body.get("svg_text")
         data_url = body.get("data_url")
@@ -632,7 +638,8 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             template = prepare_template(body.get("filename_template", ""), body.get("filename_timestamp", ""))
             if template:
                 title_hint = clean_title(title_hint)
-        gallery = isinstance(body.get("urls"), list)
+        selection = _selection_index(body) if len(urls) == 1 else 0
+        gallery = isinstance(body.get("urls"), list) or bool(selection)
         created = []
         for index, u in enumerate(urls, 1):
             req = DownloadRequest(
@@ -656,7 +663,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                 title_hint=title_hint if len(urls) == 1 else "",
                 media_hint=media_hint,
                 filename_template=bind_template(template, referer if not body.get("text") else "", u,
-                                                index if len(urls) > 1 else 0, gallery),
+                                                index if len(urls) > 1 else selection, gallery),
                 extra_ytdlp_args=list(cfg.extra_ytdlp_args),
                 extra_gallery_args=list(cfg.extra_gallery_args),
             )

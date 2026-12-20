@@ -203,3 +203,85 @@ def test_gif_cancellation_during_seek_releases_source_and_allows_retry():
         assert.equal(resolveObjectURL(video.source), undefined);
         revoke(result.blobUrl);
     """)
+
+
+def test_long_animation_keeps_last_frame_and_full_timing():
+    run_js(r"""
+        let last = 0;
+        class Video extends EventTarget {
+          set src(value) { this.dispatchEvent(new Event("loadeddata")); }
+          get currentTime() { return last; }
+          set currentTime(value) { last = value; this.dispatchEvent(new Event("seeked")); }
+          removeAttribute() {}
+          load() {}
+        }
+        const video = Object.assign(new Video(), {videoWidth:16, videoHeight:16, duration:20.53});
+        const context = { drawImage() {}, getImageData: () => ({data: new Uint8Array(16*16*4)}) };
+        globalThis.document = { createElement: tag => tag === "video" ? video : {getContext: () => context} };
+        globalThis.fetch = async () => new Response("video");
+        const result = await run({action:"convertToGif", url});
+        assert.ok(last > 20.5 && last < 20.53);
+        const data = Buffer.from(await resolveObjectURL(result.blobUrl).arrayBuffer());
+        const gce = Buffer.from([0x21, 0xf9, 4, 4]);
+        let pos = 0, frames = 0, duration = 0;
+        while ((pos = data.indexOf(gce, pos)) >= 0) {
+          frames++;
+          duration += data.readUInt16LE(pos + 4);
+          pos += 8;
+        }
+        assert.equal(frames, 205);
+        assert.equal(duration, 2053);
+        revoke(result.blobUrl);
+        video.duration = Infinity;
+        await assert.rejects(run({action:"convertToGif", url}), /时长/);
+    """)
+
+
+def test_extensionless_animation_bytes_are_not_flattened():
+    run_js(r"""
+        for (const [format, sample] of [["gif","GIF89a"], ["webp","RIFF0000WEBP"]]) {
+          const data = Buffer.from(sample + "\x00\xff", "binary");
+          globalThis.fetch = async () => new Response(new ReadableStream({ start(c) {
+            c.enqueue(data.slice(0, 2)); c.enqueue(data.slice(2)); c.close();
+          }}));
+          const result = await run({action:"fetchImage", url});
+          assert.equal(result.ext, format);
+          assert.deepEqual(Buffer.from(await resolveObjectURL(result.blobUrl).arrayBuffer()), data);
+          revoke(result.blobUrl);
+        }
+        globalThis.fetch = async () => new Response("<html>error</html>");
+        await assert.rejects(run({action:"fetchImage", url}), /图片格式/);
+    """)
+
+
+def test_still_frame_uses_requested_time_and_only_refetches_failed_direct_sources():
+    run_js(r"""
+        let fetches = 0, fail = false, drawn;
+        class Video extends EventTarget {
+          set src(value) {
+            this.dispatchEvent(new Event(fail && value === url ? "error" : "loadedmetadata"));
+          }
+          get currentTime() { return this.time; }
+          set currentTime(t) { this.time = t; this.dispatchEvent(new Event("seeked")); }
+          removeAttribute() {}
+          load() {}
+        }
+        const canvas = {
+          getContext: () => ({drawImage(v, x, y, w, h) {drawn = [v.currentTime, w, h];}}),
+          toDataURL: type => "data:" + type + ";base64,iVBORw0KGgo="
+        };
+        globalThis.document = {createElement: tag => tag === "video" ?
+          Object.assign(new Video(), {videoWidth:64, videoHeight:32, readyState:2, duration:40}) : canvas};
+        globalThis.fetch = async () => { fetches++; return new Response("video"); };
+        for (fail of [false, true]) {
+          const frameTime = fail ? 36.7 : 1.25;
+          const result = await run({action:"captureFrame", url, frameTime});
+          assert.match(result.dataUrl, /^data:image\/png;base64,/);
+          assert.deepEqual(drawn, [frameTime, 64, 32]);
+          assert.deepEqual([canvas.width, canvas.height], [0, 0]);
+          assert.equal(fetches, Number(fail));
+        }
+        fail = false;
+        await assert.rejects(run({action:"captureFrame", url, frameTime:88}), /当前帧/);
+        assert.equal(fetches, 1);
+    """)

@@ -153,6 +153,24 @@ test("saved templates cover galleries, converted clips, inline SVG and pasted li
   assert.ok(downloads.every(d => d.conflictAction === "uniquify"));
 });
 
+test("mixed selections keep a shared timestamp and visual order in each transport", async t => {
+  const {send, drop, downloads, requests} = await setup(t, {}, [],
+    {local: () => Response.json({ok: true, count: 1, tasks: []})});
+  const selectedAt = Date.now();
+  const stamp = globalThis.UniDLFilename.timestamp(new Date(selectedAt));
+  const pick = {mode: "image", title: "选区", regionCount: 2, selectedAt};
+  for (const modePref of ["standalone", "local"]) {
+    await send("UNIDL_SAVE_SETTINGS", {settings: {modePref}});
+    assert.ok((await drop({...pick, regionIndex: 1, targetKind: "canvas",
+      videoFrame: true, dataUrl: "data:image/png;base64,iVBORw0KGgo="})).ok);
+    assert.ok((await drop({...pick, regionIndex: 2, targetKind: "direct-image", url: "https://cdn.test/photo.jpg"})).ok);
+  }
+  assert.deepEqual(downloads.map(d => d.filename), [
+    "uni-dl/image/选区_" + stamp + "_01.png", "uni-dl/image/选区_" + stamp + "_02.jpg"]);
+  const jobs = requests.filter(r => /\/api\/(download|save-data)$/.test(r.url)).map(r => JSON.parse(r.body));
+  assert.deepEqual(jobs.map(j => [j.filename_timestamp, j.filename_index]), [[stamp,1], [stamp,2]]);
+});
+
 test("media requests pass naming metadata to local service, including saved DOM data", async t => {
   const { requests, drop, sniff, send } = await setup(t, { modePref: "local", filenameTemplate: "{title}_{time}" },
     [], { local: () => Response.json({ok: true, count: 1, tasks: []}) });
@@ -186,7 +204,77 @@ test("action supplies the saved theme on first toggle and after reinjection", as
   assert.deepEqual(opened, ["chrome-extension://mock/panel.html#dark"]);
 });
 
+test("unknown X players resolve just one slot; a video is never coerced to an animated GIF", async t => {
+  const clip = (type, id) => ({ type, video_info: { variants: [
+    { content_type: "video/mp4", url: "https://video.twimg.com/" + id + ".mp4" }
+  ] } });
+  const tweet = { mediaDetails: [
+    {type:"photo"}, clip("video","ordinary"), clip("animated_gif","moving")
+  ] };
+  const { send, drop, requests, downloads } = await setup(t, {}, [], { tweet });
+  const url = "https://x.com/user/status/12345";
+  const probe = (twitterMediaIndex, link = url) => send("UNIDL_TWEET_KIND", { url: link, twitterMediaIndex });
+  assert.equal((await probe(1)).ok, false);
+  assert.equal((await probe()).ok, false);
+  assert.equal((await probe(2, url + "/video/3")).ok, false);
+  assert.equal((await probe(3, "https://other.test/status/12345")).ok, false);
+  assert.deepEqual(await probe(2), { ok: true, animated: false, url: "https://video.twimg.com/ordinary.mp4" });
+  assert.deepEqual(await probe(3), { ok: true, animated: true, url: "https://video.twimg.com/moving.mp4" });
+  assert.equal((await probe(undefined, url + "/video/3")).animated, true);
+  const wrong = await drop({ mode:"image", targetKind:"gif-video", url, twitterMediaIndex:2 });
+  assert.equal(wrong.ok, false);
+  assert.equal(downloads.length, 0);
+  assert.ok(!requests.some(r => r.url.endsWith("/api/download")));
+  tweet.mediaDetails.pop();
+  assert.equal((await probe()).animated, false);
+});
+
+test("native GIF and animated WebP bytes are direct downloads; unknown images use the real detected extension", async t => {
+  const { api, drop, messages, downloads } = await setup(t);
+  const raw = api.runtime.sendMessage;
+  api.runtime.sendMessage = async m => ({ ...await raw(m), ext:"gif" });
+  for (const suffix of [".gif", ".webp", ""]) {
+    const result = await drop({ mode:"image", targetKind:"direct-image", url:"https://media.test/art" + suffix });
+    assert.ok(result.ok, result.error);
+  }
+  assert.deepEqual(messages.map(m => m.action), ["fetchImage"]);
+  assert.deepEqual(downloads.slice(0, 2).map(d => d.url), ["https://media.test/art.gif", "https://media.test/art.webp"]);
+  checkDefaultNames(downloads, ["uni-dl/image/media.gif", "uni-dl/image/media.webp", "uni-dl/image/media.gif"]);
+});
+
 for (const modePref of ["standalone", "local"]) {
+  test("video-frame saves only the requested PNG through " + modePref, async t => {
+    const dataUrl = "data:image/png;base64,iVBORw0KGgo=";
+    const { api, drop, requests, messages, downloads } = await setup(t, { modePref }, [], {
+      local: () => Response.json({ ok: true, filename: "still.png" })
+    });
+    const payload = { mode:"image", targetKind:"video-frame", url:mediaUrl, frameTime:26.52 };
+    const raw = api.runtime.sendMessage;
+    api.runtime.sendMessage = async m => {
+      const res = await raw(m);
+      return m.action === "captureFrame" ? { ok:true, dataUrl } : res;
+    };
+    for (const invalid of [{url:"blob:private"}, {url:stream.url+".m3u8"}, {frameTime:-1}, {frameTime:NaN}]) {
+      assert.equal((await drop({...payload,...invalid})).ok, false);
+    }
+    const res = await drop(payload);
+    assert.ok(res.ok, res.error);
+    assert.deepEqual([messages[0].action,messages[0].frameTime,messages[0].url], ["captureFrame",26.52,mediaUrl]);
+    assert.ok(!requests.some(r => r.url.endsWith("/api/download")));
+    if (modePref === "local") {
+      assert.equal(downloads.length, 0);
+      assert.equal(JSON.parse(requests.find(r => r.url.endsWith("/api/save-data")).body).data_url, dataUrl);
+    } else {
+      assert.deepEqual(messages.map(m=>m.action), ["captureFrame", "createBlob"]);
+      assert.equal(messages[1].dataUrl, dataUrl);
+      checkDefaultNames(downloads, ["uni-dl/image/media.png"]);
+    }
+    api.runtime.sendMessage = async () => ({ok:false, error:"no frame"});
+    assert.equal((await drop(payload)).ok, false);
+    assert.ok(!requests.some(r => r.url.endsWith("/api/download")));
+    assert.equal(downloads.length, modePref === "local" ? 0 : 1);
+  });
+
   test("a single X GIF is resolved by media position in " + modePref, async t => {
     const clip = id => ({ type: "animated_gif", video_info: { variants: [
       { content_type: "video/mp4", url: "https://video.twimg.com/tweet_video/" + id + ".mp4" }

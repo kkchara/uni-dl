@@ -29,8 +29,8 @@ def test_dock_hit_testing(tmp_path):
     chrome = _chromium()
     if not chrome:
         pytest.skip("Chromium not installed")
-    # Only the extension messaging APIs are doubled. Hit testing, Shadow DOM,
-    # drawer geometry and the pointer handlers all run in the browser.
+    # Hit testing, Shadow DOM, PNG encoding and pointer handlers all run in the
+    # browser. Extension messages and the decoded video source are simulated.
     dock = (Path(__file__).parents[1] / "extension/dock.js").read_text(encoding="utf-8")
     page = r"""
     <!doctype html><meta charset="utf-8">
@@ -44,7 +44,7 @@ def test_dock_hit_testing(tmp_path):
       button { width: 100px; height: 60px }
     </style>
     <body><script>
-    const submitted = [];
+    const submitted = [], probes = [];
     const attach = Element.prototype.attachShadow;
     Element.prototype.attachShadow = function (options) {
       const shadow = attach.call(this, options);
@@ -59,6 +59,10 @@ def test_dock_hit_testing(tmp_path):
         onMessage: {addListener: fn => { window.receive = fn; }},
         sendMessage(msg, reply) {
           if (msg.type === "UNIDL_DROP_DOWNLOAD") submitted.push(msg.payload);
+          if (msg.type === "UNIDL_TWEET_KIND") {
+            probes.push([msg.url, msg.twitterMediaIndex]);
+            return reply({ok:false, error:"offline"});
+          }
           reply({ok: true, engineMode: "standalone", tasks: [], settings: {}});
         }
       },
@@ -130,18 +134,57 @@ def test_dock_hit_testing(tmp_path):
         Object.defineProperty(el, "poster", {value: el.dataset.poster});
       }
     }
+    // Supply a known decoded frame without a network or platform video codec.
+    // Preserve real canvas drawing/PNG encoding, and record the sampled video.
+    const draws = seen.draws = [];
+    const drawImage = CanvasRenderingContext2D.prototype.drawImage;
+    CanvasRenderingContext2D.prototype.drawImage = function(source, ...args) {
+      if (source instanceof HTMLVideoElement) {
+        draws.push([source.id, this.canvas.width, this.canvas.height]);
+        this.fillStyle = "#6020ef";
+        this.fillRect(0, 0, this.canvas.width, this.canvas.height);
+      } else drawImage.call(this, source, ...args);
+    };
+    function loaded(id, protectedVideo = false) {
+      const video = document.getElementById(id);
+      Object.defineProperties(video, {videoWidth:{value:720}, videoHeight:{value:406}, readyState:{value:4},
+        mediaKeys:{value:protectedVideo ? {} : null}});
+    }
+    function frameDrop(id) {
+      const p = drop(id, "image");
+      seen[id+"-frame"] = p && [p.targetKind, p.videoFrame, !!p.url, p.dataUrl?.startsWith("data:image/png;base64,iVBOR")];
+    }
     fixture('<section><video data-src="clip.mp4"></video><p id="unrelated">Other text</p>' +
       '<a id="nav" href="/settings">Settings</a><a id="media" href="/a.mp4">Movie</a>' +
       '<a id="photo" href="/photo.jpg">Photo</a><a id="post" href="https://youtu.be/abc">Watch</a></section>');
     check("unrelated"); check("unrelated", "image"); check("nav", "video"); check("media"); check("photo");
-    check("photo", "image"); check("post");
+    check("photo", "image"); check("post"); check("media", "image");
     fixture('<video id="clip" data-src="clip.mp4"></video><a id="music" href="/tune.flac">Song</a><button id="like">赞</button>');
     const video = document.getElementById("clip");
     Object.defineProperties(video, {
       videoWidth: {value: 1920}, videoHeight: {value: 1080}, duration: {value: 222.7}
     });
     for (const mode of ["video", "audio", "image"]) checkPreview("clip", mode);
+    check("clip", "image");  // Unready. Never fall back to saving the entire video.
     checkPreview("music", "audio", true);
+    fixture('<video id="loop" autoplay muted loop data-src="clip.mp4"></video>' +
+      '<video id="locked" data-src="film.mp4"></video>' +
+      '<video id="tenor" data-src="https://media.tenor.com/id/animation.mp4"></video>');
+    loaded("loop"); loaded("locked", true);
+    checkPreview("loop"); checkPreview("tenor");
+    frameDrop("loop"); check("locked", "image"); check("tenor", "image");
+    // Only the player being dropped on can supply cross-origin frame data.
+    const encode = HTMLCanvasElement.prototype.toDataURL;
+    const loop = document.getElementById("loop");
+    Object.defineProperty(loop, "currentTime", {value: 2.625});
+    HTMLCanvasElement.prototype.toDataURL = () => { throw new DOMException("tainted", "SecurityError"); };
+    const fallback = drop("loop", "image");
+    seen.frameFallback = [fallback?.targetKind, fallback?.url, fallback?.frameTime];
+    HTMLCanvasElement.prototype.toDataURL = encode;
+    fixture('<a href="https://media.test/cat.gif"><img id="still" data-src="still.png"></a>' +
+      '<img id="animated" data-src="cat.gif" srcset="small.jpg 2x">' +
+      '<div class="gif-player"><video id="marked" data-src="cat.mp4"></video></div>');
+    check("still", "image"); check("animated", "image"); check("marked", "image");
     fixture('<img id="full" data-src="original.png"><img id="thumb" data-src="https://pbs.twimg.com/media/foo?name=small">' +
       '<img id="metadataUnknown" data-src="other.jpg">');
     for (const id of ["full", "thumb"]) {
@@ -152,10 +195,11 @@ def test_dock_hit_testing(tmp_path):
     fixture('<article><p id="longList">Albums</p>' +
       Array.from({length:36}, (_,i) => '<img data-src="/' + i + '.jpg">').join("") + '</article>');
     checkPreview("longList");
-    fixture('<div class="follow-feed"><div class="player"><video data-src="clip.mp4" style="pointer-events:none"></video>' +
+    fixture('<div class="follow-feed"><div class="player"><video id="behind" data-src="clip.mp4" style="pointer-events:none"></video>' +
       '<div class="cover" id="overlay"></div><button class="cover" aria-label="点赞">' +
       '<svg id="icon" width="40" height="40"><rect width="40" height="40"/></svg></button></div></div>');
-    check("overlay"); check("overlay", "image");
+    loaded("behind");
+    check("overlay"); frameDrop("overlay");
     for (const mode of ["image", "audio", "video"]) check("icon", mode);
     fixture('<article><p id="caption">Gallery</p><img data-src="one.jpg" id="first"><img data-src="two.jpg"></article>');
     checkPreview("caption");
@@ -234,6 +278,19 @@ def test_dock_hit_testing(tmp_path):
     gifDrop("idleGif");
     const indexed = drop("indexedGif", "image");
     seen.indexedGif = indexed ? [indexed.mode, indexed.targetKind, indexed.twitterMediaIndex, indexed.url] : null;
+    // X uses the same video player for both ordinary videos and GIFs.
+    fixture('<article><a href="/test/status/9950">Time</a><div data-testid="videoPlayer">' +
+      '<video id="normalTweet" loop muted data-src="https://video.twimg.com/ext_tw_video/9950/vid/normal.mp4"></video>' +
+      '<video id="normalBlob" data-src="blob:https://x.com/clip" data-poster="https://pbs.twimg.com/ext_tw_video_thumb/9950/abc.jpg"></video>' +
+      '<video id="unknown" data-src="blob:https://x.com/unknown"></video></div></article>');
+    loaded("normalTweet"); loaded("normalBlob");
+    frameDrop("normalTweet"); frameDrop("normalBlob"); checkPreview("unknown");
+    seen.beforeRelease = probes.length;
+    fixture('<article><a href="/test/status/9950">Time</a>' +
+      '<a href="/test/status/9950/video/2" data-testid="videoPlayer">' +
+      '<video id="ambiguous" data-src="blob:https://x.com/unknown"></video></a></article>');
+    check("ambiguous", "image");
+    seen.probes = probes;
     useSite("https://www.douyin.com/?modal_id=123456789012345678");
     fixture('<article data-e2e="feed-active-video" data-e2e-vid="123456789012345678">' +
       '<p id="douyin">Clip</p></article><p id="other">Other text</p>');
@@ -325,12 +382,14 @@ def test_dock_hit_testing(tmp_path):
     const pill = panel.querySelector(".pill[data-mode=audio]");
     point(pill, "pointerdown", start);
     point(window, "pointerup", start);
-    seen.quickClick = submitted.pop()?.targetKind;
+    seen.quickClick = [submitted.length, !!panel.getElementById("region-layer")];
+    window.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape"}));
+    seen.quickClick.push(!panel.getElementById("region-layer"));
     const toast = panel.getElementById("toast");
     const size = () => [toast.offsetWidth, toast.offsetHeight, parseFloat(getComputedStyle(panel.getElementById("toast-title")).fontSize)];
     const waiting = size();
     receive({type: "UNIDL_TASK_FINISHED", task: {status:"done", title:"clip.mp4"}}, {}, () => {});
-    seen.completion = [toast.matches(".show.clickable"), size().every((v,i) => v > waiting[i]),
+    seen.completion = [toast.matches(".show.clickable"), size().every((v,i) => v === waiting[i]),
                        toast.textContent.includes("clip.mp4"), !panel.querySelector(".drag-trail")];
     document.body.replaceChildren();
     const result = document.createElement("pre");
@@ -352,7 +411,10 @@ def test_dock_hit_testing(tmp_path):
     assert hits["previews"] == {
         "clip-video": "当前 1920×1080 · 03:42",
         "clip-audio": "提取音轨 · 03:42",
-        "clip-image": "生成 GIF · 前 18 秒",
+        "clip-image": "截取当前帧 · 1920×1080",
+        "loop-image": "截取当前帧 · 720×406",
+        "tenor-image": "保存完整 GIF",
+        "unknown-image": "识别动图或视频画面",
         "music-audio": "保存音频",
         "full-image": "保存 PNG · 3840×2160",
         "thumb-image": "优先原图 · 当前 3840×2160",
@@ -371,7 +433,16 @@ def test_dock_hit_testing(tmp_path):
                    "menu-image", "frame-audio"):
         assert hits[target] is None, (target, hits[target])
     assert hits["overlay-audio"] == ["media-url", "https://media.test/clip.mp4"]
-    assert hits["overlay-image"] == ["gif-video", "https://media.test/clip.mp4"]
+    assert hits["media-image"] is hits["clip-image"] is hits["locked-image"] is None
+    assert hits["draws"] == [[name, 720, 406] for name in ["loop", "loop", "behind", "normalTweet", "normalBlob"]]
+    assert hits["frameFallback"] == ["video-frame", "https://media.test/clip.mp4", 2.625]
+    assert hits["beforeRelease"] == 0 and hits["ambiguous-image"] is None
+    assert hits["probes"] == [["https://x.com/test/status/9950", 2]]
+    for name in ["loop", "overlay", "normalTweet", "normalBlob"]:
+        assert hits[name + "-frame"] == ["canvas", True, False, True]
+    assert hits["still-image"] == hits["animated-image"] == ["direct-image", "https://media.test/cat.gif"]
+    assert hits["tenor-image"] == ["gif-video", "https://media.tenor.com/id/animation.mp4"]
+    assert hits["marked-image"] == ["gif-video", "https://media.test/cat.mp4"]
     assert hits["media-audio"] == ["media-url", "https://media.test/a.mp4"]
     assert hits["photo-image"] == ["direct-image", "https://media.test/photo.jpg"]
     assert hits["post-audio"] == ["permalink", "https://youtu.be/abc"]
@@ -418,4 +489,4 @@ def test_dock_hit_testing(tmp_path):
     assert hits["cancelZone"] == [True, "拖动到此处取消", True]
     assert hits["drawerRestored"]
     assert hits["canceled"] == [0, True, True]
-    assert hits["quickClick"] == "page"
+    assert hits["quickClick"] == [0, True, True]

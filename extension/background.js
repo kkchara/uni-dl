@@ -1115,7 +1115,7 @@ async function addTempHeaderRule(url, headersObj, purpose = "fetch") {
       condition.resourceTypes = ["other", "media", "image", "xmlhttprequest"];
     } else {
       condition.initiatorDomains = [new URL(chrome.runtime.getURL("/")).hostname];
-      condition.resourceTypes = ["xmlhttprequest"];
+      condition.resourceTypes = purpose === "frame" ? ["media", "xmlhttprequest"] : ["xmlhttprequest"];
     }
     if (purpose === "hls") {
       // Child playlists and segments use different paths on the media host.
@@ -1234,15 +1234,40 @@ function releaseBlobUrl(blobUrl) {
 async function callOffscreen(payload) {
   if (HAS_OFFSCREEN_API) await ensureOffscreen();
   try {
-    assertTaskRunning(payload.taskId);
+    // A frame is resolved before creating a task, just like a DOM canvas capture.
+    const frame = payload.action === "captureFrame";
+    if (!frame) assertTaskRunning(payload.taskId);
     const resp = HAS_OFFSCREEN_API
       ? await chrome.runtime.sendMessage({ target: "unidl-offscreen", ...payload })
       : await runMediaAction(payload);
     if (resp?.canceled) throw new DOMException("任务已取消", "AbortError");
-    if (!resp?.ok || !resp.blobUrl) throw new Error(resp?.error || "浏览器离线媒体处理失败");
+    if (!resp?.ok || (frame ? !resp.dataUrl?.startsWith("data:image/png;base64,") : !resp.blobUrl)) {
+      throw new Error(resp?.error || "浏览器离线媒体处理失败");
+    }
     return resp;
   } finally {
     scheduleOffscreenClose();
+  }
+}
+
+async function captureFrame(payload) {
+  if (payload.mode !== "image" || !resourceKey(payload.url) ||
+      !Number.isFinite(payload.frameTime) || payload.frameTime < 0 ||
+      /\.(?:m3u8|mpd)(?:[?#]|$)/i.test(payload.url)) {
+    throw new Error("无法直接读取该视频的当前帧，请先播放视频再试");
+  }
+  const headers = { referer: isHttpUrl(payload.pageUrl) ? payload.pageUrl : "" };
+  const rule = await addTempHeaderRule(payload.url, headers, "frame");
+  inFlightStandaloneJobs++;
+  syncToolbarAnimation("standalone");
+  try {
+    const { dataUrl } = await callOffscreen({ action: "captureFrame", url: payload.url, frameTime: payload.frameTime });
+    // Never let an inaccessible frame fall through to video/page or GIF download.
+    return { ...payload, targetKind: "canvas", dataUrl, videoFrame: true };
+  } finally {
+    inFlightStandaloneJobs--;
+    syncToolbarAnimation();
+    await removeHeaderRule(rule);
   }
 }
 
@@ -1445,6 +1470,10 @@ async function executeStandaloneItem(item, stem, mode, pageUrl, tabId) {
     action = "convertUgoira";
     engine = "standalone-ugoira";
     message = "正在按原始帧间隔合成 Pixiv 动图...";
+  } else if (item.kind === "image" && !item.ext) {
+    action = "fetchImage";
+    engine = "standalone";
+    message = "正在读取原图...";
   } else if (item.convertToGif || (mode === "image" && isVideo)) {
     action = "convertToGif";
     engine = "standalone-gif";
@@ -1485,14 +1514,18 @@ async function executeStandaloneItem(item, stem, mode, pageUrl, tabId) {
     const filename = `${stem}.${output.ext}`;
     await triggerBrowserDownload({ ...target, blobUrl: output.blobUrl, filename });
     let detail = `已无损提取 .${output.ext} 音轨`;
-    if (mode === "image") detail = `${filename} (${output.frameCount} 帧)`;
+    if (mode === "image") detail = output.frameCount ? `${filename} (${output.frameCount} 帧)` : filename;
     else if (isHls && mode !== "audio") detail = `${output.segmentCount} 分片合并完成`;
     return { ok: true, count: 1, engine, detail };
   });
 }
 
 function localNaming(settings) {
-  return { filename_template: settings.filenameTemplate, filename_timestamp: filenames.timestamp() };
+  return {
+    filename_template: settings.filenameTemplate,
+    filename_timestamp: settings.selection?.timestamp || filenames.timestamp(),
+    filename_index: settings.selection?.index
+  };
 }
 
 async function runStandaloneDownload(payload, tabId, settings, batch = {}) {
@@ -1507,6 +1540,7 @@ async function runStandaloneDownload(payload, tabId, settings, batch = {}) {
 }
 
 async function _runStandaloneDownloadInner(payload, tabId, settings, batch) {
+  if (settings.selection) batch = settings.selection;
   const mode = payload.mode || "video"; // video | audio | image
   const pageUrl = payload.pageUrl || "";
   const titleBase = payload.filenameHint || payload.title || "media";
@@ -1523,7 +1557,7 @@ async function _runStandaloneDownloadInner(payload, tabId, settings, batch) {
     return filenames.format(settings.filenameTemplate, {
       title: title.replace(/https?:\/\/\S+/gi, "").trim()
         .replace(/\.(?:mp4|mov|m4v|webm|mp3|m4a|aac|gif|jpe?g|png|webp|avif|svg)$/i, ""),
-      site, timestamp, index: total > 1 ? index : batch.index || 1, total
+      site, timestamp, index: total > 1 ? index : batch.index || 1, total: Math.max(total, batch.total || 1)
     });
   }
 
@@ -1533,7 +1567,7 @@ async function _runStandaloneDownloadInner(payload, tabId, settings, batch) {
     const match = payload.dataUrl?.match(/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml|avif)/i);
     const ext = isSvg ? "svg" : (match?.[1] || "png").toLowerCase().replace("jpeg", "jpg").replace("svg+xml", "svg");
     const filename = `${stem()}.${ext}`;
-    const label = isSvg ? "SVG 矢量图" : payload.targetKind === "canvas" ? "Canvas 图像" : "内嵌图片";
+    const label = isSvg ? "SVG 矢量图" : payload.videoFrame ? "视频当前帧 PNG" : payload.targetKind === "canvas" ? "Canvas 图像" : "内嵌图片";
     const engine = isSvg ? "standalone-svg" : "standalone-dom";
     return withStandaloneTask({ title: filename, url: pageUrl, engine, mode: "image" }, async (taskId) => {
       const data = isSvg ? { text: payload.svgText, mime: "image/svg+xml;charset=utf-8" } : { dataUrl: payload.dataUrl };
@@ -1547,7 +1581,7 @@ async function _runStandaloneDownloadInner(payload, tabId, settings, batch) {
   if (payload.targetKind === "direct-image" && isHttpUrl(payload.url)) {
     const orig = upgradeImageUrl(payload.url);
     const res = await executeStandaloneItem(
-      { url: orig, ext: payload.streamExt || guessExtFromUrl(orig, "jpg"), kind: "image", referer: pageUrl },
+      { url: orig, ext: payload.streamExt || guessExtFromUrl(orig, ""), kind: "image", referer: pageUrl },
       stem(),
       "image",
       pageUrl,
@@ -1560,7 +1594,7 @@ async function _runStandaloneDownloadInner(payload, tabId, settings, batch) {
     const cleanUrls = [...new Set(payload.urls.filter(isHttpUrl).map(upgradeImageUrl))].slice(0, 30);
     for (let i = 0; i < cleanUrls.length; i++) {
       await executeStandaloneItem(
-        { url: cleanUrls[i], ext: guessExtFromUrl(cleanUrls[i], "jpg"), kind: "image", referer: pageUrl },
+        { url: cleanUrls[i], ext: guessExtFromUrl(cleanUrls[i], ""), kind: "image", referer: pageUrl },
         stem(titleBase, i + 1, cleanUrls.length),
         "image",
         pageUrl,
@@ -1795,6 +1829,14 @@ async function captureFile(msg, sender) {
 
 async function handleDropAction(payload, tabId) {
   const settings = await getSettings();
+  // A box selection uses the same per-resource pipeline as a drag, but shares
+  // one timestamp and a stable position across frames, images and conversions.
+  const { regionIndex, regionCount, selectedAt } = payload;
+  if (Number.isSafeInteger(regionCount) && Number.isSafeInteger(regionIndex) &&
+      regionCount > 1 && regionIndex > 0 && regionIndex <= regionCount) {
+    const date = new Date(Number.isFinite(selectedAt) && Math.abs(Date.now() - selectedAt) < 86400000 ? selectedAt : Date.now());
+    settings.selection = { index: regionIndex, total: regionCount, timestamp: filenames.timestamp(date) };
+  }
   const mode = payload.mode || "video"; // video | audio | image
   const localReady = await canUseLocalBoost(settings, true);
 
@@ -1803,13 +1845,15 @@ async function handleDropAction(payload, tabId) {
     throw new Error("正在换链，请连接本机服务并重新拖动到同一视频，或先取消换链");
   }
 
-  if (mode === "image") payload = await resolvePixivImage(payload, fetchTextWithHeaders);
+  if (payload.targetKind === "video-frame") payload = await captureFrame(payload);
+  else if (mode === "image") payload = await resolvePixivImage(payload, fetchTextWithHeaders);
 
   // Resolve a single X player before selecting either transport. Never submit
   // the whole tweet URL for an individual GIF, including in local boost mode.
   if (mode === "image" && payload.targetKind === "gif-video" && !payload.isSingleDirect &&
       detectPlatform(payload.url) === "twitter") {
-    const url = await resolveTweetVideo(payload.url, payload.twitterMediaIndex);
+    const { animated, url } = await resolveTweetVideo(payload.url, payload.twitterMediaIndex);
+    if (!animated) throw new Error("该媒体是普通视频，请在播放画面上拖动「图片」截取当前帧");
     payload = { ...payload, url, isSingleDirect: true };
   }
 
@@ -1873,9 +1917,8 @@ async function handleDropAction(payload, tabId) {
     const rawTargetUrl = isHttpUrl(payload.url) ? payload.url : payload.pageUrl;
     const targetUrl = payload.targetKind === "direct-image" ? upgradeImageUrl(rawTargetUrl) : rawTargetUrl;
     if (isHttpUrl(targetUrl)) {
-      // Whenever user dragged「泛图片」(mode === "image"), ALWAYS enable as_gif=true so
-      // Twitter/X GIFs, Pixiv Ugoira, Imgur, Tenor, Giphy, and LivePhotos save as genuine .gif (never .mp4)
-      // while static JPG/PNG/WebP images pass through untouched!
+      // Ordinary video frames are already PNGs above. Image/album requests
+      // retain the animation conversion policy for video-backed GIFs.
       const asGif = mode === "image";
       let mediaHint = "page";
       if (payload.targetKind === "ugoira") mediaHint = "ugoira";
@@ -2253,6 +2296,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "UNIDL_FILE_CLICK") {
     captureFile(msg, sender).then(sendResponse).catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (msg.type === "UNIDL_TWEET_KIND") {
+    resolveTweetVideo(msg.url, msg.twitterMediaIndex)
+      .then(media => sendResponse({ ok: true, ...media }))
+      .catch(err => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 
