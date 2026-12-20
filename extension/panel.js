@@ -471,6 +471,62 @@ async function refresh(force = false) {
   return null;
 }
 
+// Initialize only once so polling the queue never resets an unfinished edit.
+function initFilenameEditor(template) {
+  const naming = globalThis.UniDLFilename;
+  const editor = $("filename-editor");
+  if (!naming || !editor) return;
+  const input = $("input-filename-template");
+  const save = $("btn-save-template");
+  const notice = $("filename-feedback");
+  const sample = { title: "潮汐", site: "example.com", index: 1, timestamp: naming.timestamp() };
+  let saved = template || naming.DEFAULT_TEMPLATE;
+  let saving = false;
+
+  function update() {
+    const value = input.value.trim();
+    const error = naming.validate(value);
+    const changed = value !== saved;
+    $("filename-preview").textContent = error ? "模板待修正"
+      : `${changed ? "未保存" : "示例"} · ${naming.format(value, sample)}.mp4`;
+    input.setAttribute("aria-invalid", String(!!error));
+    notice.textContent = error;
+    notice.className = error ? "feedback err" : "feedback hidden";
+    save.disabled = saving || !changed || !!error;
+  }
+
+  input.value = saved;
+  input.oninput = update;
+  editor.querySelectorAll("[data-part]").forEach(btn => {
+    btn.title = `{${btn.dataset.part}}`;
+    btn.onclick = () => {
+      input.setRangeText(btn.title, input.selectionStart, input.selectionEnd, "end");
+      input.focus();
+      update();
+    };
+  });
+  $("btn-reset-template").onclick = () => {
+    input.value = naming.DEFAULT_TEMPLATE;
+    input.focus();
+    update();
+  };
+  $("filename-form").onsubmit = async ev => {
+    ev.preventDefault();
+    if (save.disabled) return;
+    const value = input.value.trim();
+    saving = save.disabled = true;
+    const res = await sendMsg({ type: "UNIDL_SAVE_SETTINGS", settings: { filenameTemplate: value } });
+    saving = false;
+    if (res.ok) saved = value;
+    update();
+    if (input.value.trim() !== value) return;
+    notice.textContent = res.ok ? "已保存模板，对新下载的媒体生效" : res.error || "保存模板失败";
+    notice.className = res.ok ? "feedback ok" : "feedback err";
+  };
+  update();
+  editor.classList.remove("hidden");
+}
+
 async function init() {
   try {
     const stored = await chrome.storage.local.get({ theme: "auto" });
@@ -490,6 +546,7 @@ async function init() {
   });
 
   const state = await refresh(true);
+  initFilenameEditor(state?.settings?.filenameTemplate);
   if (state?.settings) {
     $("input-endpoint").value = state.settings.endpoint || "http://127.0.0.1:17890";
     $("input-token").value = state.settings.token || "";

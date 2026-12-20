@@ -63,6 +63,30 @@ def test_task_controls_in_panel_and_dock(tmp_path):
         capture.click();
         await document.getElementById("btn-save-settings").onclick();
         verify(events.pop().settings.captureFiles, "capture toggle not saved");
+        const editor = document.getElementById("filename-editor");
+        editor.open = true;
+        editor.style.width = "254px";
+        const template = document.getElementById("input-filename-template");
+        const save = document.getElementById("btn-save-template");
+        const preview = document.getElementById("filename-preview");
+        verify(template.value === "{title}_{timestamp}" && /_\d{8}_\d{6}_\d{3}\.mp4$/.test(preview.textContent),
+          "default timestamp preview");
+        template.setSelectionRange(0, template.value.length);
+        editor.querySelector('[data-part="site"]').click();
+        editor.querySelector('[data-part="index"]').click();
+        await refresh();
+        verify(template.value === "{site}{index}" && preview.textContent.includes("example.com01.mp4"),
+          "template insertion and unsaved edit during queue refresh");
+        save.click();
+        await tick();
+        verify(events.pop()?.settings.filenameTemplate === template.value && save.disabled, "template save");
+        template.value = "../{title}";
+        template.dispatchEvent(new Event("input"));
+        verify(save.disabled && template.getAttribute("aria-invalid") === "true", "invalid template");
+        document.getElementById("btn-reset-template").click();
+        verify(!save.disabled && template.value === "{title}_{timestamp}" && !events.length, "template reset before save");
+        verify(editor.offsetWidth && editor.scrollWidth <= editor.clientWidth, "narrow template controls overflow");
+        editor.open = false;
         for (const ui of [document, dock]) {
           const row = i => ui.getElementById("task-list").children[i];
           const press = async (container, label) => {

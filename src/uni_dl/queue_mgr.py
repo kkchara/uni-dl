@@ -61,6 +61,7 @@ class TaskRecord:
     resumable: bool | None = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    filename_template: str = ""
 
     @property
     def direct(self) -> bool:
@@ -72,10 +73,13 @@ class TaskRecord:
 
     def direct_request(self) -> DownloadRequest:
         return DownloadRequest(self.url, self.output_dir, engine="direct", quality=self.quality,
-                               media_hint=self.media_hint, title_hint=self.title, transfer_id=self.id)
+                               media_hint=self.media_hint, title_hint=self.title, transfer_id=self.id,
+                               filename_template=self.filename_template)
 
     def to_dict(self) -> dict[str, Any]:
-        return dict(asdict(self), can_pause=self.can_pause, can_resume=self.status == "paused",
+        public = asdict(self)
+        public.pop("filename_template")
+        return dict(public, can_pause=self.can_pause, can_resume=self.status == "paused",
                     can_promote=self.status == "queued",
                     can_refresh=self.direct and self.status == "failed" and bool(_resource(self.url)))
 
@@ -156,6 +160,8 @@ class QueueManager:
 
     def _snapshot(self, rec: TaskRecord) -> dict[str, Any]:
         row = asdict(rec)
+        if not rec.direct or not rec.filename_template or rec.status in ("done", "canceled"):
+            row.pop("filename_template")
         req = self._requests.get(rec.id)
         if rec.id in self._interrupted:
             row["status"] = "running"
@@ -232,6 +238,7 @@ class QueueManager:
             as_gif=req.as_gif,
             quality=req.quality,
             media_hint=req.media_hint,
+            filename_template=req.filename_template,
         )
         with self._lock:
             self._enqueue(rec, replace(req, transfer_id=tid if rec.direct else ""))

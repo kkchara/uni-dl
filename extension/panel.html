@@ -6,6 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>uni-dl 拖放下载器</title>
   <script src="panel.js"></script>
+  <script src="filename.js" defer></script>
   <link rel="stylesheet" href="panel.css" />
 </head>
 <body>
@@ -139,6 +140,32 @@
       </div>
 
       <div id="dir-feedback" class="feedback hidden"></div>
+
+      <details id="filename-editor" class="filename-editor hidden">
+        <summary>
+          <span>媒体文件名模板</span>
+          <span id="filename-preview" class="hint-text" aria-live="polite"></span>
+        </summary>
+        <form id="filename-form">
+          <div class="dir-row">
+            <input id="input-filename-template" type="text" spellcheck="false" autocomplete="off"
+                   aria-label="媒体文件名模板" aria-describedby="filename-preview filename-hint filename-feedback" />
+            <button id="btn-save-template" type="submit" class="btn primary sm">保存模板</button>
+          </div>
+          <div class="filename-parts" role="group" aria-label="在光标处插入变量">
+            <span class="hint-text">插入</span>
+            <button type="button" class="ghost-btn" data-part="title">标题</button>
+            <button type="button" class="ghost-btn" data-part="site">站点</button>
+            <button type="button" class="ghost-btn" data-part="index">序号</button>
+            <button type="button" class="ghost-btn" data-part="timestamp">时间戳</button>
+            <button type="button" class="ghost-btn" data-part="date">日期</button>
+            <button type="button" class="ghost-btn" data-part="time">时间</button>
+            <button id="btn-reset-template" type="button" class="ghost-btn">恢复默认</button>
+          </div>
+          <div id="filename-hint" class="hint-text">两种下载模式共用，自动添加扩展名。默认时间戳精确到毫秒。</div>
+          <div id="filename-feedback" role="status" class="feedback hidden"></div>
+        </form>
+      </details>
     </section>
 
     <section class="surface batch-card">

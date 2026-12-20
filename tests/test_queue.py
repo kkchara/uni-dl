@@ -171,8 +171,9 @@ def test_restart_only_replays_unfinished_public_transfers_with_checkpoints(tmp_p
     monkeypatch.setattr(router, "execute", interrupted)
     mgr = QueueManager(1, path)
     url = "https://example.test/"
+    pattern = "{title}_20261220_081212_345"
     try:
-        public = mgr.submit(DownloadRequest(url + "a.mp4", str(tmp_path)))
+        public = mgr.submit(DownloadRequest(url + "a.mp4", str(tmp_path), filename_template=pattern))
         assert started.wait(2)
         queued = mgr.submit(DownloadRequest(url + "b.mp4", str(tmp_path)))
         paused = mgr.submit(DownloadRequest(url + "c.mp4", str(tmp_path)))
@@ -180,6 +181,7 @@ def test_restart_only_replays_unfinished_public_transfers_with_checkpoints(tmp_p
         # A generic word like "private" also occurs in macOS temporary paths.
         secret = "udl-test-secret-83d2"
         signed = mgr.submit(DownloadRequest(url + f"d.mp4?sig={secret}", str(tmp_path),
+                                           filename_template=pattern,
                                            referer=f"https://{secret}.test/watch", user_agent=f"{secret} agent"))
         session = mgr.submit(DownloadRequest(url + "e.mp4", str(tmp_path), cookies=[{"value": secret}]))
     finally:
@@ -200,6 +202,7 @@ def test_restart_only_replays_unfinished_public_transfers_with_checkpoints(tmp_p
         mgr.recover()
         mgr._pool.submit(lambda: None).result(4)
         assert [r.transfer_id for r in resumed] == [public.id]
+        assert resumed[0].filename_template == pattern
         assert mgr.get(paused.id).status == "paused" and mgr.get(paused.id).progress == 60
         assert mgr.has_paused()
         assert mgr.get(queued.id).status == "paused"
@@ -212,6 +215,7 @@ def test_restart_only_replays_unfinished_public_transfers_with_checkpoints(tmp_p
         assert mgr.refresh(signed.id, fresh)
         mgr._pool.submit(lambda: None).result(4)
         assert resumed[-1].transfer_id == signed.id and resumed[-1].url == fresh
+        assert resumed[-1].filename_template == pattern
         assert secret not in path.read_text("utf8")
     finally:
         mgr.shutdown(wait=True)

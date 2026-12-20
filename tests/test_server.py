@@ -175,6 +175,53 @@ def test_server_strict_token_when_extension_auto_auth_disabled(tmp_path: Path):
         qm.shutdown(wait=False)
 
 
+def test_media_naming_api(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    def get(url, **kw):
+        return SimpleNamespace(status_code=200, headers={}, iter_content=lambda chunk_size: [b"GIF89a"],
+                               close=lambda: None)
+
+    monkeypatch.setattr("uni_dl.engines.direct_engine.make_http_session", lambda **kw: SimpleNamespace(get=get))
+    cfg = Config(download_dir=str(tmp_path), port=0)
+    mgr = QueueManager(1, tmp_path / "history.json")
+    srv = create_server(cfg, mgr, config_path=None)
+    base = f"http://127.0.0.1:{srv.server_port}/api"
+    auth = {"Authorization": "Bearer " + cfg.token}
+    threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+    stamp = "20261220_081212_345"
+    options = {"filename_template": "{site}_{title}_{timestamp}", "filename_timestamp": stamp}
+    try:
+        urls = ["https://one.test/a.jpg", "https://two.test/b.jpg"]
+        for endpoint in ("download", "save-data"):
+            assert _req(f"{base}/{endpoint}", "POST", auth, {
+                "urls": urls, "svg_text": "<svg/>", "filename_template": "../{title}"})[0] == 400
+        assert not mgr.list_tasks()
+
+        def download(**payload):
+            status, _, data = _req(base + "/download", "POST", auth, {**options, **payload})
+            assert status == 202, data
+            mgr._pool.submit(lambda: None).result(4)
+            tasks = [mgr.get(t["id"]) for t in data["tasks"]]
+            assert all(t.status == "done" for t in tasks), [t.error for t in tasks]
+            return [Path(t.files[0]).name for t in tasks]
+
+        page = "https://www.album.test/photos?sig=secret"
+        assert download(urls=urls, referer=page, media_hint="image", as_gif=True) == [
+            f"album.test_a_{stamp}_01.gif", f"album.test_b_{stamp}_02.gif"]
+        assert download(text="\n".join(urls), filename_template="{site}_{index}") == [
+            "one.test_01.gif", "two.test_02.gif"]
+        assert download(url=urls[0]) == [f"one.test_a_{stamp}.gif"]
+        assert download(url="https://cdn.test/pack.zip", media_hint="file") == ["pack.zip"]
+        st, _, capture = _req(base + "/save-data", "POST", auth, {
+            **options, "page_url": page, "title": "海岸 " + page, "svg_text": "<svg/>"})
+        assert st == 200 and capture["filename"] == f"album.test_海岸_{stamp}.svg"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        mgr.shutdown(wait=True)
+
+
 def test_download_controls_and_refresh_keep_original_file_task(tmp_path, monkeypatch):
     calls = []
     started = threading.Event()

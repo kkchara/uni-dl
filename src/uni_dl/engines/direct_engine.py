@@ -101,6 +101,7 @@ def download_file_url(
     alt_urls: list[str] | None = None,
     timeout: int = 30,
     transfer_id: str = "",
+    checkpoint_dir: Path | None = None,
 ) -> Path:
     """Download a single HTTP media URL (with optional fallback alt_urls) into dest_dir."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -125,7 +126,10 @@ def download_file_url(
     last_err: Exception | None = None
     for cand in [url, *(alt_urls or [])]:
         try:
-            with receive(fetch, cand, dest_dir, transfer_id, on_progress, cancel) as (part, final_url, info, head):
+            # Keep byte ranges in the permanent download directory across pauses,
+            # even when the final name will be resolved in a private workspace.
+            folder = checkpoint_dir if transfer_id and checkpoint_dir else dest_dir
+            with receive(fetch, cand, folder, transfer_id, on_progress, cancel) as (part, final_url, info, head):
                 original = Path(unquote(urlparse(url).path))
                 if original.suffix.lower() in FILE_EXTS and not filename:
                     # The server may suggest a name, never a new executable suffix.
@@ -168,6 +172,7 @@ def run(
                 on_progress=on_progress,
                 cancel=cancel,
                 transfer_id=req.transfer_id if not req.as_gif and not req.audio_only else "",
+                checkpoint_dir=Path(req.output_dir),
             )
             files = finish_download([str(path)], req, out_dir, cancel)
         return DownloadResult(

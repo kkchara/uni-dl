@@ -24,6 +24,7 @@ from . import APP_NAME, __version__, router
 from .config import CONFIG_FILE, Config, update_config
 from .engines.base import NO_WINDOW_FLAGS, DownloadRequest, sanitize_filename, write_unique_bytes
 from .engines.direct_engine import FILE_EXTS
+from .filenames import bind_template, clean_title, prepare_template, render_stem
 from .queue_mgr import QueueManager
 from .router import VALID_ENGINES
 from .urls import extract_urls
@@ -508,7 +509,13 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         category = str(body.get("category") or "image").strip().lower()
         out_dir = Path(cfg.resolve_output_dir(category, str(body.get("output_dir") or "")))
         out_dir.mkdir(parents=True, exist_ok=True)
-        stem = sanitize_filename(str(body.get("filename") or body.get("title") or "capture"), max_len=64, fallback="capture")
+        title = str(body.get("filename") or body.get("title") or "capture")
+        page = str(body.get("page_url") or "")
+        template = prepare_template(body.get("filename_template", ""), body.get("filename_timestamp", ""))
+        if template:
+            title = re.sub(r"\.(?:jpe?g|png|webp|gif|avif|svg|bmp|ico|heic)$", "", clean_title(title), flags=re.I)
+        stem = sanitize_filename(title, max_len=64, fallback="capture")
+        stem = render_stem(bind_template(template, "", page), stem)
 
         svg_text = body.get("svg_text")
         data_url = body.get("data_url")
@@ -542,7 +549,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             title=dest.name,
             output_dir=str(out_dir),
             file_path=str(dest),
-            url=str(body.get("page_url") or ""),
+            url=page,
             engine="dom-svg" if ext == "svg" else "dom-image",
             message="已保存到图片目录",
         )
@@ -620,8 +627,14 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         cookies = body.get("cookies") if isinstance(body.get("cookies"), list) else []
         proxy = cfg.effective_proxy(str(body.get("proxy") or ""))
 
+        template = ""
+        if media_hint != "file":
+            template = prepare_template(body.get("filename_template", ""), body.get("filename_timestamp", ""))
+            if template:
+                title_hint = clean_title(title_hint)
+        gallery = isinstance(body.get("urls"), list)
         created = []
-        for u in urls:
+        for index, u in enumerate(urls, 1):
             req = DownloadRequest(
                 url=u,
                 output_dir=output_dir,
@@ -642,6 +655,8 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                 user_agent=user_agent,
                 title_hint=title_hint if len(urls) == 1 else "",
                 media_hint=media_hint,
+                filename_template=bind_template(template, referer if not body.get("text") else "", u,
+                                                index if len(urls) > 1 else 0, gallery),
                 extra_ytdlp_args=list(cfg.extra_ytdlp_args),
                 extra_gallery_args=list(cfg.extra_gallery_args),
             )

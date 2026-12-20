@@ -17,6 +17,8 @@ from itertools import count
 from pathlib import Path
 from typing import Any, Callable
 
+from ..filenames import render_stem
+
 ProgressCallback = Callable[[float | None, str], None]
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -78,6 +80,11 @@ class DownloadRequest:
     extra_ytdlp_args: list[str] = field(default_factory=list)
     extra_gallery_args: list[str] = field(default_factory=list)
     transfer_id: str = ""  # Queue-owned identifier for a resumable direct download.
+    filename_template: str = ""  # Request metadata bound by the extension API.
+
+    @property
+    def needs_workspace(self) -> bool:
+        return self.audio_only or self.as_gif or bool(self.filename_template)
 
 
 @dataclass
@@ -347,9 +354,9 @@ def maybe_convert_videos_to_gif(
 
 @contextmanager
 def download_workspace(req: DownloadRequest) -> Iterator[Path]:
-    """Isolate destructive conversions. Ordinary downloads keep native skip/resume."""
+    """Only rename/convert private files. Ordinary downloads keep native skip/resume."""
     root = ensure_output_dir(req.output_dir)
-    if req.audio_only or req.as_gif:
+    if req.needs_workspace:
         with tempfile.TemporaryDirectory(prefix=".udl-", dir=root) as private:
             yield Path(private)
     else:
@@ -362,7 +369,7 @@ def finish_download(
     """Convert only private task files, then publish with the engine's directory structure."""
     if cancel and cancel.is_set():
         raise InterruptedError("Download cancelled")
-    if not (req.audio_only or req.as_gif):
+    if not req.needs_workspace:
         return list(dict.fromkeys(files))
 
     # Tool stdout can include skipped paths or omit embedded media. Only the private
@@ -384,11 +391,14 @@ def finish_download(
     converted = maybe_extract_audio([str(p) for p in owned], req, cancel)
     converted = maybe_convert_videos_to_gif(converted, req, cancel)
     saved = []
-    for name in converted:
+    for index, name in enumerate(converted, 1):
         if cancel and cancel.is_set():
             raise InterruptedError("Download cancelled")
         source = Path(name)
         target = Path(req.output_dir) / source.relative_to(staging)
+        if req.filename_template:
+            stem = render_stem(req.filename_template, source.stem, index if len(converted) > 1 else 0)
+            target = target.with_name(stem + source.suffix)
         if not target.parent.resolve().is_relative_to(root):
             raise ValueError("Output directory escapes the configured download folder")
         target.parent.mkdir(parents=True, exist_ok=True)

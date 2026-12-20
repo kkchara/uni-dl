@@ -188,3 +188,29 @@ def test_truncated_nonresumable_stream_does_not_publish(site, tmp_path, monkeypa
     result = direct_engine.run(site.req, on_progress=progress)
     assert not result.ok and len(site.log) == 4 and availability == [False] * 4
     assert not list(tmp_path.iterdir())
+
+
+def test_resumable_media_keeps_checkpoints_outside_naming_workspace(site, tmp_path, monkeypatch):
+    event = threading.Event()
+    event.paused = True
+    site.req.media_hint = "video"
+    site.req.url = site.req.url.replace(".pdf", ".mp4")
+    site.req.filename_template = "{title}_20261220_081212_345"
+    site.data = b"0000ftypisom" + site.data
+    monkeypatch.setattr(transfer, "_REPORT_INTERVAL", 0)
+    monkeypatch.setattr(transfer, "_connections", lambda _: 1)
+
+    def pause(pct, msg):
+        if pct > 5:
+            event.set()
+
+    assert not direct_engine.run(site.req, on_progress=pause, cancel=event).ok
+    done, total = direct_engine.transfer_progress(tmp_path, site.req.transfer_id)
+    assert 0 < done < total
+    site.log.clear()
+    result = direct_engine.run(site.req)
+    assert result.ok, result.error
+    assert site.log[0][:2] == (f"bytes={done}-{total-1}", '"example"')
+    assert len(list(tmp_path.iterdir())) == 1
+    target = next(tmp_path.iterdir())
+    assert target.name.endswith("_20261220_081212_345.mp4") and target.read_bytes() == site.data

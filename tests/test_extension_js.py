@@ -31,6 +31,7 @@ def test_extension_manifest_and_files():
         "background.js",
         "dock.js",
         "file_links.js",
+        "filename.js",
         "standalone.js",
         "mp4_audio.js",
         "gif_encoder.js",
@@ -313,6 +314,7 @@ def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Pa
         assert "offscreen.html" in cnames
         assert "media_worker.js" in cnames
         assert "file_links.js" in cnames
+        assert "filename.js" in cnames
         assert "ugoira.js" in cnames
         assert "background_firefox.html" not in cnames
         c_manifest = json.loads(cz.read("manifest.json").decode("utf-8"))
@@ -328,6 +330,7 @@ def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Pa
         assert "background_firefox.html" in fnames
         assert "media_worker.js" in fnames
         assert "file_links.js" in fnames
+        assert "filename.js" in fnames
         assert "ugoira.js" in fnames
         assert "offscreen.html" not in fnames
         assert "offscreen.js" not in fnames

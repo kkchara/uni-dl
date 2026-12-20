@@ -65,6 +65,8 @@ def test_dock_hit_testing(tmp_path):
       storage: {local: {get: async data => data}}
     });
     receive({type: "UNIDL_TOGGLE_DOCK", theme: "auto"}, {}, result => { if (!result.ok) throw Error(result.error); });
+    // Let the initial state promise resolve before dragging.
+    </script><script>
 
     const seen = {};
     const center = el => {
@@ -86,6 +88,35 @@ def test_dock_hit_testing(tmp_path):
       point(window, "pointerup", target);
       return submitted.pop();
     }
+    // Advance one frame for hit testing, one for the trail. A preview must not
+    // submit, capture pixels, or introduce thumbnail images before mouse-up.
+    const previews = seen.previews = {};
+    function checkPreview(id, mode = "image", reduce = false) {
+      const original = window.requestAnimationFrame;
+      const media = window.matchMedia;
+      const pending = [];
+      const tick = () => pending.splice(0).forEach(fn => fn(performance.now()));
+      try {
+        window.matchMedia = query => query.includes("prefers-reduced-motion") ? {matches:reduce} : media.call(window, query);
+        window.requestAnimationFrame = fn => pending.push(fn);
+        begin(mode, center(document.getElementById(id)));
+        tick(); tick();
+        const ghost = panel.getElementById("ghost");
+        previews[id + "-" + mode] = ghost.querySelector("#ghost-detail").textContent;
+        if (ghost.querySelector("img, video") || !ghost.textContent.includes("松手下载")) throw Error(id);
+        if (reduce ? panel.querySelector(".drag-trail") : !panel.querySelector(".drag-trail path[d]")) throw Error("trail");
+        if (id === "clip" && mode === "video") {
+          point(window, "pointermove", center(document.getElementById("like")));
+          tick();
+          seen.invalidPreview = [ghost.textContent.includes("松手下载"), !!panel.querySelector("#highlight.show")];
+        }
+        window.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape"}));
+        if (submitted.length || panel.querySelector(".drag-trail, #ghost.show")) throw Error("drag cleanup");
+      } finally {
+        window.requestAnimationFrame = original;
+        window.matchMedia = media;
+      }
+    }
     function check(id, mode = "audio") {
       const p = drop(id, mode);
       seen[id + "-" + mode] = p ? [p.targetKind, p.url || p.urls || ""] : null;
@@ -104,12 +135,30 @@ def test_dock_hit_testing(tmp_path):
       '<a id="photo" href="/photo.jpg">Photo</a><a id="post" href="https://youtu.be/abc">Watch</a></section>');
     check("unrelated"); check("unrelated", "image"); check("nav", "video"); check("media"); check("photo");
     check("photo", "image"); check("post");
+    fixture('<video id="clip" data-src="clip.mp4"></video><a id="music" href="/tune.flac">Song</a><button id="like">赞</button>');
+    const video = document.getElementById("clip");
+    Object.defineProperties(video, {
+      videoWidth: {value: 1920}, videoHeight: {value: 1080}, duration: {value: 222.7}
+    });
+    for (const mode of ["video", "audio", "image"]) checkPreview("clip", mode);
+    checkPreview("music", "audio", true);
+    fixture('<img id="full" data-src="original.png"><img id="thumb" data-src="https://pbs.twimg.com/media/foo?name=small">' +
+      '<img id="metadataUnknown" data-src="other.jpg">');
+    for (const id of ["full", "thumb"]) {
+      Object.defineProperties(document.getElementById(id), {naturalWidth:{value:3840}, naturalHeight:{value:2160}});
+      checkPreview(id);
+    }
+    checkPreview("metadataUnknown");
+    fixture('<article><p id="longList">Albums</p>' +
+      Array.from({length:36}, (_,i) => '<img data-src="/' + i + '.jpg">').join("") + '</article>');
+    checkPreview("longList");
     fixture('<div class="follow-feed"><div class="player"><video data-src="clip.mp4" style="pointer-events:none"></video>' +
       '<div class="cover" id="overlay"></div><button class="cover" aria-label="点赞">' +
       '<svg id="icon" width="40" height="40"><rect width="40" height="40"/></svg></button></div></div>');
     check("overlay"); check("overlay", "image");
     for (const mode of ["image", "audio", "video"]) check("icon", mode);
     fixture('<article><p id="caption">Gallery</p><img data-src="one.jpg" id="first"><img data-src="two.jpg"></article>');
+    checkPreview("caption");
     check("caption", "image"); check("caption"); check("first", "image");
     fixture('<article><p id="paragraph">Text near a single photo</p><img data-src="one.jpg"></article>');
     check("paragraph", "image");
@@ -125,6 +174,11 @@ def test_dock_hit_testing(tmp_path):
     source = "https://accounts.test/signup";
     check("frame", "audio");
     useSite("https://x.com/home");
+    fixture('<article><a href="/test/status/1234">Time</a><p id="mixed">Post</p>' +
+      '<img data-src="avatar.jpg"><div data-testid="tweetPhoto"><img data-src="photo.jpg"></div>' +
+      '<div data-testid="videoComponent"><div data-testid="videoPlayer"><video></video></div></div>' +
+      '<div data-testid="quoteTweet"><div data-testid="tweetPhoto"><img data-src="other.jpg"></div></div></article>');
+    checkPreview("mixed");
     fixture('<article><div data-testid="tweetPhoto" style="position:relative">' +
       '<img data-src="thumbnail.jpg" style="pointer-events:none">' +
       '<a id="shield" href="/test/status/1234/photo/1" style="position:absolute;inset:0;width:160px"></a></div></article>');
@@ -213,12 +267,13 @@ def test_dock_hit_testing(tmp_path):
     trackCapture(document.querySelector("canvas"));
     pixivDrop("shielded"); pixivDrop("pixivLike");
     useSite("https://www.pixiv.net/en/artworks/222222222?lang=en");
-    fixture('<main><figure data-testid="ugoira-player">' +
+    fixture('<main><figure data-testid="ugoira-player" data-frame-count="86">' +
       '<canvas id="tainted" width="480" height="320"></canvas></figure></main>');
     document.getElementById("tainted").toDataURL = () => {
       pixiv.captures++;
       throw new DOMException("tainted", "SecurityError");
     };
+    checkPreview("tainted");
     pixivDrop("tainted");
 
     const cdn = "https://i.pximg.net/";
@@ -241,7 +296,8 @@ def test_dock_hit_testing(tmp_path):
     for (const id of ["second", "recommended", "cardTitle", "avatar"]) pixivDrop(id);
 
     useSite("https://media.test/artworks/111111111");
-    fixture('<main><figure><canvas id="drawing" width="480" height="320"></canvas></figure></main>');
+    fixture('<main><figure><canvas id="drawing" style="width:240px;height:160px" width="480" height="320"></canvas></figure></main>');
+    checkPreview("drawing");
     const drawing = drop("drawing", "image");
     seen.drawing = [drawing?.targetKind, drawing?.pixivId, drawing?.dataUrl?.startsWith("data:image/png;")];
 
@@ -270,6 +326,12 @@ def test_dock_hit_testing(tmp_path):
     point(pill, "pointerdown", start);
     point(window, "pointerup", start);
     seen.quickClick = submitted.pop()?.targetKind;
+    const toast = panel.getElementById("toast");
+    const size = () => [toast.offsetWidth, toast.offsetHeight, parseFloat(getComputedStyle(panel.getElementById("toast-title")).fontSize)];
+    const waiting = size();
+    receive({type: "UNIDL_TASK_FINISHED", task: {status:"done", title:"clip.mp4"}}, {}, () => {});
+    seen.completion = [toast.matches(".show.clickable"), size().every((v,i) => v > waiting[i]),
+                       toast.textContent.includes("clip.mp4"), !panel.querySelector(".drag-trail")];
     document.body.replaceChildren();
     const result = document.createElement("pre");
     result.textContent = JSON.stringify(seen);
@@ -287,6 +349,22 @@ def test_dock_hit_testing(tmp_path):
     output = re.search(r"<pre>(.*?)</pre>", proc.stdout)
     assert output, (proc.stderr[-800:], proc.stdout[-800:])
     hits = json.loads(html.unescape(output[1]))
+    assert hits["previews"] == {
+        "clip-video": "当前 1920×1080 · 03:42",
+        "clip-audio": "提取音轨 · 03:42",
+        "clip-image": "生成 GIF · 前 18 秒",
+        "music-audio": "保存音频",
+        "full-image": "保存 PNG · 3840×2160",
+        "thumb-image": "优先原图 · 当前 3840×2160",
+        "metadataUnknown-image": "保存 JPG",
+        "longList-image": "识别 36 张 · 最多 30 张",
+        "caption-image": "整组 · 2 张图",
+        "mixed-image": "整组 · 1 张图 + 1 个 GIF",
+        "tainted-image": "生成 GIF · 86 帧",
+        "drawing-image": "保存 PNG · 480×320",
+    }
+    assert hits["invalidPreview"] == [False, False]
+    assert hits["completion"] == [True, True, True, True]
     for target in ("unrelated-audio", "unrelated-image", "nav-video", "photo-audio", "caption-audio",
                    "icon-image", "icon-audio", "icon-video", "profile-audio", "profile-image", "count-audio",
                    "reply-audio", "share-audio", "other-audio", "other-image", "footer-image", "paragraph-image",

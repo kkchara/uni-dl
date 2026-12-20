@@ -2,6 +2,7 @@
  * - Standalone Mode: zero-setup in-browser media sniffing, social parsing, MP4->AAC audio extraction, HLS merge, & anti-hotlink downloads.
  * - Local Boost Mode: zero-friction auto-connect to local `udl serve` / `udl-daemon` (no manual Token copy-paste needed).
  */
+import "./filename.js";
 import { revokeBlobUrl, runMediaAction } from "./media_worker.js";
 import {
   detectPlatform,
@@ -16,7 +17,6 @@ import {
   isHttpUrl,
   resolvePixivImage,
   resolveTweetVideo,
-  sanitizeFilename,
   upgradeImageUrl
 } from "./standalone.js";
 
@@ -32,12 +32,14 @@ const EXTENSIONS_PAGE = FIREFOX ? "about:debugging#/runtime/this-firefox"
   : /Edg\//.test(globalThis.navigator?.userAgent || "") ? "edge://extensions/" : "chrome://extensions/";
 const HAS_OFFSCREEN_API = typeof chrome.offscreen !== "undefined" && typeof chrome.offscreen.createDocument === "function";
 
+const filenames = globalThis.UniDLFilename;
 const DEFAULT_SETTINGS = {
   endpoint: "http://127.0.0.1:17890",
   token: "",
   modePref: "auto", // auto (local boost if online, else standalone) | standalone | local
   sendCookies: true,
   captureFiles: false,
+  filenameTemplate: filenames.DEFAULT_TEMPLATE,
   silentBrowserDownload: true,
   theme: "auto",
   dockPinned: false,
@@ -410,6 +412,7 @@ async function getSettings() {
     modePref: ["auto", "standalone", "local"].includes(s.modePref) ? s.modePref : "auto",
     sendCookies: s.sendCookies !== false,
     captureFiles: s.captureFiles === true,
+    filenameTemplate: filenames.validate(s.filenameTemplate) ? filenames.DEFAULT_TEMPLATE : s.filenameTemplate.trim(),
     silentBrowserDownload: s.silentBrowserDownload !== false,
     theme: s.theme || "auto",
     dockPinned: Boolean(s.dockPinned),
@@ -1049,6 +1052,7 @@ async function sendToLocalDaemon(settings, payload, refreshId = "") {
   }
   const body = {
     ...payload,
+    ...(!refreshId && payload.media_hint !== "file" ? localNaming(settings) : {}),
     user_agent: globalThis.navigator?.userAgent || "",
     cookies
   };
@@ -1422,8 +1426,7 @@ async function withStandaloneTask(info, start, existing = null) {
   }
 }
 
-async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl, tabId = 0) {
-  const stem = total > 1 ? `${titleBase}_${String(idx + 1).padStart(2, "0")}` : titleBase;
+async function executeStandaloneItem(item, stem, mode, pageUrl, tabId) {
   const referer = item.referer || pageUrl || "";
   const isHls = item.kind === "hls";
   const isVideo = item.kind === "video" || /^(mp4|mov|m4v|webm|flv|mkv)$/i.test(item.ext);
@@ -1488,28 +1491,48 @@ async function executeStandaloneItem(item, titleBase, idx, total, mode, pageUrl,
   });
 }
 
-async function runStandaloneDownload(payload, tabId) {
+function localNaming(settings) {
+  return { filename_template: settings.filenameTemplate, filename_timestamp: filenames.timestamp() };
+}
+
+async function runStandaloneDownload(payload, tabId, settings, batch = {}) {
   inFlightStandaloneJobs++;
   syncToolbarAnimation("standalone");
   try {
-    return await _runStandaloneDownloadInner(payload, tabId);
+    return await _runStandaloneDownloadInner(payload, tabId, settings, batch);
   } finally {
     inFlightStandaloneJobs = Math.max(0, inFlightStandaloneJobs - 1);
     syncToolbarAnimation();
   }
 }
 
-async function _runStandaloneDownloadInner(payload, tabId) {
+async function _runStandaloneDownloadInner(payload, tabId, settings, batch) {
   const mode = payload.mode || "video"; // video | audio | image
   const pageUrl = payload.pageUrl || "";
-  const titleBase = sanitizeFilename(payload.filenameHint || payload.title || "media", 56, "media");
+  const titleBase = payload.filenameHint || payload.title || "media";
+  let site = "";
+  try { site = new URL(pageUrl || payload.url).hostname.replace(/^www\./i, ""); } catch { /* DOM capture */ }
+  const timestamp = batch.timestamp || filenames.timestamp();
+  // Freeze the stem before queuing, so conversion and retries keep the same name.
+  function stem(title = titleBase, index = 1, total = 1) {
+    title = String(title).trim();
+    if (/^https?:\/\/\S+$/i.test(title)) {
+      try { title = decodeURIComponent(new URL(title).pathname.split("/").pop()); }
+      catch { title = "media"; }
+    }
+    return filenames.format(settings.filenameTemplate, {
+      title: title.replace(/https?:\/\/\S+/gi, "").trim()
+        .replace(/\.(?:mp4|mov|m4v|webm|mp3|m4a|aac|gif|jpe?g|png|webp|avif|svg)$/i, ""),
+      site, timestamp, index: total > 1 ? index : batch.index || 1, total
+    });
+  }
 
   // 1. Browser-only DOM captures (Canvas PNG / inline SVG / data: URL)
   const isSvg = payload.targetKind === "svg" && payload.svgText;
   if (isSvg || (["canvas", "data-url"].includes(payload.targetKind) && payload.dataUrl)) {
     const match = payload.dataUrl?.match(/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml|avif)/i);
     const ext = isSvg ? "svg" : (match?.[1] || "png").toLowerCase().replace("jpeg", "jpg").replace("svg+xml", "svg");
-    const filename = `${titleBase}.${ext}`;
+    const filename = `${stem()}.${ext}`;
     const label = isSvg ? "SVG 矢量图" : payload.targetKind === "canvas" ? "Canvas 图像" : "内嵌图片";
     const engine = isSvg ? "standalone-svg" : "standalone-dom";
     return withStandaloneTask({ title: filename, url: pageUrl, engine, mode: "image" }, async (taskId) => {
@@ -1525,9 +1548,7 @@ async function _runStandaloneDownloadInner(payload, tabId) {
     const orig = upgradeImageUrl(payload.url);
     const res = await executeStandaloneItem(
       { url: orig, ext: payload.streamExt || guessExtFromUrl(orig, "jpg"), kind: "image", referer: pageUrl },
-      titleBase,
-      0,
-      1,
+      stem(),
       "image",
       pageUrl,
       tabId
@@ -1540,9 +1561,7 @@ async function _runStandaloneDownloadInner(payload, tabId) {
     for (let i = 0; i < cleanUrls.length; i++) {
       await executeStandaloneItem(
         { url: cleanUrls[i], ext: guessExtFromUrl(cleanUrls[i], "jpg"), kind: "image", referer: pageUrl },
-        titleBase,
-        i,
-        cleanUrls.length,
+        stem(titleBase, i + 1, cleanUrls.length),
         "image",
         pageUrl,
         tabId
@@ -1553,7 +1572,7 @@ async function _runStandaloneDownloadInner(payload, tabId) {
 
   if (payload.targetKind === "ugoira") {
     const item = await extractPixivUgoira(payload.url, fetchTextWithHeaders);
-    const res = await executeStandaloneItem(item, titleBase, 0, 1, "image", pageUrl, tabId);
+    const res = await executeStandaloneItem(item, stem(), "image", pageUrl, tabId);
     return { ok: true, modeUsed: "standalone", count: 1, label: "Pixiv 动图 GIF", detail: res.detail };
   }
 
@@ -1568,9 +1587,7 @@ async function _runStandaloneDownloadInner(payload, tabId) {
         convertToGif: !isAlreadyGif,
         referer: pageUrl
       },
-      titleBase,
-      0,
-      1,
+      stem(),
       "image",
       pageUrl,
       tabId
@@ -1592,9 +1609,7 @@ async function _runStandaloneDownloadInner(payload, tabId) {
         convertToGif: mode === "image" && !isHls && !isAud,
         referer: pageUrl
       },
-      titleBase,
-      0,
-      1,
+      stem(),
       mode,
       pageUrl,
       tabId
@@ -1648,9 +1663,7 @@ async function _runStandaloneDownloadInner(payload, tabId) {
   for (let i = 0; i < extracted.items.length; i++) {
     const r = await executeStandaloneItem(
       extracted.items[i],
-      extracted.title || titleBase,
-      i,
-      extracted.items.length,
+      stem(extracted.title || titleBase, i + 1, extracted.items.length),
       mode,
       pageUrl || targetUrl,
       tabId
@@ -1676,6 +1689,7 @@ async function saveDomDataToLocalDaemon(payload, settings) {
   const resp = await fetchDaemon(settings, "/api/save-data", {
     method: "POST",
     body: JSON.stringify({
+      ...localNaming(settings),
       category: "image",
       title: payload.filenameHint || payload.title || "capture",
       page_url: payload.pageUrl || "",
@@ -1822,7 +1836,7 @@ async function handleDropAction(payload, tabId) {
         daemonCache.online = false;
       }
     }
-    return runStandaloneDownload(payload, tabId);
+    return runStandaloneDownload(payload, tabId, settings);
   }
 
   // Decide whether to route to Local Boost (`udl-daemon`)
@@ -1852,7 +1866,7 @@ async function handleDropAction(payload, tabId) {
       } catch (localErr) {
         if (settings.modePref === "local" || !isDaemonUnreachableError(localErr)) throw localErr;
         daemonCache.online = false;
-        return runStandaloneDownload(payload, tabId);
+        return runStandaloneDownload(payload, tabId, settings);
       }
     }
 
@@ -1910,7 +1924,7 @@ async function handleDropAction(payload, tabId) {
 
   if (settings.modePref === "local") throw new Error("未能识别可提交到本机的媒体链接");
 
-  return runStandaloneDownload(payload, tabId);
+  return runStandaloneDownload(payload, tabId, settings);
 }
 
 async function handleBatchAction(payload, tabId) {
@@ -1944,10 +1958,12 @@ async function handleBatchAction(payload, tabId) {
 
   let okCount = 0;
   const errors = [];
-  for (const u of urls) {
+  const timestamp = filenames.timestamp();
+  for (const [i, u] of urls.entries()) {
     try {
       const item = { mode, targetKind: "permalink", url: u, pageUrl: u };
-      const r = await runStandaloneDownload(mode === "image" ? await resolvePixivImage(item, fetchTextWithHeaders) : item, tabId);
+      const r = await runStandaloneDownload(mode === "image" ? await resolvePixivImage(item, fetchTextWithHeaders) : item,
+        tabId, settings, { timestamp, index: i + 1 });
       okCount += r.count || 1;
     } catch (err) {
       if (err.name === "AbortError") throw err;
@@ -2277,6 +2293,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "UNIDL_SAVE_SETTINGS") {
     (async () => {
       const patch = msg.settings || {};
+      if ("filenameTemplate" in patch) {
+        const error = filenames.validate(patch.filenameTemplate);
+        if (error) throw new Error(error);
+        patch.filenameTemplate = patch.filenameTemplate.trim();
+      }
       if ("endpoint" in patch || "token" in patch) {
         const next = { ...(await getSettings()), ...patch };
         const { error } = endpointPolicy(next.endpoint.trim(), next.token.trim());

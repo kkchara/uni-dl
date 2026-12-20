@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { setImmediate as flush } from "node:timers/promises";
+import "../extension/filename.js";
 
 const pageUrl = "https://page.test/watch";
 const mediaUrl = "https://media.test/clip.mp4";
@@ -11,6 +12,13 @@ const noop = async () => {};
 const ignored = { addListener() {} };
 const tab = { id: 18, url: pageUrl };
 let instance = 0;
+function checkDefaultNames(downloads, expected) {
+  assert.equal(downloads.length, expected.length);
+  downloads.forEach(({ filename }, i) => {
+    assert.match(filename, /_\d{8}_\d{6}_\d{3}\.\w+$/);
+    assert.equal(filename.replace(/_\d{8}_\d{6}_\d{3}(?=\.\w+$)/, ""), expected[i]);
+  });
+}
 
 function gate() {
   let open;
@@ -103,6 +111,63 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
     alarms, badges, opened, onAlarm, startup, clickAction };
 }
 
+test("filename templates produce safe stems, retaining millisecond precision and sequence numbers", () => {
+  const names = globalThis.UniDLFilename;
+  const timestamp = names.timestamp(new Date(2026, 0, 2, 3, 4, 5, 6));
+  assert.equal(timestamp, "20260102_030405_006");
+  const values = { timestamp, title: "潮汐", site: "site.test", index: 4 };
+  assert.equal(names.format("{site} {title}_{date}_{time}_{index}", values), "site.test 潮汐_20260102_030405_006_04");
+  for (const bad of ["", "{foo}", "{{title}}", "literal", "../{title}", "{title}\\..", "{site}\u202e", "{title}" + "x".repeat(94)]) {
+    assert.ok(names.validate(bad), bad);
+  }
+  assert.equal(names.format("{title}", { title: "con.notes" }), "_con.notes");
+  assert.equal(names.format("{title}", { title: "../非法\\文件:名" }), "_非法_文件_名");
+  assert.equal(names.format("{title}", { title: "{index}" }), "{index}");
+  const long = names.format(names.DEFAULT_TEMPLATE, { ...values, title: "海🦊".repeat(130), total: 5 });
+  assert.ok(Buffer.byteLength(long) <= 200 && !long.includes("�"));
+  assert.ok(long.endsWith("_20260102_030405_006_04"));
+});
+
+test("saved templates cover galleries, converted clips, inline SVG and pasted links", async t => {
+  const { send, drop, downloads, state } = await setup(t);
+  const save = filenameTemplate => send("UNIDL_SAVE_SETTINGS", { settings: { filenameTemplate } });
+  assert.equal((await save("{title}/../")).ok, false);
+  assert.equal(state.filenameTemplate, undefined);
+  const urls = ["https://cdn.test/one.jpg", "https://cdn.test/two.jpg"];
+  await drop({ mode: "image", targetKind: "gallery-urls", title: "图", urls });
+  const prefix = downloads[0].filename.slice(0, -7);
+  assert.match(prefix, /^uni-dl\/image\/图_\d{8}_\d{6}_\d{3}$/);
+  assert.deepEqual(downloads.map(d => d.filename), [prefix + "_01.jpg", prefix + "_02.jpg"]);
+  assert.ok((await save("[{site}] {index}_{title}")).ok);
+  await drop({ mode: "image", targetKind: "gallery-urls", title: "海", urls });
+  await drop({ mode: "image", targetKind: "svg", title: "帆.svg", svgText: "<svg/>" });
+  await drop({ mode: "image", targetKind: "gif-video", isSingleDirect: true, url: mediaUrl,
+    title: "https://www.example.test/clip.mp4?token=private" });
+  assert.deepEqual(downloads.slice(2).map(d => d.filename), [
+    "uni-dl/image/[page.test] 01_海.jpg", "uni-dl/image/[page.test] 02_海.jpg",
+    "uni-dl/image/[page.test] 01_帆.svg", "uni-dl/image/[page.test] 01_clip.gif"
+  ]);
+  await save("{site}-{index}");
+  await send("UNIDL_BATCH", { payload: { text: "https://www.a.test/a.mp4 https://b.test/b.mp4" } });
+  assert.deepEqual(downloads.slice(6).map(d => d.filename), ["uni-dl/video/a.test-01.mp4", "uni-dl/video/b.test-02.mp4"]);
+  assert.ok(downloads.every(d => d.conflictAction === "uniquify"));
+});
+
+test("media requests pass naming metadata to local service, including saved DOM data", async t => {
+  const { requests, drop, sniff, send } = await setup(t, { modePref: "local", filenameTemplate: "{title}_{time}" },
+    [], { local: () => Response.json({ok: true, count: 1, tasks: []}) });
+  await sniff("video");
+  await drop({ mode: "image", targetKind: "svg", svgText: "<svg/>" });
+  await drop({ mode: "image", targetKind: "gallery-urls", urls: ["https://media.test/a.jpg"] });
+  await send("UNIDL_BATCH", {payload:{ text: mediaUrl }});
+  const jobs = requests.filter(r => /\/api\/(download|save-data)$/.test(r.url)).map(r => JSON.parse(r.body));
+  assert.equal(jobs.length, 4);
+  for (const job of jobs) {
+    assert.equal(job.filename_template, "{title}_{time}");
+    assert.match(job.filename_timestamp, /^\d{8}_\d{6}_\d{3}$/);
+  }
+});
+
 test("action supplies the saved theme on first toggle and after reinjection", async t => {
   const dockPos = { top: 40, right: 12 };
   const { api, clickAction, opened, send } = await setup(t, { theme: "dark", dockPos, token: "private" });
@@ -141,7 +206,7 @@ for (const modePref of ["standalone", "local"]) {
       assert.equal(downloads.length, 0);
     } else {
       assert.deepEqual(messages.filter(m => m.action === "convertToGif").map(m => m.url), [expected]);
-      assert.deepEqual(downloads.map(d => d.filename), ["uni-dl/image/media.gif"]);
+      checkDefaultNames(downloads, ["uni-dl/image/media.gif"]);
       assert.equal(jobs.length, 0);
     }
   });
@@ -188,7 +253,7 @@ for (const modePref of ["standalone", "local"]) {
       assert.equal(messages.length, picks.length);
       assert.equal(downloads.length, picks.length);
       for (const m of messages) assert.deepEqual([m.action, m.url, m.frames], ["convertUgoira", archive, frames]);
-      for (const d of downloads) assert.equal(d.filename, "uni-dl/image/12345_ugoira.gif");
+      checkDefaultNames(downloads, picks.map(() => "uni-dl/image/12345_ugoira.gif"));
       const rule = rules.find(r => r.addRules?.[0].condition.urlFilter === "|" + archive + "|").addRules[0];
       assert.equal(rule.action.requestHeaders.find(h => h.header === "referer").value, "https://www.pixiv.net/");
       assert.ok(rules.some(r => !r.addRules && r.removeRuleIds.includes(rule.id)));
@@ -218,7 +283,7 @@ test("auto mode keeps the Ugoira selection if the daemon goes offline before sub
   const result = await drop({ mode: "image", targetKind: "canvas", pageUrl: art, pixivId: "12345" });
   assert.equal(result.modeUsed, "standalone", result.error);
   assert.deepEqual(messages.map(m => m.action), ["convertUgoira"]);
-  assert.deepEqual(downloads.map(d => d.filename), ["uni-dl/image/12345_ugoira.gif"]);
+  checkDefaultNames(downloads, ["uni-dl/image/12345_ugoira.gif"]);
 });
 
 test("unavailable or incomplete Pixiv Ugoira never silently downloads a single frame", async t => {
@@ -348,7 +413,7 @@ test("GIF batch and direct video image drops send only GIFs to the image directo
   const direct = await drop({ mode: "image", targetKind: "gif-video", isSingleDirect: true, url: mediaUrl });
   assert.ok(direct.ok, direct.error);
   assert.deepEqual(messages.map(m => m.action), ["convertToGif", "convertToGif"]);
-  assert.deepEqual(downloads.map(d => d.filename), ["uni-dl/image/media.gif", "uni-dl/image/media.gif"]);
+  checkDefaultNames(downloads, ["uni-dl/image/media.gif", "uni-dl/image/media.gif"]);
   changed({ id: 1, state: { current: "complete" } });
   changed({ id: 2, state: { current: "interrupted" } });
   await flush();
@@ -360,7 +425,7 @@ test("sniffed extensionless HLS keeps its kind and audio intent", async t => {
   assert.equal((await sniff("audio")).ok, true);
   assert.equal(messages[0].action, "mergeHls");
   assert.equal(messages[0].extractAudio, true);
-  assert.equal(downloads[0].filename, "uni-dl/audio/media.aac");
+  checkDefaultNames(downloads, ["uni-dl/audio/media.aac"]);
   assert.deepEqual(rules[0].addRules[0].condition.initiatorDomains, ["mock"]);
   assert.deepEqual(rules.at(-1).removeRuleIds, [rules[0].addRules[0].id]);
 });
@@ -460,7 +525,7 @@ test("native pause survives a worker restart and failed conversions retry with t
   assert.ok(job.can_retry && !job.can_pause);
   assert.ok((await action(send, job.id, "retry")).ok);
   assert.deepEqual(messages.map(m => m.action), ["convertToGif"]);
-  assert.deepEqual(downloads.map(d => d.filename), ["uni-dl/image/media.gif"]);
+  checkDefaultNames(downloads, ["uni-dl/image/media.gif"]);
   const active = (await send("UNIDL_GET_STATE")).tasks.find(t => t.id === job.id);
   assert.ok(!active.can_retry && !active.can_pause && active.status === "running");
 });
@@ -485,6 +550,7 @@ test("opt-in ordinary links are sent only to a capable loopback daemon", async t
   assert.equal((await click()).ok, false);
   const jobs = requests.filter(r => r.url.endsWith("/api/download")).map(r => JSON.parse(r.body));
   assert.deepEqual(jobs.map(j => [j.url, j.category, j.media_hint, j.engine]), [[url, "file", "file", "direct"]]);
+  assert.ok(!("filename_template" in jobs[0]) && !("filename_timestamp" in jobs[0]));
 });
 
 test("file capture leaves normal clicks alone and hands failed submissions back to the browser", async () => {
