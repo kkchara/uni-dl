@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>uni-dl · 体验区</title>
+  <link rel="stylesheet" href="demo.css">
+  <script type="module" src="demo.js"></script>
+</head>
+<body>
+  <main>
+    <div class="toolbar">
+      <strong><i></i>在线体验</strong>
+      <span>拖动下载　/　单击框选</span>
+    </div>
+    <div class="grid">
+      <div class="player">
+        <video title="轨道 · Orbit" src="assets/orbit.mp4" muted autoplay loop playsinline poster="assets/cover.webp"></video>
+        <span class="format">HD　1280 × 720</span>
+        <div class="controls">
+          <button id="play" aria-label="暂停视频"><svg viewBox="0 0 24 24"><path class="pause" d="M6 5h4v14H6zM14 5h4v14h-4z"/><path class="play" d="M6 4v16l14-8z"/></svg></button>
+          <div class="line"><div id="progress"></div></div><time>0:04</time>
+          <button id="volume" aria-label="打开声音"><svg viewBox="0 0 24 24"><path d="M3 9h4l6-5v16l-6-5H3z"/><path id="mute" d="m17 10 5 5m0-5-5 5"/><path id="on" d="M16 9q3 3 0 6m3-9q6 6 0 12"/></svg></button>
+        </div>
+      </div>
+      <div class="stack">
+        <article>
+          <h2>声浪计划 <small>海报图集 · 3 张</small>
+            <svg viewBox="0 0 24 24"><rect x="7" y="3" width="14" height="14" rx="3"/><path d="M3 8v10a3 3 0 0 0 3 3h10"/></svg>
+          </h2>
+          <div class="prints">
+            <img src="assets/pulse.jpg" alt="Pulse · 脉冲" draggable="false">
+            <img src="assets/wave.jpg" alt="Wave · 声波" draggable="false">
+            <img src="assets/echo.jpg" alt="Echo · 回声" draggable="false">
+          </div>
+        </article>
+        <div class="track">
+          <audio title="轨道 · 原声" src="assets/orbit.m4a" preload="metadata"></audio>
+          <a href="assets/orbit.m4a" download aria-label="保存视频原声"></a>
+          <button id="listen" aria-label="播放原声"><svg viewBox="0 0 24 24"><path class="play" d="M7 4v16l13-8z"/><path class="pause" d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg></button>
+          <div class="track-title">轨道 <small>视频原声</small></div>
+          <div id="wave" aria-hidden="true"></div>
+          <time>0:04</time>
+        </div>
+      </div>
+    </div>
+    <div id="cursor" aria-hidden="true">
+      <svg viewBox="0 0 40 44"><path d="M3 3 36 23 22 25 15 39Z"/></svg>
+      <span>拖动「音频」</span>
+    </div>
+  </main>
+</body>
+</html>

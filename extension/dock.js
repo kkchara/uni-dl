@@ -31,6 +31,7 @@
   let sniffExpanded = true;
   let dismissedAlertKey = "";
   const cancelArmUntil = new Map(); // taskId -> epoch ms until second click cancels
+  let expandedGallery = "";
 
   // -------------------------------------------------------------------------
   // URL & Element Resolution Engine (pierces overlays & resolves social cards)
@@ -52,23 +53,34 @@
     }
   }
 
-  function bestFromSrcset(srcset, baseHref = location.href) {
+  function bestFromSrcset(srcset, baseHref = location.href, activeUrl = "") {
     if (!srcset || typeof srcset !== "string") return "";
     let bestUrl = "";
     let bestScore = -1;
-    for (const part of srcset.split(",")) {
-      const tokens = part.trim().split(/\s+/);
-      const u = toAbsHttp(tokens[0], baseHref);
+    let active = !activeUrl;
+    // Commas inside CDN transforms and data URLs are part of the URL.
+    const candidates = /([^\s,]\S*)/g;
+    let match;
+    while ((match = candidates.exec(srcset))) {
+      const raw = match[1];
+      let score = 1;
+      if (!raw.endsWith(",")) {
+        const comma = srcset.indexOf(",", candidates.lastIndex);
+        const end = comma < 0 ? srcset.length : comma;
+        const descriptor = srcset.slice(candidates.lastIndex, end).trim();
+        candidates.lastIndex = end + 1;
+        if (descriptor && !/^\d*\.?\d+(?:w|x)$/i.test(descriptor)) continue;
+        if (descriptor) score = parseFloat(descriptor);
+      }
+      const u = toAbsHttp(raw.replace(/,+$/, ""), baseHref);
       if (!u) continue;
-      let score = 0;
-      const m = (tokens[1] || "").match(/^(\d+(?:\.\d+)?)(w|x)$/i);
-      if (m) score = parseFloat(m[1]) * (m[2].toLowerCase() === "x" ? 1000 : 1);
+      if (u === activeUrl) active = true;
       if (score >= bestScore) {
         bestScore = score;
         bestUrl = u;
       }
     }
-    return bestUrl;
+    return active ? bestUrl : "";
   }
 
   function extractBgImageUrl(el, baseHref = location.href) {
@@ -527,10 +539,27 @@
     };
   }
 
+  function preferredImage(img, baseHref) {
+    const shown = img.currentSrc || img.src;
+    const original = [img.closest("a[href]")?.getAttribute("href"), img.dataset.original,
+      img.dataset.full, img.dataset.largeImage, img.dataset.largeFile]
+      .map(value => toAbsHttp(value, baseHref))
+      .find(url => /\.(?:jpe?g|png|webp|gif|avif|apng|bmp|svg)(?:[?#]|$)/i.test(url));
+    const gif = [original, shown, img.src].find(url => url && isGifUrl(url));
+    if (gif || original) return gif || original;
+    // Keep the browser's chosen crop and codec for art-directed pictures.
+    for (const source of img.closest("picture")?.querySelectorAll("source[srcset]") || []) {
+      const best = bestFromSrcset(source.srcset, baseHref, img.currentSrc);
+      if (img.currentSrc && best) return best;
+    }
+    return bestFromSrcset(img.srcset || img.dataset.srcset, baseHref) || toAbsHttp(shown, baseHref);
+  }
+
   function buildSingleImageResult(imgEl, ox, oy, baseHref) {
     const r = getRectWithOffset(imgEl, ox, oy);
     const rawSrc = imgEl.currentSrc || imgEl.src || "";
-    if (/^data:image\//i.test(rawSrc)) {
+    const httpUrl = preferredImage(imgEl, baseHref);
+    if (!httpUrl && /^data:image\//i.test(rawSrc)) {
       return {
         rect: r,
         badge: "内嵌图片",
@@ -538,8 +567,6 @@
         payload: { mode: "image", targetKind: "data-url", dataUrl: rawSrc, pageUrl: baseHref, title: imgEl.alt || document.title }
       };
     }
-    const gif = [rawSrc, imgEl.src].find(src => src && isGifUrl(src));
-    const httpUrl = toAbsHttp(gif, baseHref) || bestFromSrcset(imgEl.srcset, baseHref) || toAbsHttp(rawSrc, baseHref);
     if (httpUrl) {
       return {
         rect: r,
@@ -707,21 +734,9 @@
       }
 
       if (el.tagName === "PICTURE") {
-        let u = "";
-        for (const s of el.querySelectorAll("source[srcset]")) {
-          u = bestFromSrcset(s.srcset, baseHref);
-          if (u) break;
-        }
         const img = el.querySelector("img");
-        if (!u && img) u = bestFromSrcset(img.srcset, baseHref) || toAbsHttp(img.currentSrc || img.src, baseHref);
-        if (u) {
-          return {
-            rect: getRectWithOffset(img || el, ox, oy),
-            badge: "单张图片",
-            elRef: img,
-            payload: { mode: "image", targetKind: "direct-image", url: u, pageUrl: baseHref, title: img?.alt || document.title }
-          };
-        }
+        const hit = img && buildSingleImageResult(img, ox, oy, baseHref);
+        if (hit) return hit;
       }
 
       if (el.tagName === "VIDEO") {
@@ -819,7 +834,7 @@
           })
           .map((im) => ({
             el: im,
-            u: bestFromSrcset(im.srcset, baseHref) || toAbsHttp(im.currentSrc || im.src, baseHref),
+            u: preferredImage(im, baseHref),
             w: im.naturalWidth || im.getBoundingClientRect().width,
             h: im.naturalHeight || im.getBoundingClientRect().height
           }))
@@ -846,25 +861,21 @@
     return null;
   }
 
+  // currentSrc is the source actually selected by the player. Its src /
+  // <source> attributes can still describe a previous clip in a recycled card.
+  function playerSource(player, pageUrl) {
+    const url = player.currentSrc ? toAbsHttp(player.currentSrc, pageUrl) : directMediaSrc(player, pageUrl);
+    // DASH tracks and isolated transport segments are not complete videos.
+    return /\.(?:m4s|ts|mpd)(?:[?#]|$)/i.test(url) || /\.googlevideo\.com\/videoplayback/i.test(url) ? "" : url;
+  }
+
   function inspectVideoOrAudioTarget(stack, doc, loc, ox, oy, mode, x, y) {
     const baseHref = loc.href;
     const start = stack[0] || null;
     const tagPrefix = mode === "audio" ? "音频" : "视频";
 
-    // 1. Social feed card permalink (X / Douyin / XHS / Bili / YouTube / TikTok / IG / Kuaishou / Reddit / Weibo)
-    const card = resolveSocialCard(start, doc, loc);
+    // Resolve the player under the pointer before a surrounding card or page.
     const mediaSelector = mode === "audio" ? "audio, video" : "video";
-    if (card && (card.el.querySelector("video, audio, [data-testid=videoPlayer], [data-testid=videoComponent]") ||
-        /\/(?:watch\?v=|video\/|shorts\/|bangumi\/play\/|short-video\/|reel\/|tv\/)/i.test(card.url))) {
-      return {
-        rect: getRectWithOffset(card.el || start, ox, oy),
-        badge: card.tag,
-        elRef: stack.find(el => el.matches(mediaSelector) && card.el.contains(el)),
-        payload: { mode, targetKind: "permalink", url: card.url, pageUrl: baseHref, title: document.title }
-      };
-    }
-
-    // 2. Direct <video> / <audio> element under cursor (pierces player controls & transparent shields!)
     let mediaEl = stack.find((el) => el.matches(mediaSelector));
     if (!mediaEl) {
       const box = start.closest(PLAYER_SELECTOR) || start.parentElement;
@@ -873,22 +884,43 @@
           .find(el => pointInRect(getRectWithOffset(el, ox, oy), x, y, 0));
       }
     }
+    const direct = mediaEl && playerSource(mediaEl, baseHref);
+    if (direct) {
+      return {
+        rect: getRectWithOffset(mediaEl, ox, oy),
+        elRef: mediaEl,
+        badge: mediaEl.tagName === "AUDIO" ? "直链音频" : "直链视频",
+        payload: { mode, targetKind: "media-url", url: direct, pageUrl: baseHref, title: mediaEl.title || doc.title }
+      };
+    }
+
+    const card = resolveSocialCard(start, doc, loc);
+    if (card && (card.el.querySelector("video, audio, [data-testid=videoPlayer], [data-testid=videoComponent]") ||
+        /\/(?:watch\?v=|video\/|shorts\/|bangumi\/play\/|short-video\/|reel\/|tv\/)/i.test(card.url))) {
+      let url = card.url;
+      if (mediaEl && card.tweet) {
+        const slot = mediaEl.closest('[data-testid="videoComponent"], [data-testid="gifPlayer"], [data-testid="tweetPhoto"]');
+        const link = mediaEl.closest('a[href*="/video/"]') ||
+          Array.from(slot?.querySelectorAll('a[href*="/video/"]') || [])
+            .find(a => pointInRect(getRectWithOffset(a, ox, oy), x, y, 0));
+        const indexed = toAbsHttp(link?.getAttribute("href"), baseHref);
+        if (/^https?:\/\/(?:[\w-]+\.)*(?:x|twitter)\.com\/(?:[^/?#]+\/)*status\/\d+\/video\/\d+(?:[/?#]|$)/i.test(indexed)) url = indexed;
+      }
+      return {
+        rect: getRectWithOffset(mediaEl || card.el || start, ox, oy),
+        badge: card.tag,
+        elRef: mediaEl,
+        payload: { mode, targetKind: "permalink", url, pageUrl: baseHref, title: doc.title }
+      };
+    }
+
     if (mediaEl) {
-      const direct = directMediaSrc(mediaEl, baseHref);
       if (isSinglePostPage(baseHref)) {
         return {
           rect: getRectWithOffset(mediaEl, ox, oy),
           elRef: mediaEl,
           badge: `当前作品${tagPrefix}`,
           payload: { mode, targetKind: "permalink", url: baseHref, pageUrl: baseHref, title: document.title }
-        };
-      }
-      if (direct) {
-        return {
-          rect: getRectWithOffset(mediaEl, ox, oy),
-          elRef: mediaEl,
-          badge: mediaEl.tagName === "AUDIO" ? "直链音频" : "直链视频",
-          payload: { mode, targetKind: "media-url", url: direct, pageUrl: baseHref, title: document.title }
         };
       }
       return {
@@ -909,7 +941,8 @@
         return {
           rect: getRectWithOffset(iframe, ox, oy),
           badge: `嵌入${tagPrefix} · ${host}`,
-          payload: { mode, targetKind: "permalink", url: src, pageUrl: baseHref, title: document.title }
+          payload: { mode, targetKind: "permalink", url: src, pageUrl: baseHref, title: iframe.title || doc.title,
+                     mediaContext: { frame: true, documentUrl: src, topUrl: location.href } }
         };
       }
     }
@@ -1004,8 +1037,6 @@
     if (target.unavailableAnimation) return "请先加载动图";
     if (kind === "gif-video") return detail("保存完整 GIF", time);
     if (kind === "gallery-urls") {
-      // Both existing transports cap DOM galleries at 30 after URL normalization.
-      if (payload.urls.length > 30) return `识别 ${payload.urls.length} 张 · 最多 30 张`;
       const gifs = payload.urls.filter(u => /(?:\.gif|[?&]format=gif)(?:[?#&]|$)/i.test(u)).length;
       return groupLabel(payload.urls.length - gifs, gifs);
     }
@@ -1029,6 +1060,21 @@
     if (!target) return null;
     if (target.unavailableAnimation) throw new Error("尚未识别完整动图地址，请播放动图后再试");
     const payload = { ...target.payload };
+    if (payload.mode !== "image" && target.elRef?.matches("video,audio") && payload.targetKind !== "media-url") {
+      // Only at release: never scan the page or issue requests on pointermove.
+      const el = target.elRef, doc = el.ownerDocument;
+      const key = el.closest("[data-media-id], [data-video-id], [data-aweme-id], [data-e2e-vid]")?.dataset;
+      const posterId = el.poster?.match(/^https?:\/\/pbs\.twimg\.com\/(?:ext_tw_video|amplify_video|tweet_video)_thumb\/([\w-]+)(?:[./?#]|$)/i)?.[1];
+      const mediaId = posterId || key?.mediaId || key?.videoId || key?.awemeId || key?.e2eVid;
+      const otherPlayers = Array.from(doc.querySelectorAll("video,audio")).some(p => p !== el &&
+        (p.currentSrc || p.src || p.querySelector("source[src]")));
+      payload.mediaContext = {
+        player: el.localName, frame: doc !== document, documentUrl: payload.pageUrl, topUrl: location.href,
+        started: doc.defaultView?.performance.timeOrigin, playing: !el.paused && !el.ended,
+        otherPlayers, mediaId: /^[\w-]{4,96}$/.test(mediaId || "") ? mediaId : "",
+        sourceHint: toAbsHttp(el.dataset.src, payload.pageUrl)
+      };
+    }
     if (target.lazyCapture === "video-frame") {
       payload.dataUrl = captureVideoFrame(target.elRef);
       payload.videoFrame = true;
@@ -1581,17 +1627,24 @@
     .task-item.clickable {
       cursor: pointer;
     }
-    .task-item.clickable:hover {
+    .task-item.clickable:not(.armed):hover {
       background: var(--hover);
       border-color: var(--accent-border);
     }
     .task-item.done:hover {
       border-color: var(--ok-border);
     }
-    .task-item.armed {
-      border-color: var(--err-border);
-      background: var(--err-soft);
+    .task-item.armed, .task-item.armed:hover {
+      --accent: #fff;
+      --accent-soft: #ffffff30;
+      --fg-sub: #fff1f2;
+      color: white;
+      border-color: #a41934;
+      background: #bb233e;
+      transition: none;
     }
+    .task-item.armed .task-action { color: white; }
+    .task-item.armed .task-action:hover { background: #841329; }
     .task-top {
       display: flex;
       align-items: center;
@@ -1621,7 +1674,7 @@
     .task-action:hover { background: var(--accent-soft); }
     .task-action:disabled { opacity: .55; cursor: wait; }
     .task-st.failed { background: var(--err-soft); color: var(--err); }
-    .task-st.armed { background: var(--err-soft); color: var(--err); }
+    .task-st.armed { background: white; color: #a41934; }
     .task-st.canceled { background: rgba(148,163,184,0.2); color: var(--fg-sub); }
     .task-sub {
       font-size: 11px;
@@ -2212,8 +2265,9 @@
     const tasks = state.tasks || [];
     const bulk = shadow.getElementById("task-bulk");
     bulk.replaceChildren();
-    if (tasks.filter(t => t.can_pause).length > 1) bulk.append(taskAction("pause-all", "全部暂停"));
-    if (tasks.filter(t => t.can_resume).length > 1) bulk.append(taskAction("resume-all", "全部继续"));
+    const items = tasks.flatMap(t => t.children || [t]);
+    if (items.filter(t => t.can_pause).length > 1) bulk.append(taskAction("pause-all", "全部暂停"));
+    if (items.filter(t => t.can_resume).length > 1) bulk.append(taskAction("resume-all", "全部继续"));
     if (!tasks.length) {
       const empty = document.createElement("div");
       empty.className = "empty";
@@ -2226,14 +2280,22 @@
       if (exp <= now) cancelArmUntil.delete(k);
     }
     const statusText = { queued: "排队", running: "下载中", pausing: "暂停中", paused: "已暂停", done: "完成", failed: "失败", canceled: "已取消" };
-    for (const t of tasks.slice(0, 8)) {
-      const isActive = ["queued", "running", "pausing", "paused"].includes(t.status);
-      const isDone = t.status === "done";
+    for (const t of tasks.slice(0, 8).flatMap(t => t.children && expandedGallery === t.id ? [t, ...t.children] : [t])) {
+      const group = t.source === "gallery";
+      const isActive = !group && ["queued", "running", "pausing", "paused"].includes(t.status);
+      const isDone = !group && t.status === "done";
       const isArmed = isActive && (cancelArmUntil.get(t.id) || 0) > Date.now();
 
       const row = document.createElement("div");
       row.className = `task-item${isDone || isActive ? " clickable" : ""}${isDone ? " done" : ""}${isArmed ? " armed" : ""}`;
-      if (isDone) {
+      if (group && t.children?.length) {
+        row.classList.add("clickable");
+        row.title = expandedGallery === t.id ? "收起明细" : "展开明细";
+        row.onclick = () => {
+          expandedGallery = expandedGallery === t.id ? "" : t.id;
+          renderState(lastState);
+        };
+      } else if (isDone) {
         row.title = "点击打开文件管理器查看文件";
       } else if (isActive) {
         row.title = isArmed ? "再次点击以取消此任务" : "点击两次取消此任务";
@@ -2245,22 +2307,25 @@
       name.className = "task-name";
       const file = t.media_hint === "file" || t.mode === "file";
       name.textContent = t.title || (file ? shortStreamLabel(t.url || "", "文件") : t.url) || (file ? "文件" : "媒体");
+      if (group && t.children?.length) name.textContent = (expandedGallery === t.id ? "▾ " : "▸ ") + t.title;
       name.title = t.url || "";
       const st = document.createElement("span");
       st.className = `task-st ${isArmed ? "armed" : t.status || "running"}`;
       const pct = isActive && t.status !== "queued" && typeof t.progress === "number" ? ` ${Math.round(t.progress)}%` : "";
-      st.textContent = isArmed ? "再点取消" : (statusText[t.status] || t.status) + pct;
+      st.textContent = isArmed ? "再点取消" : t.partial && t.status === "failed" ? "部分失败" : (statusText[t.status] || t.status) + pct;
       top.appendChild(name);
       top.appendChild(st);
       if (t.can_pause) top.append(taskAction("pause", "暂停", t));
       if (t.can_resume) top.append(taskAction("resume", "继续", t));
-      if (t.can_retry && !t.refresh_pending) top.append(taskAction("retry", "重试", t));
+      if (t.can_retry && !t.refresh_pending) top.append(taskAction("retry", group ? "重试失败项" : "重试", t));
       if (t.can_refresh || t.refresh_pending) top.append(taskAction("refresh", t.refresh_pending ? "取消换链" : "换链接", t));
 
       const sub = document.createElement("div");
       sub.className = "task-sub";
       const srcTag = file ? "文件" : t.source === "boost" ? "本地加速" : "独立模式";
-      if (t.refresh_pending) {
+      if (group) {
+        sub.textContent = t.message;
+      } else if (t.refresh_pending) {
         sub.textContent = file ? "请在 30 秒内再次点击同一文件的链接" : "请在 30 秒内回到原页面，重新拖到同一媒体";
       } else if (t.status === "failed") {
         sub.textContent = t.error || "失败";
@@ -2479,10 +2544,7 @@
             pixivPlayerAtPoint(stack, loc, ox, oy, x, y) ||
             inspectImageTarget(stack, doc, loc, ox, oy, x, y);
         } else if (!anchor) {
-          const direct = directMediaSrc(node, loc.href);
-          target = direct && kind !== "iframe" ? {
-            payload: { mode, targetKind: "media-url", url: direct, pageUrl: loc.href, title: node.title || doc.title }
-          } : inspectVideoOrAudioTarget([node], doc, loc, ox, oy, mode, x, y);
+          target = inspectVideoOrAudioTarget([node], doc, loc, ox, oy, mode, x, y);
         }
         const p = target?.payload;
         if (!p || p.targetKind === "page" || p.targetKind === "gallery-urls" ||
@@ -2514,20 +2576,22 @@
         return Promise.resolve(prepareDrop(target)).catch(error => ({ error }));
       } catch (error) { return { error }; }
     });
-    let accepted = 0, problem = "";
+    let accepted = 0, problem = "", selectionDetail = "";
     showToast("正在提交 " + size + " 项" + MODE_META[mode].label, "按框选顺序加入队列", "busy", 0);
     for (let i = 0; i < size; i++) {
       const payload = await jobs[i];
       jobs[i] = null;
-      if (payload.error) { problem ||= payload.error.message; continue; }
+      const regionError = payload.error && (payload.error.message || "读取失败，请重新框选");
+      if (regionError) problem ||= regionError;
       const res = await sendMsg({ type: "UNIDL_DROP_DOWNLOAD",
-        payload: { ...payload, regionIndex: i + 1, regionCount: size, selectedAt } });
+        payload: { ...(regionError ? { mode, regionError } : payload), regionIndex: i + 1, regionCount: size, selectedAt } });
       if (res.ok) accepted++;
       else problem ||= res.error || "部分资源暂时无法下载";
+      if (res.selectionDetail) selectionDetail = res.selectionDetail;
     }
     if (shadow) {
       showToast("框选提交 " + accepted + " / " + size + " 项",
-        problem || "展开任务列表可查看进度", problem ? "err" : "ok", 4200);
+        problem || selectionDetail || "展开任务列表可查看进度", problem ? "err" : "ok", 4200);
       refreshState();
     }
   }
@@ -3312,7 +3376,10 @@
     }
     if (msg?.type === "UNIDL_TASK_FINISHED" && msg.task && isOpen && shadow) {
       const t = msg.task;
-      if (t.status === "done") {
+      if (t.source === "gallery") {
+        const done = t.status === "done";
+        showToast(done ? "下载完成" : "下载未全部完成", done ? t.title : t.error, done ? "ok" : "err", 5200);
+      } else if (t.status === "done") {
         const file = typeof t.files?.[0] === "string" ? t.files[0].split(/[\\/]/).pop() : "";
         const result = t.files?.length > 1 ? (t.title || "媒体文件") + " · 共 " + t.files.length + " 个文件" : file || t.title;
         showToast("下载完成 · 点击定位文件", result || "媒体文件", "ok", 5200, () => revealTaskInManager(t));

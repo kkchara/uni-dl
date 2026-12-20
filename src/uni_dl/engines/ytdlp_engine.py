@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import subprocess
 import threading
 from pathlib import Path
 
 from .base import (
     DownloadRequest,
     DownloadResult,
+    NO_WINDOW_FLAGS,
     ProgressCallback,
     console_python_executable,
     download_workspace,
@@ -55,10 +59,11 @@ def build_command(req: DownloadRequest, out_dir: Path) -> list[str]:
         "--windows-filenames",
         "--retries", "5",
         "--fragment-retries", "5",
+        "--abort-on-unavailable-fragments",
         "--concurrent-fragments", "4",
         "-P", str(out_dir),
         "-o", "%(title).100B [%(id)s].%(ext)s",
-        "--print", f"after_move:{_FILE_MARKER}%(filepath)s",
+        "--print", f"after_move:{_FILE_MARKER}%(requested_formats.:.acodec)j\t%(filepath)s",
         "-f", _format_selector(req),
     ]
 
@@ -101,6 +106,27 @@ def build_command(req: DownloadRequest, out_dir: Path) -> list[str]:
     return cmd
 
 
+def _verify_merge(path: str) -> None:
+    """Probe only a planned A/V merge. Ordinary videos can legitimately be silent."""
+    probe = shutil.which("ffprobe")
+    if not probe:
+        return
+    try:
+        result = subprocess.run(
+            [probe, "-v", "error", "-protocol_whitelist", "file",
+             "-probesize", "1048576", "-analyzeduration", "2000000",
+             "-show_entries", "stream=codec_type", "-of", "default=nw=1:nk=1", str(Path(path).resolve())],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, creationflags=NO_WINDOW_FLAGS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("合并后检查音视频轨道超时") from exc
+    streams = result.stdout.splitlines()
+    if result.returncode or b"video" not in streams:
+        raise RuntimeError("合并后未找到有效的视频轨道")
+    if b"audio" not in streams:
+        raise RuntimeError("合并后缺少预期的音轨，请重试下载")
+
+
 def run(
     req: DownloadRequest,
     on_progress: ProgressCallback | None = None,
@@ -132,6 +158,7 @@ def _download(
 ) -> list[str]:
     with media_process(build_command(req, out_dir), cancel) as proc:
         reported_files = []
+        merged = []
         error = last_line = ""
         assert proc.stdout is not None
         for raw_line in proc.stdout:
@@ -140,9 +167,12 @@ def _download(
                 continue
             last_line = line
             if line.startswith(_FILE_MARKER):
-                fpath = line[len(_FILE_MARKER):].strip()
+                metadata, _, fpath = line[len(_FILE_MARKER):].rpartition("\t")
                 if fpath and Path(fpath).is_file():
                     reported_files.append(fpath)
+                    if not req.audio_only and not req.as_gif and metadata.startswith("["):
+                        if any(codec and codec != "none" for codec in json.loads(metadata)):
+                            merged.append(fpath)
                 continue
             if "ERROR:" in line:
                 error = line
@@ -157,4 +187,6 @@ def _download(
         raise InterruptedError("Download cancelled")
     if proc.returncode != 0:
         raise RuntimeError(error or last_line or f"yt-dlp exited with code {proc.returncode}")
+    for path in merged:
+        _verify_merge(path)
     return reported_files

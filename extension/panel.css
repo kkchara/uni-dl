@@ -369,10 +369,22 @@ textarea { resize: vertical; min-height: 76px; }
   transition: background 0.14s ease, border-color 0.14s ease;
 }
 .task-card.clickable { cursor: pointer; }
-.task-card.clickable:hover { border-color: var(--border-strong); background: var(--surface-subtle); }
+.task-card.clickable:not(.armed):hover { border-color: var(--border-strong); background: var(--surface-subtle); }
 .task-card.done:hover { border-color: var(--ok-border); }
-.task-card.armed { border-color: var(--err-border); background: var(--err-soft); }
-.task-badge.armed { background: var(--err-soft); color: var(--err); }
+.task-card.armed, .task-card.armed:hover {
+  --ink: #fff;
+  --ink-secondary: #fff1f2;
+  --surface-subtle: #8c1931;
+  --accent: #fff;
+  --accent-soft: #841329;
+  --accent-hover: #fff;
+  color: white;
+  border-color: #a41934;
+  background: #bb233e;
+  transition: none;
+}
+.task-card.armed .task-badge { color: #a41934; background: white; }
+.task-card.armed .progress-fill { background: #ffb6c2; }
 .task-top { display: flex; align-items: center; gap: 8px; }
 .task-title {
   flex: 1;

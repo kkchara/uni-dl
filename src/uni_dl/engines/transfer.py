@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..config import write_json_atomic
-from .base import is_html_bytes
+from .integrity import check_response
 
 _MB = 1024 * 1024
 _ETAG = re.compile(r'"[!#-~]{1,512}"')
@@ -333,9 +333,8 @@ def receive(fetch, url, folder, tid, progress, cancel):
                     keep = bool(task.plan and task.plan.token and task.plan.done)
                 raise
             fp.seek(0)
-            head = fp.read(64)
-            if is_html_bytes(head):
-                raise ValueError("Server returned an HTML page instead of media")
+            head = fp.read(4096)
+            check_response(head)
         yield part, task.final_url, task.info, head
     finally:
         if not keep:

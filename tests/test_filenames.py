@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from media_samples import ANIMATED, JPEG, MP4
 from uni_dl.engines import base, gallery_engine
 from uni_dl.filenames import bind_template, clean_title, prepare_template, render_stem
 
@@ -46,14 +47,14 @@ def test_template_applied_after_conversion_and_never_to_existing_files(tmp_path,
     def download(req, work, progress, cancel):
         dest = work / "album"
         dest.mkdir()
-        (dest / "img.jpg").write_bytes(b"photo")
-        (dest / "clip.mp4").write_bytes(b"clip")
+        (dest / "img.jpg").write_bytes(JPEG)
+        (dest / "clip.mp4").write_bytes(MP4)
         return [str(previous), str(dest / "img.jpg"), str(dest / "clip.mp4")]
 
     def gif(src, **kw):
-        assert src.read_bytes() == b"clip"
+        assert src.read_bytes() == MP4
         out = src.with_suffix(".gif")
-        out.write_bytes(b"GIF89a")
+        out.write_bytes(ANIMATED)
         return out
 
     monkeypatch.setattr(gallery_engine, "_download", download)
@@ -61,8 +62,8 @@ def test_template_applied_after_conversion_and_never_to_existing_files(tmp_path,
     result = gallery_engine.run(req)
     assert result.ok, result.error
     photo, clip = map(Path, result.files)
-    assert photo == album / f"img_{STAMP}_01 (2).jpg" and photo.read_bytes() == b"photo"
+    assert photo == album / f"img_{STAMP}_01 (2).jpg" and photo.read_bytes() == JPEG
     assert clip == album / f"clip_{STAMP}_02.{'gif' if convert else 'mp4'}"
-    assert clip.read_bytes() == (b"GIF89a" if convert else b"clip")
+    assert clip.read_bytes() == (ANIMATED if convert else MP4)
     assert previous.read_bytes() == b"existing" and collision.read_bytes() == b"old"
     assert not list(tmp_path.glob(".udl-*"))

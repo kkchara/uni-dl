@@ -4,14 +4,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
 from pathlib import Path
 
+from media_samples import GIF as _TINY_GIF
 from uni_dl import router
 from uni_dl.engines.base import DownloadRequest
-
-# Valid 1x1 GIF89a binary
-_TINY_GIF = (
-    b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!"
-    b"\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
-)
 
 
 class _MediaHandler(BaseHTTPRequestHandler):

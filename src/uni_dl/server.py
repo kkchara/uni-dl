@@ -288,11 +288,24 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/tasks":
             cfg = self.server.config
+            watch = []
+            if self.command == "POST":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                watch = body.get("watch", [])
+                if not isinstance(watch, list) or not all(
+                    isinstance(t, str) and re.fullmatch(r"[a-f0-9]{12}", t) for t in watch
+                ):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid task IDs"})
+                    return
+            tasks = self.server.queue_mgr.list_tasks(limit=50, watch=set(watch))
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "tasks": self.server.queue_mgr.list_tasks(limit=50),
+                    "tasks": tasks,
+                    "missing": sorted(set(watch).difference(task["id"] for task in tasks)),
                     "active_count": self.server.queue_mgr.active_count(),
                     "download_dir": cfg.download_dir,
                     "video_dir": cfg.video_dir,

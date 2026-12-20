@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from media_samples import MP4
 from uni_dl.engines import direct_engine, transfer
 from uni_dl.engines.base import DownloadRequest
 
@@ -196,7 +197,7 @@ def test_resumable_media_keeps_checkpoints_outside_naming_workspace(site, tmp_pa
     site.req.media_hint = "video"
     site.req.url = site.req.url.replace(".pdf", ".mp4")
     site.req.filename_template = "{title}_20261220_081212_345"
-    site.data = b"0000ftypisom" + site.data
+    site.data = MP4 + (8 + len(site.data)).to_bytes(4, "big") + b"free" + site.data
     monkeypatch.setattr(transfer, "_REPORT_INTERVAL", 0)
     monkeypatch.setattr(transfer, "_connections", lambda _: 1)
 

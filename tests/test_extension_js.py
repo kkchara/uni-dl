@@ -82,10 +82,12 @@ assert.equal(
 const html = '<script>window.__INITIAL_STATE__={{"note":{{"noteDetailMap":{{"abc123":{{"note":{{"title":"a }} b","type":"normal","extra":undefined}}}}}}}}}};</script>';
 const st = extractJsonAssignment(html, /window\\.__INITIAL_STATE__\\s*=/, true);
 assert.equal(parseXhsNoteFromState(st, 'abc123').title, 'a }} b');
+assert.equal(parseXhsNoteFromState(st, 'other'), null);
 
 // Douyin router data
 const dyHtml = '<script>window._ROUTER_DATA={{"loaderData":{{"video_(id)/page":{{"videoInfoRes":{{"item_list":[{{"aweme_id":"73001","desc":"hello"}}]}}}}}}}};</script>';
 assert.equal(parseDouyinRouterData(dyHtml, '73001').desc, 'hello');
+assert.equal(parseDouyinRouterData(dyHtml, '73002'), null);
 
 // Sniffed stream picker
 const streams = [
@@ -93,10 +95,21 @@ const streams = [
   {{ url: 'https://cdn.test/small.mp4', kind: 'video', size: 100000, ts: 3 }},
   {{ url: 'https://cdn.test/hd.mp4', kind: 'video', size: 5000000, ts: 1 }}
 ];
-assert.equal(pickSniffedStream(streams, 'video').url, 'https://cdn.test/hd.mp4');
-const audPick = pickSniffedStream(streams, 'audio');
+assert.throws(() => pickSniffedStream(streams, 'video'), /手动选择/);
+assert.throws(() => pickSniffedStream(streams, 'audio'), /手动选择/);
+const context = {{ player: 'video', otherPlayers: true, sourceHint: streams[1].url }};
+assert.equal(pickSniffedStream(streams, 'video', context).url, streams[1].url);
+const audPick = pickSniffedStream(streams, 'audio', context);
 assert.equal(audPick.url, 'https://cdn.test/small.mp4');
 assert.equal(audPick.extractAudio, true);
+assert.throws(() => pickSniffedStream([streams[0]], 'video', {{ otherPlayers: true }}), /手动选择/);
+assert.equal(pickSniffedStream(streams, 'video', {{ started: 3 }}).url, streams[1].url);
+assert.equal(pickSniffedStream(streams, 'video', {{ started: 4 }}), null);
+const frame = {{ ...streams[0], frameId: 3, documentUrl: 'https://frame.test/player' }};
+assert.equal(pickSniffedStream([frame], 'video'), null);
+assert.equal(pickSniffedStream([frame, ...streams], 'video',
+  {{ frame: true, documentUrl: frame.documentUrl }}).url, frame.url);
+assert.equal(pickSniffedStream([frame], 'video', {{ frame: true, documentUrl: 'https://frame.test/other' }}), null);
 console.log('STANDALONE_JS_TESTS_OK');
 """
     proc = subprocess.run(

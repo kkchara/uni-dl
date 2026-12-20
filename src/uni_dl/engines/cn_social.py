@@ -645,7 +645,7 @@ def run(
 
             if req.audio_only and on_progress:
                 on_progress(95.0, "Extracting MP3 audio via FFmpeg...")
-            saved = finish_download(saved, req, out_root, cancel)
+            saved = finish_download(saved, req, out_root, cancel, verified=True)
         return DownloadResult(
             ok=True,
             url=req.url,

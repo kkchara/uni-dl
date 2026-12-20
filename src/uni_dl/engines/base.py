@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..filenames import render_stem
+from .integrity import check_response, check_structure
 
 ProgressCallback = Callable[[float | None, str], None]
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -54,6 +55,7 @@ _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov", ".flv", ".m4v", ".ts", ".avi"}
 _AUDIO_EXTS = {".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac"}
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif", ".bmp"}
+_MEDIA_EXTS = _VIDEO_EXTS | _AUDIO_EXTS | _IMAGE_EXTS
 
 
 @dataclass
@@ -172,6 +174,9 @@ def sniff_magic_ext(head: bytes) -> str:
         return "mp4"
     if head[:4] == b"\x1a\x45\xdf\xa3":
         return "webm"
+    # Some HLS downloads contain a transport stream even when named .mp4.
+    if head[:565:188] == b"\x47" * 4 or head[4:581:192] == b"\x47" * 4:
+        return "ts"
     if head[:3] == b"FLV":
         return "flv"
     # ADTS and MPEG audio share the sync prefix. ADTS has zero layer bits.
@@ -186,6 +191,28 @@ def sniff_magic_ext(head: bytes) -> str:
     if head[:4] == b"OggS":
         return "ogg"
     return ""
+
+
+def verify_media(path: Path, ext: str, head: bytes | None = None, *, animated: bool = False) -> str:
+    """Return the actual extension without changing any files."""
+    if head is None:
+        with path.open("rb") as fp:
+            head = fp.read(4096)
+        check_response(head)
+    magic = sniff_magic_ext(head)
+    if animated and magic != "gif":
+        raise ValueError("转换结果不是有效的 GIF 动图")
+    # Container signatures alone cannot distinguish these more specific suffixes.
+    if head.startswith(b"ID3") and ext in ("aac", "flac", "ts"):
+        magic = ext
+    if (magic, ext) not in {
+        ("mp4", "m4a"), ("mp4", "m4v"), ("webm", "mkv"), ("ogg", "opus"),
+        ("jpg", "jpeg"),
+    }:
+        ext = magic or ext
+    if f".{ext}" in _MEDIA_EXTS:
+        check_structure(path, head, ext, animated=animated)
+    return ext or "bin"
 
 
 def probe_mp4_header(data: bytes) -> tuple[int | None, int | None, str | None]:
@@ -272,13 +299,15 @@ def _transcode(
     if cancel and cancel.is_set():
         raise InterruptedError("Download cancelled")
     with _reserve_path(source.with_suffix(suffix)) as out:
-        cmd = [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(source), *args, str(out)]
+        cmd = [ffmpeg, "-nostdin", "-y", "-v", "error", "-xerror", "-i", str(source), *args, str(out)]
         with media_process(cmd, cancel, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
             _, err = proc.communicate()
         if cancel and cancel.is_set():
             raise InterruptedError("Download cancelled")
         if proc.returncode != 0 or not out.is_file() or not out.stat().st_size:
             raise RuntimeError(f"FFmpeg {suffix} conversion failed: {err.strip() or 'empty output'}")
+        if verify_media(out, suffix[1:], animated=suffix == ".gif") != suffix[1:]:
+            raise RuntimeError(f"FFmpeg produced the wrong format for {suffix}")
         return out
 
 
@@ -365,11 +394,17 @@ def download_workspace(req: DownloadRequest) -> Iterator[Path]:
 
 def finish_download(
     files: list[str], req: DownloadRequest, workspace: Path, cancel: threading.Event | None = None,
+    *, verified: bool = False,
 ) -> list[str]:
     """Convert only private task files, then publish with the engine's directory structure."""
     if cancel and cancel.is_set():
         raise InterruptedError("Download cancelled")
     if not req.needs_workspace:
+        if not verified:
+            # A tool can report an existing file it skipped. Never rename or remove it.
+            for path in map(Path, files):
+                if path.suffix.lower() in _MEDIA_EXTS:
+                    verify_media(path, path.suffix[1:].lower())
         return list(dict.fromkeys(files))
 
     # Tool stdout can include skipped paths or omit embedded media. Only the private
@@ -388,6 +423,15 @@ def finish_download(
     # Preserve the gallery's display order for reveal-file, then append unreported clips.
     order = {Path(f).absolute(): index for index, f in enumerate(files)}
     owned.sort(key=lambda p: order.get(p, len(files)))
+    if not verified:
+        for index, path in enumerate(owned):
+            if cancel and cancel.is_set():
+                raise InterruptedError("Download cancelled")
+            if path.suffix.lower() not in _MEDIA_EXTS | {".bin", ""}:
+                continue  # Subtitles, metadata and other sidecars are not media.
+            ext = verify_media(path, path.suffix[1:].lower(), animated=req.media_hint == "ugoira")
+            if path.suffix.lower() != f".{ext}":
+                owned[index] = publish_file(path, path.with_suffix(f".{ext}"))
     converted = maybe_extract_audio([str(p) for p in owned], req, cancel)
     converted = maybe_convert_videos_to_gif(converted, req, cancel)
     saved = []
@@ -461,10 +505,6 @@ def watch_cancel(proc: subprocess.Popen[Any], cancel: threading.Event | None) ->
     t = threading.Thread(target=_watcher, daemon=True)
     t.start()
     return t
-
-
-def is_html_bytes(head: bytes) -> bool:
-    return bool(re.match(rb"(?:\xef\xbb\xbf)?\s*<(?:!doctype\s+html|html|head|body|script|meta)\b", head, re.I))
 
 
 def ensure_output_dir(path: str | Path) -> Path:

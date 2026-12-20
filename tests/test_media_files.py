@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from media_samples import ANIMATED, GIF, JPEG, MP4
 from uni_dl.engines import base, direct_engine, gallery_engine, ytdlp_engine
 from uni_dl.engines.base import DownloadRequest
 
@@ -25,11 +26,14 @@ def test_parallel_downloads_with_same_corrected_name(tmp_path, monkeypatch):
     old = tmp_path / "avatar.gif"
     old.write_bytes(b"previous")
 
+    def avatar(url):
+        return GIF[:-1] + b"!\xfe" + bytes([len(url)]) + url.encode() + b"\0;"
+
     def get(url, **kwargs):
         def chunks(chunk_size):
             yield b"GI"
             ready.wait(timeout=5)
-            yield b"F89a" + url.encode()
+            yield avatar(url)[2:]
 
         return SimpleNamespace(status_code=200, headers={}, iter_content=chunks, close=lambda: None)
 
@@ -38,7 +42,7 @@ def test_parallel_downloads_with_same_corrected_name(tmp_path, monkeypatch):
     with ThreadPoolExecutor(2) as pool:
         paths = list(pool.map(lambda url: direct_engine.download_file_url(url, tmp_path), urls))
     assert {path.name for path in paths} == {"avatar (2).gif", "avatar (3).gif"}
-    assert [path.read_bytes() for path in paths] == [b"GIF89a" + url.encode() for url in urls]
+    assert [path.read_bytes() for path in paths] == [avatar(url) for url in urls]
     assert old.read_bytes() == b"previous"
     assert not list(tmp_path.glob("*.part"))
 
@@ -51,7 +55,7 @@ def test_cookie_scope_rechecked_for_media_mirrors(tmp_path, monkeypatch):
     def get(url, headers, **kwargs):
         seen.append((url, headers.get("Cookie")))
         return SimpleNamespace(status_code=403 if url == first else 200, headers={},
-                               iter_content=lambda chunk_size: [b"GIF89a"], close=lambda: None)
+                               iter_content=lambda chunk_size: [GIF], close=lambda: None)
 
     monkeypatch.setattr(direct_engine, "make_http_session", lambda **kw: SimpleNamespace(get=get))
     direct_engine.download_file_url(
@@ -74,15 +78,15 @@ def test_convert_only_task_files_including_unreported_clips(engine, tmp_path, mo
         other.write_bytes(b"concurrent")
         group = work / "album"
         group.mkdir()
-        (group / "clip.mp4").write_bytes(b"new")
-        (group / "photo.jpg").write_bytes(b"photo")
+        (group / "clip.mp4").write_bytes(MP4)
+        (group / "photo.jpg").write_bytes(JPEG)
         (group / "scratch.part").write_bytes(b"pending")
         return [str(existing), str(group / "photo.jpg")]
 
     def convert(source, **kwargs):
-        assert source.read_bytes() == b"new"
+        assert source.read_bytes() == MP4
         target = source.with_suffix(".gif")
-        target.write_bytes(b"GIF89a")
+        target.write_bytes(ANIMATED)
         return target
 
     monkeypatch.setattr(engine, "_download", download)
@@ -100,7 +104,7 @@ def test_convert_only_task_files_including_unreported_clips(engine, tmp_path, mo
 def test_normal_download_keeps_native_skip_without_scanning(engine, tmp_path, monkeypatch):
     req = DownloadRequest("https://example.test/post", str(tmp_path))
     existing = tmp_path / "clip.mp4"
-    existing.write_bytes(b"existing")
+    existing.write_bytes(MP4)
 
     def download(req, work, progress, cancel):
         assert work == tmp_path
@@ -111,7 +115,7 @@ def test_normal_download_keeps_native_skip_without_scanning(engine, tmp_path, mo
     monkeypatch.setattr(Path, "rglob", lambda *args: pytest.fail("scanned shared output directory"))
     result = engine.run(req)
     assert result.ok and result.files == [str(existing)]
-    assert existing.read_bytes() == b"existing"
+    assert existing.read_bytes() == MP4
 
 
 @pytest.mark.parametrize("audio_only", [True, False])
@@ -121,8 +125,8 @@ def test_failed_conversion_does_not_publish_mp4_or_remove_existing_files(tmp_pat
     previous.write_bytes(b"GIF89a")
 
     def download(req, work, progress, cancel):
-        (work / "clip.mp4").write_bytes(b"clip")
-        (work / "cover.jpg").write_bytes(b"cover")
+        (work / "clip.mp4").write_bytes(MP4)
+        (work / "cover.jpg").write_bytes(JPEG)
         return [str(previous)]
 
     monkeypatch.setattr(gallery_engine, "_download", download)
@@ -145,7 +149,7 @@ def test_cancel_during_conversion_prevents_publication(tmp_path, monkeypatch):
 
     monkeypatch.setattr(base, "convert_to_gif", convert)
     with base.download_workspace(req) as work:
-        (work / "clip.mp4").write_bytes(b"clip")
+        (work / "clip.mp4").write_bytes(MP4)
         with pytest.raises(InterruptedError):
             base.finish_download([], req, work, cancel)
     assert not list(tmp_path.iterdir())

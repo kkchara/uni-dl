@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from media_samples import GIF
 from uni_dl import router
 from uni_dl.engines import direct_engine, gallery_engine
 from uni_dl.engines.base import DownloadRequest, NO_WINDOW_FLAGS
@@ -118,7 +119,7 @@ def test_pixiv_no_preview_or_intermediates_after_error(pixiv, monkeypatch, tmp_p
         assert len(pixiv.calls) == 1
 
 
-@pytest.mark.parametrize(("count", "data"), [(1, b"GIF89a"), (3, b"\x89PNG\r\n\x1a\n")])
+@pytest.mark.parametrize(("count", "data"), [(1, b"GIF89a"), (3, b"\x89PNG\r\n\x1a\n"), (3, GIF)])
 def test_pixiv_rejects_incomplete_or_mislabeled_conversion(pixiv, monkeypatch, tmp_path, count, data):
     @contextmanager
     def fake_ffmpeg(cmd, *args, **kwargs):

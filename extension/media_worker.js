@@ -21,6 +21,31 @@ function reserve(job, bytes) {
   job.bytes += bytes;
 }
 
+// A CDN login page can arrive as video/mp4, even split across many chunks.
+// Inspect just the prefix. XML declarations and comments are valid in SVG.
+function checkMediaResponse(mime, chunks, size) {
+  const prefix = new Uint8Array(Math.min(size, 4096));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const slice = chunk.subarray(0, prefix.length - offset);
+    prefix.set(slice, offset);
+    offset += slice.length;
+    if (offset === prefix.length) break;
+  }
+  let text = new TextDecoder().decode(prefix).trimStart();
+  while (text.startsWith("<!--") || text.startsWith("<?xml")) {
+    const end = text.startsWith("<!--") ? "-->" : "?>";
+    const i = text.indexOf(end);
+    if (i < 0) break;
+    text = text.slice(i + end.length).trimStart();
+  }
+  if (/^(?:text\/html|application\/xhtml\+xml|(?:text|application)\/(?:[\w.-]+\+)?json)\s*(?:;|$)/i.test(mime) ||
+      /^<(?:!doctype\s+html|html|head|body|script|meta|title|form|error)\b/i.test(text) ||
+      /^(?:\{\s*["}]|\[\s*[\[{"\]])/.test(text)) {
+    throw new Error("服务器返回了网页或 JSON 错误信息，请检查登录状态或刷新链接");
+  }
+}
+
 // Charge bytes as the network delivers them. Concurrent HLS readers and media
 // jobs share this budget, including when the server omits Content-Length.
 async function readMedia(url, job, range = null, limit = Infinity) {
@@ -30,18 +55,27 @@ async function readMedia(url, job, range = null, limit = Infinity) {
   const resp = await fetch(url, { credentials: "include", signal, headers });
   signal.throwIfAborted();
   if (!resp.ok || !resp.body) throw new Error("拉取媒体失败 (HTTP " + resp.status + ")");
-  const expected = range ? range.end - range.start + 1 : 0;
+  const mime = resp.headers.get("content-type") || "";
+  const cr = (resp.headers.get("content-range") || "").match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/i);
+  let expected = range ? range.end - range.start + 1 : 0;
   if (range) {
-    const cr = (resp.headers.get("content-range") || "").match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/i);
     if (resp.status !== 206 || !cr || Number(cr[1]) !== range.start || Number(cr[2]) !== range.end ||
         (cr[3] !== "*" && Number(cr[3]) <= range.end)) {
       throw new Error("服务器未返回指定的 HLS 字节范围，请启动本机 udl 后台下载");
     }
+  } else if (resp.status === 206) {
+    if (!cr || Number(cr[1]) !== 0 || Number(cr[2]) + 1 !== Number(cr[3])) {
+      throw new Error("服务器只返回了部分媒体数据，请刷新链接后重试");
+    }
+    expected = Number(cr[3]);
   }
 
-  const length = Number(resp.headers.get("content-length") || 0);
-  checkBudget(Math.max(length, expected));
-  if (length > limit) throw new Error("媒体播放列表过大");
+  // Fetch expands gzip/br, whereas Content-Length describes the encoded body.
+  const rawLength = resp.headers.get("content-length");
+  const encoded = !/^(?:identity)?$/i.test(resp.headers.get("content-encoding") || "");
+  const length = !encoded && /^\d+$/.test(rawLength) ? Number(rawLength) : null;
+  checkBudget(Math.max(length ?? 0, expected));
+  if (Math.max(length ?? 0, expected) > limit) throw new Error("媒体播放列表过大");
   const chunks = [];
   const reader = resp.body.getReader();
   let size = 0;
@@ -62,8 +96,11 @@ async function readMedia(url, job, range = null, limit = Infinity) {
   } finally {
     reader.releaseLock();
   }
-  if (!size || (range && size !== expected)) throw new Error("媒体数据为空或分片缺失");
-  return { chunks, url: resp.url || url, mime: resp.headers.get("content-type") || "" };
+  if (!size || (expected && size !== expected) || (length !== null && size !== length)) {
+    throw new Error("媒体数据为空或下载不完整，请刷新链接后重试");
+  }
+  checkMediaResponse(mime, chunks, size);
+  return { chunks, url: resp.url || url, mime };
 }
 
 function joinChunks(chunks) {
@@ -100,14 +137,14 @@ async function loadPlaylist(url, job) {
   return { lines: text.split(/\r?\n/).map(s => s.trim()).filter(Boolean), url: data.url };
 }
 
-function selectVariant(lines, audioOnly) {
+function selectVariant({ lines, url }, audioOnly) {
   let best = null;
   const tracks = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line.startsWith("#EXT-X-MEDIA:")) {
       const track = parseAttributes(line);
-      if (track.TYPE === "AUDIO" && track.URI) tracks.push(track);
+      if (track.TYPE === "AUDIO") tracks.push(track);
     }
     if (!line.startsWith("#EXT-X-STREAM-INF:")) continue;
     const attrs = parseAttributes(line);
@@ -118,10 +155,19 @@ function selectVariant(lines, audioOnly) {
   }
   if (!best) return null;
   if (!best.uri || best.uri.startsWith("#")) throw new Error("未在主 M3U8 中找到可用清晰度分支");
-  if (audioOnly && best.group) {
+  if (best.group) {
     const group = tracks.filter(t => t["GROUP-ID"] === best.group);
-    const track = group.find(t => t.DEFAULT === "YES") || group[0];
-    if (track) return track.URI;
+    if (audioOnly) {
+      const track = group.find(t => t.URI && t.DEFAULT === "YES") || group.find(t => t.URI);
+      if (track) return track.URI;
+    } else {
+      // A rendition with no URI is carried within the variant. Only refuse
+      // when all declared audio is external: byte concatenation cannot mux it.
+      const video = new URL(best.uri, url).href;
+      if (group.length && group.every(t => t.URI && new URL(t.URI, url).href !== video)) {
+        throw new Error("该 HLS 视频使用独立音轨，浏览器无法合并音视频，请启动本机 udl 后台下载");
+      }
+    }
   }
   return best.uri;
 }
@@ -240,7 +286,7 @@ function audioFromChunks(chunks, hls = false) {
 
 async function handleMergeHls(msg, job) {
   let playlist = await loadPlaylist(msg.url, job);
-  const variant = selectVariant(playlist.lines, msg.extractAudio);
+  const variant = selectVariant(playlist, msg.extractAudio);
   if (variant) playlist = await loadPlaylist(new URL(variant, playlist.url).href, job);
   const { init, segments } = parseSegments(playlist);
   const parts = init ? [init, ...segments] : segments;
@@ -477,6 +523,7 @@ export async function runMediaAction(msg) {
     }
     job.controller.signal.throwIfAborted();
     const { blob, ...info } = result;
+    if (!blob.size) throw new Error("媒体文件为空，请重新下载");
     checkBudget(blob.size - job.bytes);
     const blobUrl = URL.createObjectURL(blob);
     activeUrls.set(blobUrl, blob.size);

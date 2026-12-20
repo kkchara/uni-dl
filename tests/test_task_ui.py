@@ -142,6 +142,7 @@ def test_task_controls_in_panel_and_dock(tmp_path):
           verify(reveal.type==="UNIDL_REVEAL_TASK" && reveal.category==="file" && reveal.filePath==="data.zip","reveal");
           row(1).click();
           verify(row(1).classList.contains("armed") && !events.length, "click once to arm");
+          verify(getComputedStyle(row(1)).backgroundColor==="rgb(187, 35, 62)", "whole task turns red");
           row(1).click();
           verify(events.pop().type==="UNIDL_CANCEL_TASK","second click to cancel");
         }
@@ -154,6 +155,25 @@ def test_task_controls_in_panel_and_dock(tmp_path):
           verify(!ui.getElementById("task-bulk").childElementCount, "stale bulk controls");
           const pending = ui.getElementById("task-list").textContent;
           verify(pending.includes("点击同一文件") && !pending.includes("重试"), "refresh file instructions");
+        }
+        state.tasks = [{id:"g", source:"gallery", title:"图集 · 38 项", status:"failed", can_retry:true,
+          message:"已完成 37/38 · 失败 1", children:[
+            {id:"part", title:"cover.jpg", source:"standalone", status:"failed", error:"网络错误"}
+          ]}];
+        await refresh();
+        dock.getElementById("btn-drawer").click();
+        dock.getElementById("btn-drawer").click();
+        await tick();
+        for (const ui of [document, dock]) {
+          const list = ui.getElementById("task-list");
+          verify(list.childElementCount === 1 && list.textContent.includes("已完成 37/38 · 失败 1"), "gallery summary");
+          list.firstChild.click();
+          verify(list.childElementCount === 2 && list.textContent.includes("网络错误"), "gallery details");
+          const retry = [...list.querySelectorAll("button")].find(b => b.textContent === "重试失败项");
+          retry.click();
+          await tick();
+          const e = events.pop();
+          verify(e.action === "retry" && e.id === "g" && e.source === "gallery", "only retry failed members");
         }
         output.textContent=JSON.stringify({ok:true});
       } catch(e) { output.textContent=JSON.stringify({error:e.stack}); }

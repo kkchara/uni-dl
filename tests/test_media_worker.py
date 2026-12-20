@@ -58,6 +58,70 @@ def test_hls_byte_ranges_init_segment_and_implicit_offset():
     """)
 
 
+def test_read_media_rejects_empty_truncated_and_unrequested_partial_responses():
+    run_js(r"""
+        const save = () => run({action:"createBlob", url});
+        await assert.rejects(run({action:"createBlob", text:""}), /空/);
+        for (const [body, headers, status = 200] of [
+          ["", {}], ["abc", {"Content-Length":"4"}], ["abc", {"Content-Length":"0"}],
+          ["abc", {"Content-Range":"bytes 0-2/9"}, 206],
+          ["bc", {"Content-Range":"bytes 1-2/3"}, 206],
+          ["ab", {"Content-Range":"bytes 0-2/3"}, 206],
+        ]) {
+          globalThis.fetch = async () => new Response(body, {headers, status});
+          await assert.rejects(save(), /空|不完整|部分/);
+        }
+        for (const [headers, status = 200] of [
+          [{"Content-Length":"3"}], [{"Content-Length":"50", "Content-Encoding":"gzip"}],
+          [{"Content-Range":"bytes 0-2/3"}, 206],
+        ]) {
+          globalThis.fetch = async () => new Response("abc", {headers, status});
+          const result = await save();
+          assert.equal(await resolveObjectURL(result.blobUrl).text(), "abc");
+          revoke(result.blobUrl);
+        }
+    """)
+
+
+def test_hls_error_pages_and_truncation_do_not_publish_broken_downloads():
+    run_js(r"""
+        for (const [body, headers] of [
+          ["\ufeff <!-- proxy --> \n<HTML>login", {"Content-Type":"video/mp2t"}],
+          ['[{"message":"auth required"}]', {}],
+          ["failed", {"Content-Type":"application/problem+json; charset=utf-8"}],
+          ["partial", {"Content-Length":"30"}],
+        ]) {
+          globalThis.fetch = async u => u === url ? new Response("#EXTM3U\none.ts\ntwo.ts") :
+            u.endsWith("one.ts") ? new Response("good") : new Response(new ReadableStream({
+              start(c) {
+                for (const byte of Buffer.from(body)) c.enqueue(Uint8Array.of(byte));
+                c.close();
+              }
+            }), {headers});
+          await assert.rejects(merge(), /网页|JSON|不完整/);
+        }
+    """)
+
+
+def test_svg_xml_is_preserved_and_disguised_login_pages_rejected():
+    run_js(r"""
+        const image = () => run({action:"fetchImage", url});
+        const svg = '<?xml version="1.0"?>\n<!-- icon -->\n<svg xmlns="http://www.w3.org/2000/svg"/>';
+        for (const body of [svg, "<!DOCTYPE html><title>Login", '{"message":"expired"}',
+                            '<?xml version="1.0"?><Error>AccessDenied</Error>']) {
+          globalThis.fetch = async () => new Response(body, {headers: {"Content-Type":"image/svg+xml"}});
+          if (body !== svg) {
+            await assert.rejects(image(), /网页|JSON/);
+          } else {
+            const result = await image();
+            assert.equal(result.ext, "svg");
+            assert.equal(await resolveObjectURL(result.blobUrl).text(), svg);
+            revoke(result.blobUrl);
+          }
+        }
+    """)
+
+
 def test_hls_rejects_unsupported_audio_and_late_encryption():
     run_js(r"""
         let manifest = "#EXTM3U\none.ts\n#EXT-X-ENDLIST";
@@ -89,10 +153,35 @@ def test_hls_master_uses_default_audio_track_and_final_playlist_url():
           assert.equal(u, media + "a.aac");
           return new Response(frame);
         };
+        await assert.rejects(merge(), /独立音轨.*本机/);
         const result = await merge({extractAudio: true});
         assert.equal(result.ext, "aac");
         assert.deepEqual(new Uint8Array(await resolveObjectURL(result.blobUrl).arrayBuffer()), frame);
         revoke(result.blobUrl);
+    """)
+
+
+def test_hls_silent_muxed_and_alternate_audio_are_still_downloadable():
+    run_js(r"""
+        for (const track of [
+          "",
+          '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",DEFAULT=YES',
+          '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="./video.m3u8"',
+          '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="alt.m3u8"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a"',
+          '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",URI="alt.m3u8"',
+        ]) {
+          const branch = '#EXT-X-STREAM-INF:BANDWIDTH=500000' + (track ? ',AUDIO="a"' : '');
+          const master = ["#EXTM3U", track, branch, "video.m3u8"].join("\n");
+          globalThis.fetch = async u => {
+            if (u === url) return new Response(master);
+            if (u.endsWith("/video.m3u8")) return new Response("#EXTM3U\nv.ts");
+            assert.ok(u.endsWith("/v.ts"));
+            return new Response("video");
+          };
+          const result = await merge();
+          assert.equal(await resolveObjectURL(result.blobUrl).text(), "video");
+          revoke(result.blobUrl);
+        }
     """)
 
 
@@ -250,7 +339,7 @@ def test_extensionless_animation_bytes_are_not_flattened():
           revoke(result.blobUrl);
         }
         globalThis.fetch = async () => new Response("<html>error</html>");
-        await assert.rejects(run({action:"fetchImage", url}), /图片格式/);
+        await assert.rejects(run({action:"fetchImage", url}), /网页/);
     """)
 
 

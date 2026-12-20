@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { setImmediate as flush } from "node:timers/promises";
+import { setImmediate as flush, setTimeout as wait } from "node:timers/promises";
 import "../extension/filename.js";
 
 const pageUrl = "https://page.test/watch";
@@ -62,14 +62,17 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
     },
     action: { setIcon: noop, setBadgeText: async d => badges.push(d.text), setPopup: noop, setBadgeBackgroundColor: noop,
       onClicked: { addListener(fn) { clickAction = fn; } } },
-    storage: { local: {
+    storage: { session: browser.session, local: {
       get: async defaults => structuredClone({ ...defaults, ...state }),
       set: async update => Object.assign(state, structuredClone(update))
     }},
-    tabs: { onRemoved: ignored, onUpdated: ignored, onActivated: ignored, sendMessage: noop,
+    tabs: { onRemoved: ignored, onUpdated: { addListener(fn) { browser.updated = fn; } }, onActivated: ignored, sendMessage: noop,
       create: async ({url}) => opened.push(url) },
     cookies: { getAll: async () => [{ domain: "page.test", name: "sample", path: "/", value: "fixture" }] },
-    webRequest: { onSendHeaders: ignored, onHeadersReceived: ignored },
+    webRequest: {
+      onSendHeaders: { addListener(fn) { browser.sent = fn; } },
+      onHeadersReceived: { addListener(fn) { browser.received = fn; } }
+    },
     declarativeNetRequest: { updateSessionRules: async change => rules.push(change) },
     downloads: {
       onChanged: { addListener(fn) { changed = fn; } }, setUiOptions: noop, cancel: noop,
@@ -110,6 +113,246 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
   return { state, api, messages, downloads, requests, rules, send, drop, sniff, changed, browsers,
     alarms, badges, opened, onAlarm, startup, clickAction };
 }
+
+test("a large standalone gallery keeps four transfers active, isolates errors and retries only its failed positions", async t => {
+  const { api, browsers, changed, downloads, drop, send, state } = await setup(t);
+  const urls = Array.from({ length: 37 }, (_, i) => `https://cdn.test/${i}.jpg?sig=private`);
+  const attempts = [], notifications = [];
+  api.tabs.sendMessage = async (_, msg) => { if (msg.type === "UNIDL_TASK_FINISHED") notifications.push(msg.task); };
+  const download = api.downloads.download;
+  api.downloads.download = async options => {
+    attempts.push(options);
+    if (options.url === urls[1] && attempts.length < 5) throw new Error("network unavailable");
+    return download(options);
+  };
+  const result = await drop({ mode: "image", targetKind: "gallery-urls", title: "album", urls: [...urls, urls[0]] });
+  assert.equal(result.count, urls.length);
+  assert.equal(downloads.length, 4);
+  async function drain(fail = false) {
+    for (let i = 0; i < 18; i++) {
+      const running = [...browsers.values()].filter(b => b.state === "in_progress");
+      if (!running.length) break;
+      assert.ok(running.length <= 4);
+      for (const item of running) {
+        item.state = fail && item.id === 1 ? "interrupted" : "complete";
+        changed({ id: item.id, state: { current: item.state } });
+      }
+      await flush();
+    }
+  }
+  await drain(true);
+  const group = (await send("UNIDL_GET_STATE")).tasks[0];
+  assert.equal(group.message, "已完成 35/37 · 失败 2");
+  assert.ok(group.can_retry);
+  assert.equal(notifications.length, 1);
+  assert.ok(!JSON.stringify(state.standaloneTasks).includes("sig=private"));
+  assert.equal(attempts.length, 37);
+  assert.deepEqual(attempts.map(d => d.url), urls);
+  const retry = () => send("UNIDL_TASK_ACTION", { source: "gallery", id: group.id, action: "retry" });
+  assert.ok((await retry()).ok);
+  assert.ok(!(await retry()).ok);
+  assert.deepEqual(attempts.slice(-2), attempts.slice(0, 2));
+  await drain();
+  const finished = (await send("UNIDL_GET_STATE")).tasks[0];
+  assert.equal(finished.message, "已完成 37/37");
+  assert.equal(finished.status, "done");
+  assert.equal(notifications.length, 2);
+});
+
+test("local gallery watches results outside recent history and retries a failed task plus a rejected submission", async t => {
+  const tasks = [], attempts = [], retries = [];
+  let watched;
+  const browser = { local: (path, init) => {
+    const body = JSON.parse(init.body || "{}");
+    if (path === "download") {
+      attempts.push(body);
+      if (attempts.length === 2) return Response.json({ error: "try again" }, { status: 503 });
+      const task = { id: tasks.length.toString(16).padStart(12, "0"), status: "queued" };
+      tasks.push(task);
+      return Response.json({ ok: true, tasks: [task], count: 1 });
+    }
+    if (path === "tasks") {
+      watched = body.watch;
+      return Response.json({ ok: true, tasks: tasks.filter((v, i) => i >= tasks.length - 50 || watched?.includes(v.id)) });
+    }
+    retries.push(path);
+    tasks[0].status = "queued";
+    return Response.json({ ok: true, task: tasks[0] });
+  }};
+  const { send, drop } = await setup(t, { modePref: "local" }, [], browser);
+  const urls = Array.from({ length: 54 }, (_, i) => `https://cdn.test/${i}.jpg`);
+  const response = await drop({ mode: "image", targetKind: "gallery-urls", urls });
+  assert.equal(response.count, 54);
+  assert.equal(tasks.length, 53);
+  assert.deepEqual(attempts.map(a => a.filename_index), urls.map((_, i) => i + 1));
+  assert.equal(new Set(attempts.map(a => a.filename_timestamp)).size, 1);
+  tasks.forEach((t, i) => t.status = i ? "done" : "failed");
+  await browser.watch();
+  assert.equal(watched.length, 53);
+  const row = (await send("UNIDL_GET_STATE")).tasks[0];
+  assert.equal(row.message, "已完成 52/54 · 失败 2");
+  assert.ok(row.can_retry);
+  const result = await send("UNIDL_TASK_ACTION", { source: "gallery", id: row.id, action: "retry" });
+  assert.ok(result.ok);
+  assert.deepEqual(retries, ["tasks/" + tasks[0].id + "/retry"]);
+  assert.equal(attempts.length, 55);
+  assert.deepEqual(attempts[54], attempts[1]);
+  tasks.forEach(t => t.status = "done");
+  assert.equal((await send("UNIDL_GET_STATE")).tasks[0].message, "已完成 54/54");
+});
+
+test("a failed selection capture and canceled transfer are counted separately and never retried as page drops", async t => {
+  const { send, drop, downloads } = await setup(t);
+  const region = { mode: "image", regionCount: 2, selectedAt: Date.now() };
+  await drop({ ...region, regionIndex: 1, regionError: "unreadable frame" });
+  await drop({ ...region, regionIndex: 2, targetKind: "direct-image", url: "https://cdn.test/one.png" });
+  const group = (await send("UNIDL_GET_STATE")).tasks[0];
+  await send("UNIDL_CANCEL_TASK", { source: "standalone", id: group.children[0].id });
+  const row = (await send("UNIDL_GET_STATE")).tasks[0];
+  assert.equal(row.message, "已完成 0/2 · 失败 1 · 取消 1");
+  assert.ok(!row.can_retry);
+  assert.equal(downloads.length, 1);
+});
+
+test("large local galleries roll past the daemon history limit while retaining the first failed position", async t => {
+  const attempts = [], tasks = [];
+  const browser = { local: (path, init) => {
+    if (path === "download") {
+      attempts.push(JSON.parse(init.body));
+      const task = { id: tasks.length.toString(16).padStart(12, "0"), status: "queued" };
+      tasks.push(task);
+      return Response.json({ ok: true, tasks: [task], count: 1 });
+    }
+    if (path === "tasks") {
+      tasks.forEach((t, i) => t.status = i ? "done" : "failed");
+      return Response.json({ ok: true, tasks: tasks.slice(-200), active_count: 0 });
+    }
+    return Response.json({ ok: false }, { status: 404 });
+  }};
+  const { send, drop } = await setup(t, { modePref: "local" }, [], browser);
+  const urls = Array.from({ length: 211 }, (_, i) => `https://cdn.test/${i}.jpg`);
+  assert.equal((await drop({ mode: "image", targetKind: "gallery-urls", urls })).count, urls.length);
+  assert.ok(tasks.length < urls.length);
+  for (let i = 0; i < 6; i++) { await browser.watch(); await flush(); }
+  const group = (await send("UNIDL_GET_STATE")).tasks[0];
+  assert.equal(group.message, "已完成 210/211 · 失败 1");
+  assert.deepEqual(attempts.map(a => a.url), urls);
+  assert.ok((await send("UNIDL_TASK_ACTION", { source: "gallery", id: group.id, action: "retry" })).ok);
+  assert.equal(attempts.length, 212);
+  assert.deepEqual(attempts.at(-1), attempts[0]);
+  assert.equal((await send("UNIDL_GET_STATE")).tasks[0].message, "已完成 211/211");
+});
+
+test("a cold worker continues a suspended gallery from its browser session without replaying completed files", async t => {
+  const memory = {};
+  const session = {
+    get: async () => structuredClone(memory),
+    set: async data => Object.assign(memory, structuredClone(data))
+  };
+  const urls = Array.from({ length: 7 }, (_, i) => `https://cdn.test/${i}.jpg?sig=oneuse`);
+  const first = await setup(t, { token: "never-copy" }, [], { session });
+  await first.drop({ mode: "image", targetKind: "gallery-urls", urls });
+  assert.equal(first.downloads.length, 4);
+  await wait(100);
+  assert.ok(!JSON.stringify(memory).includes("never-copy"));
+  assert.ok(!JSON.stringify(first.state).includes("oneuse"));
+  for (const item of first.browsers.values()) item.state = "complete";
+  const second = await setup(t, first.state, [...first.browsers.values()], { session });
+  second.api.downloads.download = async options => {
+    const id = 4 + second.downloads.push(options);
+    second.browsers.set(id, { id, state: "complete" });
+    return id;
+  };
+  await second.send("UNIDL_GET_STATE");
+  await flush();
+  assert.deepEqual(second.downloads.map(d => d.url), urls.slice(4));
+  const group = (await second.send("UNIDL_GET_STATE")).tasks[0];
+  assert.equal(group.message, "已完成 7/7");
+});
+
+test("navigation ends an interrupted box selection without losing accepted downloads or claiming success", async t => {
+  const browser = {};
+  const { send, drop, downloads, browsers } = await setup(t, {}, [], browser);
+  const selectedAt = Date.now();
+  for (let i = 1; i <= 2; i++) {
+    await drop({ mode: "image", targetKind: "direct-image", url: `https://cdn.test/${i}.png`,
+      selectedAt, regionIndex: i, regionCount: 4 });
+  }
+  browser.updated(tab.id, { status: "loading" }, tab);
+  assert.equal((await send("UNIDL_GET_STATE")).tasks[0].status, "running");
+  for (const b of browsers.values()) b.state = "complete";
+  const group = (await send("UNIDL_GET_STATE")).tasks[0];
+  assert.equal(group.status, "failed");
+  assert.equal(group.message, "已完成 2/4 · 失败 2");
+  assert.ok(group.children.some(c => /重新框选/.test(c.error)));
+  assert.ok(!group.can_retry);
+  assert.equal(downloads.length, 2);
+});
+
+test("a selection waits for automatic renewal even if the UI polls a provisional 403", async t => {
+  const renewal = gate(), notices = [];
+  const tasks = [
+    { id: "123456789abc", status: "failed", can_refresh: true, media_hint: "video", error: "HTTP 403" },
+    { id: "456789abcdef", status: "done" }
+  ];
+  let index = 0;
+  const browser = { local: path => {
+    if (path === "download") return Response.json({ ok: true, count: 1, tasks: [tasks[index++]] });
+    if (path === "tasks") return Response.json({ ok: true, tasks, active_count: 0 });
+    if (path === "tasks/123456789abc/refresh") {
+      Object.assign(tasks[0], { status: "running", error: "", can_refresh: false });
+      return Response.json({ ok: true, task: tasks[0], active_count: 1 });
+    }
+    throw Error("unexpected endpoint " + path);
+  }};
+  const { api, send, drop } = await setup(t, { modePref: "local" }, [], browser);
+  api.tabs.sendMessage = async (_, msg) => notices.push(msg.task);
+  api.scripting = { executeScript: async () => {
+    await renewal.wait;
+    return [{ result: mediaUrl + "?sig=fresh" }];
+  }};
+  const selectedAt = Date.now();
+  for (const regionIndex of [1, 2]) {
+    await drop({ mode: "video", targetKind: "media-url",
+      url: regionIndex === 1 ? mediaUrl + "?sig=old" : "https://cdn.test/other.mp4",
+      selectedAt, regionIndex, regionCount: 2 });
+  }
+  const polling = browser.watch();
+  await flush();
+  assert.equal((await send("UNIDL_GET_STATE")).tasks[0].status, "running");
+  assert.equal(notices.length, 0);
+  renewal.open();
+  await polling;
+  tasks[0].status = "done";
+  await browser.watch();
+  assert.equal((await send("UNIDL_GET_STATE")).tasks[0].message, "已完成 2/2");
+  assert.deepEqual(notices.map(t => t.status), ["done"]);
+});
+
+test("older local service without watch support resolves only missing gallery IDs via its single-task endpoint", async t => {
+  const tasks = [], queried = [];
+  const browser = { health: { task_controls: true }, local: (path, init) => {
+    if (path === "download") {
+      const task = { id: tasks.length.toString(16).padStart(12, "0"), status: "queued" };
+      tasks.push(task);
+      return Response.json({ ok: true, count: 1, tasks: [task] });
+    }
+    if (path === "tasks") return Response.json({ ok: true, tasks: tasks.slice(-50), active_count: 0 });
+    assert.equal(init.method, "POST");
+    const id = path.split("/")[1];
+    queried.push(id);
+    return Response.json({ ok: true, task: tasks.find(t => t.id === id) });
+  }};
+  const { send, drop } = await setup(t, { modePref: "local" }, [], browser);
+  const urls = Array.from({ length: 57 }, (_, i) => `https://cdn.test/${i}.jpg`);
+  await drop({ mode: "image", targetKind: "gallery-urls", urls });
+  tasks.forEach((t, i) => t.status = i ? "done" : "failed");
+  await browser.watch();
+  const group = (await send("UNIDL_GET_STATE")).tasks[0];
+  assert.equal(group.message, "已完成 56/57 · 失败 1");
+  assert.deepEqual(queried, tasks.slice(0, 7).map(t => t.id));
+  assert.ok(group.can_retry);
+});
 
 test("filename templates produce safe stems, retaining millisecond precision and sequence numbers", () => {
   const names = globalThis.UniDLFilename;
@@ -484,6 +727,36 @@ test("new daemon rows from the seconds-based API survive the history cut", async
   assert.equal(result.tasks[0].id, "new");
 });
 
+test("signed media links remain usable without keeping their signatures in task history", async t => {
+  const { state, downloads, drop } = await setup(t);
+  const url = mediaUrl + "?sig=private";
+  assert.ok((await drop({ mode:"video", targetKind:"media-url", url })).ok);
+  assert.equal(downloads[0].url, url);
+  assert.ok(!JSON.stringify(state.standaloneTasks).includes("sig=private"));
+});
+
+test("native completion rejects empty files and HTML/JSON masquerading as media", async t => {
+  const { send, drop, browsers, changed } = await setup(t);
+  const results = [
+    [{ fileSize: 0, bytesReceived: 0 }, "空文件"],
+    [{ mime: "TEXT/HTML; charset=UTF-8" }, "网页"],
+    [{ mime: "application/problem+json" }, "接口"],
+    [{ mime: "image/svg+xml", fileSize: 200 }, ""],
+    [{ mime: "application/octet-stream", fileSize: -1 }, ""]
+  ];
+  for (const [fields, error] of results) {
+    const res = await drop({ mode: "video", targetKind: "media-url", url: mediaUrl });
+    assert.ok(res.ok, res.error);
+    const id = browsers.size;
+    Object.assign(browsers.get(id), { state:"complete", ...fields });
+    changed({ id, state:{ current:"complete" } });
+    await flush();
+    const task = (await send("UNIDL_GET_STATE")).tasks.find(t => t.downloadId === id);
+    assert.equal(task.status, error ? "failed" : "done");
+    if (error) assert.match(task.error, new RegExp(error));
+  }
+});
+
 test("restart reconciles persisted native and interrupted offscreen tasks", async t => {
   const { send } = await setup(t, { standaloneTasks: [
     { id: "saved", status: "running", downloadId: 9 },
@@ -778,4 +1051,97 @@ test("local auto-connect, explicit remote credentials, no remote page cookies", 
   assert.equal(remote.redirect, "error");
   assert.equal(remote.credentials, "omit");
   assert.deepEqual(JSON.parse(remote.body).cookies, []);
+});
+
+function observe(browser, url, { frameId = 0, documentUrl = pageUrl, size = 100000, mime = "video/mp4", defer } = {}) {
+  const details = {
+    url, requestId: url, tabId: tab.id, frameId, documentUrl, statusCode: 200,
+    responseHeaders: [{name: "Content-Type", value: mime}, {name: "Content-Length", value: String(size)}]
+  };
+  browser.sent(details);
+  if (!defer) browser.received(details);
+  return details;
+}
+
+for (const modePref of ["standalone", "local"]) {
+  test(`${modePref}: a video and its audio use the same pointed player, never the largest file`, async t => {
+    const browser = {};
+    const { drop, downloads, requests, messages } = await setup(t, { modePref }, [], browser);
+    browser.updated(tab.id, { url: pageUrl }, tab);
+    const url = "https://cdn.test/clip1234/target.mp4";
+    observe(browser, url);
+    observe(browser, "https://cdn.test/clip12345/another.mp4", { size: 20000000 });
+    observe(browser, "https://cdn.test/other.mp3", { mime: "audio/mpeg" });
+    observe(browser, "https://cdn.test/clip1234/advert.mp4", { frameId: 1, documentUrl: "https://ad.test/", size: 9000000 });
+    const mediaContext = { player: "video", documentUrl: pageUrl, topUrl: pageUrl, otherPlayers: true };
+    const payload = { targetKind: "page", mode: "video", url: pageUrl, mediaContext };
+    const ambiguous = await drop(payload);
+    assert.equal(ambiguous.ok, false);
+    assert.match(ambiguous.error, /手动选择/);
+    assert.equal(downloads.length, 0);
+    assert.equal(requests.filter(r => r.url.endsWith("/api/download")).length, 0);
+    mediaContext.mediaId = "clip1234";
+    assert.ok((await drop(payload)).ok);
+    assert.ok((await drop({ ...payload, mode: "audio" })).ok);
+    if (modePref === "local") {
+      const jobs = requests.filter(r => r.url.endsWith("/api/download")).map(r => JSON.parse(r.body));
+      assert.deepEqual(jobs.map(job => job.url), [url, url]);
+      assert.equal(jobs[1].audio_only, true);
+    } else {
+      assert.equal(downloads[0].url, url);
+      assert.equal(messages.find(m => m.action === "extractAudio")?.url, url);
+    }
+  });
+}
+
+test("sniffed streams do not leak into pasted links, another post or the next SPA route", async t => {
+  const browser = {};
+  const { send, drop, downloads } = await setup(t, {}, [], browser);
+  browser.updated(tab.id, { url: pageUrl }, tab);
+  observe(browser, "https://cdn.test/previous.mp4");
+  const state = await send("UNIDL_GET_STATE");
+  assert.equal(state.sniffedCount, 1);
+  assert.equal((await drop({ mode: "video", targetKind: "permalink", url: "https://page.test/another" })).ok, false);
+  assert.equal((await send("UNIDL_BATCH", { payload: { text: pageUrl, mode: "video" } })).ok, false);
+  const delayed = observe(browser, "https://cdn.test/late.mp4", { defer: true });
+  const url = "https://page.test/next";
+  browser.updated(tab.id, { url }, { ...tab, url });
+  browser.received(delayed);
+  assert.equal((await send("UNIDL_GET_STATE")).sniffedCount, 0);
+  const stale = await send("UNIDL_DOWNLOAD_SNIFFED", { stream: state.sniffedStreams[0], mode: "video", pageUrl });
+  assert.equal(stale.ok, false);
+  assert.match(stale.error, /页面已切换/);
+  assert.equal(downloads.length, 0);
+});
+
+test("frame and X player drops cannot widen to other videos", async t => {
+  const clip = url => ({ type: "video", video_info: { variants: [{ content_type: "video/mp4", url }] } });
+  const browser = { tweet: { mediaDetails: [clip("https://cdn.test/other.mp4"), clip(mediaUrl)] } };
+  const { api, drop, downloads } = await setup(t, {}, [], browser);
+  browser.updated(tab.id, { url: pageUrl }, tab);
+  const frame = "https://frame.test/embed/4";
+  const url = "https://cdn.test/frame.mp4";
+  observe(browser, "https://cdn.test/root.mp4");
+  observe(browser, url, { frameId: 8, documentUrl: "https://frame.test/" });
+  observe(browser, "https://cdn.test/ad.mp4", { frameId: 7, documentUrl: "https://frame.test/" });
+  api.scripting = { executeScript: async ({ target, args }) => {
+    assert.deepEqual(target.frameIds.sort(), [7, 8]);
+    assert.deepEqual(args, [frame]);
+    return [{ frameId: 7, result: null }, { frameId: 8, result: Date.now() - 1000 }];
+  } };
+  const target = { mode: "video", targetKind: "permalink" };
+  assert.ok((await drop({ ...target, url: frame,
+    mediaContext: { frame: true, topUrl: pageUrl, documentUrl: frame } })).ok);
+  const tweet = "https://x.com/user/status/12345";
+  assert.ok((await drop({ ...target, url: tweet + "/video/2" })).ok);
+  const ambiguous = await drop({ ...target, url: tweet,
+    mediaContext: { player: "video", topUrl: pageUrl, documentUrl: pageUrl } });
+  assert.equal(ambiguous.ok, false);
+  assert.match(ambiguous.error, /手动选择/);
+  const protectedClip = "https://video.twimg.com/ext_tw_video/9950/vid/normal.mp4";
+  observe(browser, protectedClip);
+  assert.ok((await drop({ ...target, url: tweet, mediaContext: {
+    player: "video", topUrl: pageUrl, documentUrl: pageUrl, mediaId: "9950", otherPlayers: true
+  } })).ok);
+  assert.deepEqual(downloads.map(item => item.url), [url, mediaUrl, protectedClip]);
 });

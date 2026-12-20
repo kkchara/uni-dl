@@ -236,20 +236,13 @@ export function parseDouyinRouterData(htmlText, awemeId) {
   const data = extractJsonAssignment(htmlText, /window\._ROUTER_DATA\s*=/);
   const loader = data?.loaderData;
   if (!loader || typeof loader !== "object") return null;
-  let videoRes = null;
+  const items = [];
   for (const val of Object.values(loader)) {
-    if (val && typeof val === "object" && val.videoInfoRes && typeof val.videoInfoRes === "object") {
-      videoRes = val.videoInfoRes;
-      break;
-    }
+    const list = val?.videoInfoRes?.item_list;
+    if (Array.isArray(list)) items.push(...list);
   }
-  const items = videoRes?.item_list || [];
-  if (!Array.isArray(items) || !items.length) return null;
-  if (awemeId) {
-    const exact = items.find((x) => x && String(x.aweme_id) === String(awemeId));
-    if (exact) return exact;
-  }
-  return items[0] || null;
+  if (awemeId) return items.find(x => x && String(x.aweme_id) === String(awemeId)) || null;
+  return items.length === 1 ? items[0] : null;
 }
 
 export async function extractDouyinStandalone(url, mode, helpers) {
@@ -373,15 +366,12 @@ export async function extractDouyinStandalone(url, mode, helpers) {
 export function parseXhsNoteFromState(state, noteId) {
   const detailMap = state?.note?.noteDetailMap;
   if (!detailMap || typeof detailMap !== "object") return null;
-  if (noteId && detailMap[noteId]?.note && typeof detailMap[noteId].note === "object") {
-    return detailMap[noteId].note;
-  }
-  for (const val of Object.values(detailMap)) {
-    if (val && typeof val === "object" && val.note && typeof val.note === "object" && Object.keys(val.note).length) {
-      return val.note;
-    }
-  }
-  return null;
+  const notes = Object.entries(detailMap).filter(([key, val]) => {
+    const note = val?.note;
+    return note && typeof note === "object" && Object.keys(note).length &&
+      (!noteId || (note.noteId || key) === noteId);
+  });
+  return notes.length === 1 ? notes[0][1].note : null;
 }
 
 export async function extractXhsStandalone(url, mode, liveState, helpers) {
@@ -482,11 +472,8 @@ export async function extractKuaishouStandalone(url, mode, liveState, helpers) {
   const checkApollo = (state) => {
     const client = state?.defaultClient;
     if (!client || typeof client !== "object") return null;
-    return (
-      client[`VisionVideoDetailPhoto:${photoId}`] ||
-      Object.entries(client).find(([k, v]) => k.startsWith("VisionVideoDetailPhoto:") && v && typeof v === "object")?.[1] ||
-      null
-    );
+    return Object.entries(client).find(([k, v]) => k.startsWith("VisionVideoDetailPhoto:") &&
+      v && typeof v === "object" && String(v.photoId || k.split(":")[1]) === photoId)?.[1] || null;
   };
 
   let photo = liveState ? checkApollo(liveState) : null;
@@ -536,7 +523,7 @@ export async function extractKuaishouStandalone(url, mode, liveState, helpers) {
   let mphoto = null;
   if (initState) {
     for (const val of Object.values(initState)) {
-      if (val && typeof val === "object" && val.photo?.photoId) {
+      if (String(val?.photo?.photoId) === photoId) {
         mphoto = val.photo;
         break;
       }
@@ -622,7 +609,7 @@ export async function resolveTweetVideo(url, index) {
   return { animated, url: direct || "" };
 }
 
-export async function extractTwitterStandalone(url, mode, sniffedStreams) {
+export async function extractTwitterStandalone(url, mode, sniffedStreams, context) {
   const m = url.match(/\/status\/(\d+)/);
   const tweetId = m ? m[1] : "";
   if (tweetId) {
@@ -671,22 +658,16 @@ export async function extractTwitterStandalone(url, mode, sniffedStreams) {
   }
 
   // Fallback: sniffed video.twimg.com streams from the active tab
-  const twStreams = (sniffedStreams || []).filter((s) => /video\.twimg\.com/i.test(s.url));
-  const mp4 = twStreams.find((s) => s.kind === "video" && /\.mp4/i.test(s.url));
-  if (mp4) {
+  const twStreams = (sniffedStreams || []).filter(s => /^https?:\/\/video\.twimg\.com\//i.test(s.url));
+  const stream = pickSniffedStream(twStreams, "video", context);
+  if (stream) {
     const asGif = mode === "image";
+    const hls = stream.kind === "hls";
     return {
       title: sanitizeFilename(`x_${tweetId || "video"}`, 64, "x_video"),
       platform: "twitter",
-      items: [{ url: mp4.url, ext: asGif ? "gif" : "mp4", kind: "video", extractAudio: mode === "audio", convertToGif: asGif }]
-    };
-  }
-  const hls = twStreams.find((s) => s.kind === "hls");
-  if (hls) {
-    return {
-      title: sanitizeFilename(`x_${tweetId || "video"}`, 64, "x_video"),
-      platform: "twitter",
-      items: [{ url: hls.url, ext: "ts", kind: "hls", extractAudio: mode === "audio" }]
+      items: [{ url: stream.url, ext: hls ? "ts" : asGif ? "gif" : "mp4", kind: stream.kind,
+                extractAudio: mode === "audio", convertToGif: asGif }]
     };
   }
   throw new Error("未能在独立模式下解析该推文媒体（受保护或需登录推文请先播放 1 秒，或开启本机 udl 后台）");
@@ -731,35 +712,56 @@ export async function extractBilibiliStandalone(url, mode, liveState, titleHint)
   throw new Error("独立模式暂未读取到 B 站直链流（请先打开视频详情页，或运行本机 udl 后台解锁 1080P/4K 自动混流）");
 }
 
-export function pickSniffedStream(sniffedStreams, mode) {
-  const list = Array.isArray(sniffedStreams) ? sniffedStreams : [];
-  if (!list.length) return null;
-
-  if (mode === "audio") {
-    const pureAudio = list.find((s) => s.kind === "audio");
-    if (pureAudio) return pureAudio;
-    const directVideo = list.find((s) => s.kind === "video");
-    if (directVideo) return { ...directVideo, extractAudio: true };
-    const hls = list.find((s) => s.kind === "hls");
-    return hls ? { ...hls, extractAudio: true } : null;
-  }
-
-  if (mode === "image") {
-    return list.find((s) => s.kind === "gif" || s.kind === "image") || null;
-  }
-
-  // Video mode: prefer direct mp4/webm over HLS playlists; prefer larger content-length
-  const videos = list.filter((s) => s.kind === "video");
-  if (videos.length) {
-    videos.sort((a, b) => (b.size || 0) - (a.size || 0) || (b.ts || 0) - (a.ts || 0));
-    return videos[0];
-  }
-  const hls = list.find((s) => s.kind === "hls");
-  if (hls) return hls;
-  return null;
+export function streamSelectionError(context) {
+  const hint = context?.playing ? "" : "请先播放目标媒体，或";
+  const error = new Error("无法确认对应媒体，" + hint + "展开工具条，在「本页已嗅探流」中手动选择");
+  error.name = "StreamSelectionError";
+  return error;
 }
 
-export async function extractGenericStandalone(url, mode, sniffedStreams, pageTitle) {
+function matchesMediaId(stream, id) {
+  try {
+    const url = new URL(stream.url);
+    return url.pathname.split(/[/.]/).includes(id) ||
+      ["id", "v", "video_id", "videoId", "media_id", "aweme_id"].some(k => url.searchParams.get(k) === id);
+  } catch { return false; }
+}
+
+// A tab is not a player. Scope before ranking: audio extraction from a video
+// must select exactly the same clip as a video drop, not the first music track.
+export function pickSniffedStream(sniffedStreams, mode, context = {}) {
+  const list = Array.isArray(sniffedStreams) ? sniffedStreams : [];
+  let pool = list.filter(s => {
+    if (context.topUrl && s.topUrl && context.topUrl !== s.topUrl) return false;
+    if (context.frame) {
+      if (!s.frameId || (context.frameId ? s.frameId !== context.frameId : s.documentUrl !== context.documentUrl)) return false;
+    } else if (s.frameId || (context.documentUrl && s.documentUrl && s.documentUrl !== context.documentUrl)) return false;
+    if (context.started && (s.started || s.ts) < context.started) return false;
+    if (mode === "image") return s.kind === "gif" || s.kind === "image";
+    if (/\.(?:m4s|ts|mpd)(?:[?#]|$)/i.test(s.url)) return false;
+    if (s.kind === "audio") return mode === "audio" && context.player !== "video";
+    return s.kind === "hls" || (s.kind === "video" && context.player !== "audio");
+  });
+  if (!pool.length) return null;
+
+  const exact = context.sourceHint && pool.find(s => s.url === context.sourceHint);
+  if (exact) pool = [exact];
+  else if (context.mediaId) {
+    pool = pool.filter(s => matchesMediaId(s, context.mediaId));
+    // Multiple qualities are comparable only within a proven media identity.
+    if (pool.length > 1 && pool.every(s => s.kind === "video")) {
+      pool.sort((a, b) => b.size - a.size || b.ts - a.ts);
+      pool.length = 1;
+    }
+  } else if (context.otherPlayers || context.sourceHint) {
+    throw streamSelectionError(context);
+  }
+  if (pool.length !== 1) throw streamSelectionError(context);
+  const source = pool[0];
+  return mode === "audio" && source.kind !== "audio" ? { ...source, extractAudio: true } : source;
+}
+
+export async function extractGenericStandalone(url, mode, sniffedStreams, pageTitle, context) {
   const title = sanitizeFilename(pageTitle || "media", 64, "media");
 
   // 1. Direct media URL check
@@ -795,7 +797,7 @@ export async function extractGenericStandalone(url, mode, sniffedStreams, pageTi
   }
 
   // 2. Check passive webRequest sniffed streams on current tab
-  const sniffed = pickSniffedStream(sniffedStreams, mode);
+  const sniffed = pickSniffedStream(sniffedStreams, mode, context);
   if (sniffed) {
     return {
       title,
@@ -858,11 +860,9 @@ export async function extractGenericStandalone(url, mode, sniffedStreams, pageTi
         }
         const mediaRe = /https?:\/\/[^"'\\\s<>]+\.(?:mp4|m3u8|webm|mp3|m4a)(?:\?[^"'\\\s<>]*)?/ig;
         const hits = [...new Set(html.match(mediaRe) || [])];
-        const pick =
-          mode === "audio"
-            ? hits.find((u) => /\.(?:mp3|m4a)(?:[?#]|$)/i.test(u))
-              || hits.find((u) => /\.mp4(?:[?#]|$)/i.test(u)) || hits.find((u) => /\.m3u8(?:[?#]|$)/i.test(u))
-            : hits.find((u) => /\.(?:mp4|webm)(?:[?#]|$)/i.test(u)) || hits.find((u) => /\.m3u8(?:[?#]|$)/i.test(u));
+        const candidates = hits.filter(u => mode === "audio" || !/\.(?:mp3|m4a)(?:[?#]|$)/i.test(u));
+        if (candidates.length > 1) throw streamSelectionError(context);
+        const pick = candidates[0];
         if (pick) {
           const isHls = /\.m3u8(?:[?#]|$)/i.test(pick);
           const isAud = /\.(?:mp3|m4a)(?:[?#]|$)/i.test(pick);
@@ -882,7 +882,8 @@ export async function extractGenericStandalone(url, mode, sniffedStreams, pageTi
         }
       }
     }
-  } catch {
+  } catch (error) {
+    if (error.name === "StreamSelectionError") throw error;
     // Ignore HTML probe errors
   }
 

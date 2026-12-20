@@ -177,9 +177,10 @@ def test_server_strict_token_when_extension_auto_auth_disabled(tmp_path: Path):
 
 def test_media_naming_api(tmp_path, monkeypatch):
     from types import SimpleNamespace
+    from media_samples import GIF
 
     def get(url, **kw):
-        return SimpleNamespace(status_code=200, headers={}, iter_content=lambda chunk_size: [b"GIF89a"],
+        return SimpleNamespace(status_code=200, headers={}, iter_content=lambda chunk_size: [GIF],
                                close=lambda: None)
 
     monkeypatch.setattr("uni_dl.engines.direct_engine.make_http_session", lambda **kw: SimpleNamespace(get=get))
@@ -454,3 +455,36 @@ def test_reveal_in_file_manager_quotes_windows_select_path(tmp_path: Path, monke
     resolved = target_file.resolve()
     assert out == str(resolved)
     assert calls == [f'explorer.exe /select,"{resolved}"']
+
+
+def test_gallery_watches_older_result_beyond_task_window(tmp_path: Path, monkeypatch):
+    def execute(req, **_):
+        return DownloadResult(ok=not req.url.endswith("/0.jpg"), url=req.url, engine="direct")
+
+    monkeypatch.setattr("uni_dl.router.execute", execute)
+    qm = QueueManager(max_workers=2)
+    cfg = Config(download_dir=str(tmp_path), host="127.0.0.1", port=0, token="test-gallery")
+    server = create_server(cfg, qm)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}/api"
+    auth = {"Authorization": "Bearer test-gallery"}
+    try:
+        status, _, batch = _req(
+            base + "/download", method="POST", headers=auth,
+            body={"urls": [f"https://cdn.test/{i}.jpg" for i in range(52)], "media_hint": "image"},
+        )
+        assert status == 202
+        first = batch["tasks"][0]["id"]
+        deadline = time.monotonic() + 3
+        while qm.active_count() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert all(t["id"] != first for t in qm.list_tasks())
+        status, _, response = _req(base + "/tasks", method="POST", headers=auth, body={"watch": [first, first]})
+        assert status == 200 and len(response["tasks"]) == 51
+        assert response["tasks"][-1]["id"] == first and response["tasks"][-1]["status"] == "failed"
+        assert _req(base + "/tasks", method="POST", body={"watch": [first]})[0] == 401
+        assert _req(base + "/tasks", method="POST", headers=auth, body={"watch": [{}]})[0] == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        qm.shutdown(wait=False)

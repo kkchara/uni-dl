@@ -203,6 +203,13 @@ def test_dock_hit_testing(tmp_path):
       checkPreview(id);
     }
     checkPreview("metadataUnknown");
+    fixture('<article><p id="high">Originals</p>' +
+      '<a href="full.jpg"><img id="linked" data-src="small.jpg"></a>' +
+      '<img id="lazy" data-src="preview.png" data-original="/raw.png">' +
+      '<picture><source media="(max-width:10px)" srcset="wrong.webp 4x">' +
+      '<source srcset="w_400,c_crop/p.webp 400w, w_1200,c_crop/p.webp 1200w">' +
+      '<img id="responsive" data-src="w_400,c_crop/p.webp"></picture></article>');
+    for (const id of ["linked", "lazy", "responsive", "high"]) check(id, "image");
     fixture('<article><p id="longList">Albums</p>' +
       Array.from({length:36}, (_,i) => '<img data-src="/' + i + '.jpg">').join("") + '</article>');
     checkPreview("longList");
@@ -228,6 +235,11 @@ def test_dock_hit_testing(tmp_path):
     check("frame", "video");
     source = "https://accounts.test/signup";
     check("frame", "audio");
+    fixture('<video data-src="another.mp4"></video><div class="player" data-video-id="clip-124">' +
+      '<video data-src="blob:https://media.test/live"></video><div id="blobCover" class="cover"></div></div>');
+    const blob = drop("blobCover", "audio");
+    seen.blobPlayer = [blob?.targetKind, blob?.mediaContext?.player, blob?.mediaContext?.mediaId,
+      blob?.mediaContext?.otherPlayers, blob?.mediaContext?.documentUrl, blob?.mediaContext?.started > 0];
     useSite("https://x.com/home");
     fixture('<article><a href="/test/status/1234">Time</a><p id="mixed">Post</p>' +
       '<img data-src="avatar.jpg"><div data-testid="tweetPhoto"><img data-src="photo.jpg"></div>' +
@@ -295,12 +307,14 @@ def test_dock_hit_testing(tmp_path):
       '<video id="normalBlob" data-src="blob:https://x.com/clip" data-poster="https://pbs.twimg.com/ext_tw_video_thumb/9950/abc.jpg"></video>' +
       '<video id="unknown" data-src="blob:https://x.com/unknown"></video></div></article>');
     loaded("normalTweet"); loaded("normalBlob");
+    check("normalTweet", "video"); check("normalTweet", "audio");
     frameDrop("normalTweet"); frameDrop("normalBlob"); checkPreview("unknown");
     seen.beforeRelease = probes.length;
     fixture('<article><a href="/test/status/9950">Time</a>' +
       '<a href="/test/status/9950/video/2" data-testid="videoPlayer">' +
       '<video id="ambiguous" data-src="blob:https://x.com/unknown"></video></a></article>');
     check("ambiguous", "image");
+    check("ambiguous", "video");
     seen.probes = probes;
     useSite("https://www.douyin.com/?modal_id=123456789012345678");
     fixture('<article data-e2e="feed-active-video" data-e2e-vid="123456789012345678">' +
@@ -431,7 +445,7 @@ def test_dock_hit_testing(tmp_path):
         "full-image": "保存 PNG · 3840×2160",
         "thumb-image": "优先原图 · 当前 3840×2160",
         "metadataUnknown-image": "保存 JPG",
-        "longList-image": "识别 36 张 · 最多 30 张",
+        "longList-image": "整组 · 36 张图",
         "caption-image": "整组 · 2 张图",
         "mixed-image": "整组 · 1 张图 + 1 个 GIF",
         "tainted-image": "生成 GIF · 86 帧",
@@ -445,6 +459,11 @@ def test_dock_hit_testing(tmp_path):
                    "menu-image", "frame-audio"):
         assert hits[target] is None, (target, hits[target])
     assert hits["overlay-audio"] == ["media-url", "https://media.test/clip.mp4"]
+    assert hits["blobPlayer"] == ["page", "video", "clip-124", True, "https://media.test/", True]
+    assert hits["normalTweet-video"] == hits["normalTweet-audio"] == [
+        "media-url", "https://video.twimg.com/ext_tw_video/9950/vid/normal.mp4",
+    ]
+    assert hits["ambiguous-video"] == ["permalink", "https://x.com/test/status/9950/video/2"]
     assert hits["media-image"] is hits["clip-image"] is hits["locked-image"] is None
     assert hits["draws"] == [[name, 720, 406] for name in ["loop", "loop", "behind", "normalTweet", "normalBlob"]]
     assert hits["frameFallback"] == ["video-frame", "https://media.test/clip.mp4", 2.625]
@@ -459,6 +478,10 @@ def test_dock_hit_testing(tmp_path):
     assert hits["photo-image"] == ["direct-image", "https://media.test/photo.jpg"]
     assert hits["post-audio"] == ["permalink", "https://youtu.be/abc"]
     assert hits["caption-image"] == ["gallery-urls", ["https://media.test/one.jpg", "https://media.test/two.jpg"]]
+    originals = ["https://media.test/" + url for url in ["full.jpg", "raw.png", "w_1200,c_crop/p.webp"]]
+    for key, url in zip(["linked", "lazy", "responsive"], originals):
+        assert hits[key + "-image"] == ["direct-image", url]
+    assert hits["high-image"] == ["gallery-urls", originals]
     assert hits["first-image"] == ["direct-image", "https://media.test/one.jpg"]
     assert hits["art-image"] == ["direct-image", "https://media.test/art.png"]
     assert hits["film-audio"] == ["media-url", "https://media.test/film.mp4"]

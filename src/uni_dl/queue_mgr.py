@@ -346,14 +346,19 @@ class QueueManager:
         with self._lock:
             return self._tasks.get(tid)
 
-    def list_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_tasks(self, limit: int = 50, *, watch: set[str] | None = None) -> list[dict[str, Any]]:
         with self._lock:
             # Active jobs remain visible even in a batch larger than the history window.
             active = [tid for tid in reversed(self._order) if self._tasks[tid].status in ("running", "pausing")]
             active.extend(self._pending)
             active.extend(tid for tid in reversed(self._order) if self._tasks[tid].status == "paused")
             recent = [tid for tid in reversed(self._order) if self._tasks[tid].status not in _ACTIVE]
-            ids = active + recent[:max(0, limit - len(active))]
+            # A gallery may finish out of order while younger items fill the
+            # entire queue. Allow its owner to collect each final result once.
+            end = max(0, limit - len(active))
+            ids = active + recent[:end]
+            if watch:
+                ids.extend(tid for tid in recent[end:] if tid in watch)
             return [self._tasks[tid].to_dict() for tid in ids]
 
     def active_count(self) -> int:

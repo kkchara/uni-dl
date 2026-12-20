@@ -11,6 +11,7 @@ let currentThemePref = "auto";
 let updatePageHint = null;
 let taskNoticeTimer;
 const cancelArmUntil = new Map();
+let expandedGallery = "";
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 function showDirFeedback(text, kind = "ok") {
@@ -333,8 +334,9 @@ function renderTasks(tasks) {
   const box = $("task-list");
   const bulk = $("task-bulk");
   bulk.replaceChildren();
-  if (tasks.filter(t => t.can_pause).length > 1) bulk.append(taskAction("pause-all", "全部暂停"));
-  if (tasks.filter(t => t.can_resume).length > 1) bulk.append(taskAction("resume-all", "全部继续"));
+  const items = tasks.flatMap(t => t.children || [t]);
+  if (items.filter(t => t.can_pause).length > 1) bulk.append(taskAction("pause-all", "全部暂停"));
+  if (items.filter(t => t.can_resume).length > 1) bulk.append(taskAction("resume-all", "全部继续"));
   if (!tasks.length) {
     box.innerHTML = '<div class="empty-state">暂无下载任务 · 在任意网页按 Alt+Shift+D 呼出拖放工具条</div>';
     return;
@@ -345,14 +347,22 @@ function renderTasks(tasks) {
   }
   const statusMap = { queued: "排队中", running: "下载中", pausing: "暂停中", paused: "已暂停", done: "已完成", failed: "失败", canceled: "已取消" };
   box.innerHTML = "";
-  for (const t of tasks) {
-    const isActive = ["queued", "running", "pausing", "paused"].includes(t.status);
-    const isDone = t.status === "done";
+  for (const t of tasks.flatMap(t => t.children && expandedGallery === t.id ? [t, ...t.children] : [t])) {
+    const group = t.source === "gallery";
+    const isActive = !group && ["queued", "running", "pausing", "paused"].includes(t.status);
+    const isDone = !group && t.status === "done";
     const isArmed = isActive && (cancelArmUntil.get(t.id) || 0) > Date.now();
 
     const card = document.createElement("div");
     card.className = `task-card${isDone || isActive ? " clickable" : ""}${isDone ? " done" : ""}${isArmed ? " armed" : ""}`;
-    if (isDone) {
+    if (group && t.children?.length) {
+      card.classList.add("clickable");
+      card.title = expandedGallery === t.id ? "收起明细" : "展开明细";
+      card.onclick = () => {
+        expandedGallery = expandedGallery === t.id ? "" : t.id;
+        renderTasks(latestTasks);
+      };
+    } else if (isDone) {
       card.title = "点击打开文件管理器查看文件";
     } else if (isActive) {
       card.title = isArmed ? "再次点击立即取消任务" : "点击两次取消任务";
@@ -365,19 +375,20 @@ function renderTasks(tasks) {
     title.className = "task-title";
     const file = t.media_hint === "file" || t.mode === "file";
     title.textContent = t.title || (file ? shortStreamLabel(t.url || "", "文件") : t.url) || (file ? "文件" : "媒体文件");
+    if (group && t.children?.length) title.textContent = (expandedGallery === t.id ? "▾ " : "▸ ") + t.title;
     title.title = t.url || "";
 
     const badge = document.createElement("span");
     badge.className = `task-badge ${isArmed ? "armed" : t.status || "running"}`;
     const pct = isActive && t.status !== "queued" && typeof t.progress === "number" ? ` ${Math.round(t.progress)}%` : "";
-    badge.textContent = isArmed ? "再点取消" : (statusMap[t.status] || t.status) + pct;
+    badge.textContent = isArmed ? "再点取消" : t.partial && t.status === "failed" ? "部分失败" : (statusMap[t.status] || t.status) + pct;
 
     top.appendChild(title);
     top.appendChild(badge);
     if (t.can_promote && t.status === "queued" && t.source === "boost") top.append(taskAction("promote", "置顶", t));
     if (t.can_pause) top.append(taskAction("pause", "暂停", t));
     if (t.can_resume) top.append(taskAction("resume", "继续", t));
-    if (t.can_retry && !t.refresh_pending) top.append(taskAction("retry", "重试", t));
+    if (t.can_retry && !t.refresh_pending) top.append(taskAction("retry", group ? "重试失败项" : "重试", t));
     if (t.can_refresh || t.refresh_pending) top.append(taskAction("refresh", t.refresh_pending ? "取消换链" : "换链接", t));
 
     const handleTwoClickCancel = async () => {
@@ -430,7 +441,9 @@ function renderTasks(tasks) {
 
     const msg = document.createElement("span");
     msg.className = `task-msg ${t.status === "failed" && !t.refresh_pending ? "err" : ""}`;
-    if (t.refresh_pending) {
+    if (group) {
+      msg.textContent = t.message;
+    } else if (t.refresh_pending) {
       msg.textContent = file ? "请在 30 秒内再次点击同一文件的链接" : "请在 30 秒内回到原页面，重新拖到同一媒体";
     } else if (t.status === "failed") {
       msg.textContent = t.error || "下载失败";
@@ -443,7 +456,7 @@ function renderTasks(tasks) {
     }
     msg.title = msg.textContent;
 
-    sub.appendChild(eng);
+    if (!group) sub.appendChild(eng);
     sub.appendChild(msg);
     card.appendChild(top);
     card.appendChild(sub);

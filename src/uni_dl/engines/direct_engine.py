@@ -21,8 +21,9 @@ from .base import (
     parse_content_disposition_filename,
     publish_file,
     sanitize_filename,
-    sniff_magic_ext,
+    verify_media,
 )
+from .integrity import text_response
 from .transfer import discard_transfer, receive, transfer_progress
 
 FILE_EXTS = frozenset({
@@ -43,6 +44,7 @@ _MIME_TO_EXT = {
     "image/webp": "webp",
     "image/avif": "avif",
     "image/heic": "heic",
+    "image/svg+xml": "svg",
     "video/mp4": "mp4",
     "video/webm": "webm",
     "video/quicktime": "mov",
@@ -102,6 +104,7 @@ def download_file_url(
     timeout: int = 30,
     transfer_id: str = "",
     checkpoint_dir: Path | None = None,
+    expect_media: bool = False,
 ) -> Path:
     """Download a single HTTP media URL (with optional fallback alt_urls) into dest_dir."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -139,7 +142,13 @@ def download_file_url(
                     ext = original.suffix[1:].lower()
                 else:
                     stem, ext = _guess_name_and_ext(final_url, info, filename=filename)
-                    ext = sniff_magic_ext(head) or ext or "bin"
+                    if original.suffix.lower() in DIRECT_MEDIA_EXTS and f".{ext}" not in DIRECT_MEDIA_EXTS:
+                        ext = original.suffix[1:].lower()
+                    ext = verify_media(part, ext, head)
+                    if expect_media and text_response(head):
+                        if not re.search(rb"<svg(?:\s|>)", head, re.I):
+                            raise ValueError("服务器返回纯文本，未获取到媒体文件")
+                        ext = "svg"
                 if cancel and cancel.is_set():
                     raise InterruptedError("Download cancelled")
                 return publish_file(part, dest_dir / f"{stem}.{ext}")
@@ -173,8 +182,9 @@ def run(
                 cancel=cancel,
                 transfer_id=req.transfer_id if not req.as_gif and not req.audio_only else "",
                 checkpoint_dir=Path(req.output_dir),
+                expect_media=req.media_hint in {"image", "video", "audio", "ugoira"},
             )
-            files = finish_download([str(path)], req, out_dir, cancel)
+            files = finish_download([str(path)], req, out_dir, cancel, verified=True)
         return DownloadResult(
             ok=True,
             url=req.url,
