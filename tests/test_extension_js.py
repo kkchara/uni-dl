@@ -356,4 +356,5 @@ def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Pa
         assert f_manifest["background"] == {"page": "background_firefox.html"}
         gecko = f_manifest["browser_specific_settings"]["gecko"]
         assert gecko["id"] == "uni-dl@kkchara.github.io"
-        assert gecko["strict_min_version"] == "128.0"
+        assert gecko["strict_min_version"] == "140.0"
+        assert gecko["data_collection_permissions"] == {"required": ["none"]}

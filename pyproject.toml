@@ -4,12 +4,26 @@ build-backend = "hatchling.build"
 
 [project]
 name = "uni-dl"
-version = "0.5.11"
-description = "Universal headless CLI media downloader & router (yt-dlp + gallery-dl + CN social + sniffer + Chrome/Edge extension)"
+version = "0.5.12"
+description = "Drag-to-download browser extension (Chrome/Edge/Firefox) + 5-layer headless CLI media downloader & router (yt-dlp + gallery-dl + FFmpeg)"
 readme = "README.md"
 license = { file = "LICENSE" }
+authors = [{ name = "kkchara" }]
 requires-python = ">=3.11"
-keywords = ["downloader", "cli", "yt-dlp", "gallery-dl", "video", "gif", "audio", "browser-extension"]
+keywords = [
+    "downloader",
+    "cli",
+    "yt-dlp",
+    "gallery-dl",
+    "video-downloader",
+    "audio-downloader",
+    "gif",
+    "pixiv-ugoira",
+    "browser-extension",
+    "chrome-extension",
+    "firefox-extension",
+    "edge-extension",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -42,9 +56,18 @@ udl = "uni_dl.cli:main"
 udl-daemon = "uni_dl.daemon:main"
 
 [project.urls]
-Homepage = "https://github.com/kkchara/uni-dl"
+Homepage = "https://kkchara.github.io/uni-dl/"
 Repository = "https://github.com/kkchara/uni-dl"
 Issues = "https://github.com/kkchara/uni-dl/issues"
+Changelog = "https://github.com/kkchara/uni-dl/releases"
+Privacy = "https://github.com/kkchara/uni-dl/blob/main/PRIVACY.md"
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/docs",
+    "/site",
+    "/dist",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/uni_dl"]

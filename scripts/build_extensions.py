@@ -17,7 +17,7 @@ CHROME_EXCLUDE = {"background_firefox.html"}
 FIREFOX_EXCLUDE = {"offscreen.html", "offscreen.js"}
 
 FIREFOX_GECKO_ID = "uni-dl@kkchara.github.io"
-FIREFOX_MIN_VERSION = "128.0"
+FIREFOX_MIN_VERSION = "140.0"
 
 
 def build_firefox_manifest(chrome_manifest: dict[str, Any]) -> dict[str, Any]:
@@ -29,6 +29,9 @@ def build_firefox_manifest(chrome_manifest: dict[str, Any]) -> dict[str, Any]:
         "gecko": {
             "id": FIREFOX_GECKO_ID,
             "strict_min_version": FIREFOX_MIN_VERSION,
+            "data_collection_permissions": {
+                "required": ["none"],
+            },
         }
     }
     return ff

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "uni-dl 拖放下载器",
-  "version": "0.5.11",
+  "version": "0.5.12",
   "description": "拖动或框选下载网页视频、音频与图片，支持视频截帧和完整动图（内置独立引擎 + 本机 udl 自动加速）",
   "permissions": [
     "activeTab",

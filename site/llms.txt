@@ -1,0 +1,36 @@
+# uni-dl (`udl`)
+
+> Zero-config drag-to-download browser extension (Chrome, Edge, Firefox) + optional 5-layer headless CLI media downloader & local boost daemon (`yt-dlp` + `gallery-dl` + `FFmpeg` + CN social parsers).
+
+## Summary
+
+`uni-dl` lets users save web videos, audio tracks, single images, full galleries, video frame PNGs, X/Twitter GIFs, and Pixiv Ugoira timed GIFs by dragging one of three intent buttons (`Video`, `Audio`, `Image`) directly onto page elements, or clicking a button to marquee-select multiple items.
+
+The extension works standalone (< 100 KB, zero WASM, zero dependencies) and automatically upgrades to Local Boost mode when the local `udl-daemon` is running on `127.0.0.1:17890` (unlocking 1,300+ `yt-dlp`/`gallery-dl` sites, native FFmpeg MP3/GIF transcoding, and multi-connection resumable downloads).
+
+## Core Links
+
+- [Interactive Live Playground](https://kkchara.github.io/uni-dl/): Try drag-to-download, marquee selection, frame capture, and audio extraction in the browser without installing.
+- [GitHub Repository & English Documentation](https://github.com/kkchara/uni-dl): Source code, architecture, comparison table, and CLI docs.
+- [Chinese Documentation (简体中文)](https://github.com/kkchara/uni-dl/blob/main/README.zh-CN.md): Full Chinese guide and command reference.
+- [Latest Releases (Chrome / Edge / Firefox Extension Zips)](https://github.com/kkchara/uni-dl/releases/latest): Prebuilt MV3 packages for Chromium and Firefox.
+- [Privacy Policy](https://github.com/kkchara/uni-dl/blob/main/PRIVACY.md): Zero-telemetry, loopback-only cookie handling, permission explanations.
+
+## Key Capabilities
+
+- **Reverse Drag-to-Element UX**: Drag `Video`, `Audio`, or `Image` from an isolated Shadow-DOM dock (`Alt+Shift+D`) onto any player, photo, GIF, or post card; release only when highlighted.
+- **Marquee Multi-Select**: Click any button to draw a box over multiple media items with grouped progress and one-click failed-item retry.
+- **Smart Image / Animation Handling**:
+  - Normal `<video>` + `Image` button → captures exact current frame as PNG.
+  - X/Twitter single GIF (even inside multi-media tweets) → saves only that clip as real `.gif`.
+  - Pixiv Ugoira (2–2,000 frames) → reconstructs timed `.gif` in browser (pure-JS ZIP + GIF89a) or locally (FFmpeg), without requiring `gallery-dl` OAuth.
+  - Supports CSS background images, `<canvas>` PNGs, and inline `<svg>` files.
+- **Audio Extraction**: Pure-JS lossless MP4/HLS → `.aac` and Bilibili DASH audio in standalone mode; FFmpeg MP3 in local boost mode.
+- **5-Layer CLI Router (`udl`)**: `direct` (segmented multi-connection resume) → `cn` (Douyin, Xiaohongshu, Kuaishou) → `gallery` (`gallery-dl` + Pixiv Ugoira) → `ytdlp` (1,300+ sites) → `sniff` (static HTML / same-origin iframe).
+
+## Honest Scope & Limitations
+
+- Does NOT bypass DRM (Widevine, FairPlay, PlayReady) or encrypted HLS streams in standalone mode.
+- Does NOT support BitTorrent, Magnet links, or live stream recording.
+- Standalone in-browser media processing enforces a 260 MiB RAM budget; larger files or complex muxing require the optional local `udl` daemon.
+- MIT License, zero telemetry, loopback-only automatic extension auth.
