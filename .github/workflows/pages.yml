@@ -5,6 +5,8 @@ on:
     paths:
       - 'site/**'
       - 'scripts/build_site.py'
+      - 'src/uni_dl/setup/install.js'
+      - 'src/uni_dl/setup/mark.webp'
       - 'extension/dock.js'
       - 'extension/mp4_audio.js'
       - 'extension/manifest.json'
@@ -28,6 +30,7 @@ jobs:
       - run: python3 scripts/build_site.py --out _site
       - run: |
           node --check _site/site.js
+          node --check _site/install.js
           for f in dock demo mp4_audio zip; do node --input-type=module --check < "_site/$f.js"; done
       - uses: actions/upload-pages-artifact@v3
         with:

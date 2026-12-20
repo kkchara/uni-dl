@@ -133,6 +133,12 @@ def find_bundled_extension_dir() -> Path | None:
     return None
 
 
+def extension_dir_hint(custom: str = "") -> Path:
+    if custom.strip() and (Path(custom).expanduser() / "manifest.json").is_file():
+        return Path(custom).expanduser().resolve()
+    return find_bundled_extension_dir() or Path.cwd() / "extension"
+
+
 def read_extension_version(ext_dir: Path | str | None) -> str:
     if not ext_dir:
         return ""
@@ -532,6 +538,10 @@ def upgrade_self(*, release_tag: str = "", python_exe: str = "") -> tuple[Update
 
     # Apply the exact release observed by the poller. Preserve the manual update command.
     source = REPO_GIT_URL + (f"@{release_tag}" if release_tag else "")
+    # The Windows installer bundles a wheel. Its users may never install Git.
+    if not shutil.which("git"):
+        ref = f"tags/{release_tag}" if release_tag else "heads/main"
+        source = f"https://github.com/{REPO_SLUG}/archive/refs/{ref}.zip"
     uv = _find_uv()
     uv_tool = (Path(python_exe).parent.parent / "uv-receipt.toml").is_file()
     if uv_tool and not uv:

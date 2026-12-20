@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import hmac
 import ipaddress
 import json
@@ -247,6 +248,9 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path.rstrip("/")
+        if path == "/setup" or path.startswith("/setup/"):
+            self._serve_setup(path)
+            return
         if path == "/api/health":
             self._send_json(
                 HTTPStatus.OK,
@@ -326,6 +330,49 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {path}"})
 
+    def _serve_setup(self, path: str) -> None:
+        """Serve only bundled guide assets, directly on the loopback origin."""
+        port = self.server.server_address[1]
+        host = self.headers.get("Host", "")
+        if (host not in {f"127.0.0.1:{port}", f"localhost:{port}"}
+                or not ipaddress.ip_address(self.server.server_address[0]).is_loopback
+                or not ipaddress.ip_address(self.client_address[0]).is_loopback
+                or self.headers.get("Origin", f"http://{host}") != f"http://{host}"):
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return
+        assets = {
+            "/setup": ("index.html", "text/html"),
+            "/setup/install.js": ("install.js", "text/javascript"),
+            "/setup/guide.js": ("guide.js", "text/javascript"),
+            "/setup/guide.css": ("guide.css", "text/css"),
+            "/setup/mark.webp": ("mark.webp", "image/webp"),
+        }
+        if path not in assets:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        name, mime = assets[path]
+        body = (Path(__file__).parent / "setup" / name).read_bytes()
+        if path == "/setup":
+            from . import updater
+
+            folder = updater.extension_dir_hint(self.server.config.extension_dir)
+            if updater.is_firefox_extension_dir(folder):
+                folder = updater.find_bundled_extension_dir() or folder
+            directory = str(folder) if (folder / "manifest.json").is_file() else ""
+            body = (body.decode().replace("{{version}}", __version__)
+                    .replace("{{directory}}", html.escape(directory)).encode())
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime if mime.startswith("image/") else mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; "
+                         "base-uri 'none'; object-src 'none'; form-action 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path.rstrip("/")
         # Extension GETs may omit Origin. Read-only POST uses the exact same
@@ -333,6 +380,10 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         if re.fullmatch(r"/api/tasks(?:/[a-f0-9]{12})?", path):
             return self.do_GET()
         if not self._check_auth():
+            return
+
+        if path == "/api/setup-check":
+            self._send_json(HTTPStatus.OK, {"ok": True, "app": APP_NAME})
             return
 
         control = re.fullmatch(r"/api/tasks/([a-f0-9]{12})/(pause|resume|retry|refresh|promote)", path)

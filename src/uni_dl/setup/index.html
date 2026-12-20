@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>uni-dl · 连接浏览器</title>
+  <link rel="icon" href="/setup/mark.webp">
+  <link rel="stylesheet" href="/setup/guide.css">
+  <script defer src="/setup/install.js"></script>
+  <script defer src="/setup/guide.js"></script>
+</head>
+<body id="unidl-setup" data-version="{{version}}">
+  <header>
+    <div class="brand"><img src="/setup/mark.webp" width="44" height="44" alt="">uni-dl</div>
+    <span>本机安装向导　/　v{{version}}</span>
+  </header>
+  <main>
+    <section class="hero">
+      <div class="status">
+        <span id="daemon">正在检查服务</span><i></i><span id="connection">等待浏览器扩展</span>
+      </div>
+      <h1 id="headline">最后一步，<em>连接浏览器</em></h1>
+      <p id="feedback" role="status">在新标签页完成以下操作，这里会自动确认连接。</p>
+    </section>
+    <section id="instructions">
+      <div class="tabs" aria-label="浏览器">
+        <button data-browser="chrome">Chrome</button><button data-browser="edge">Edge</button><button data-browser="firefox">Firefox</button>
+      </div>
+      <ol>
+        <li>
+          <h2>复制地址，粘贴到新标签页的地址栏</h2>
+          <div class="field"><code id="manager"></code><button id="copy-manager">复制地址</button></div>
+        </li>
+        <li>
+          <h2 id="method"></h2>
+          <div id="mock" aria-hidden="true"><span id="load"></span><span id="switch"></span></div>
+          <a id="firefox" class="primary" hidden>下载 Firefox 扩展包 ↓</a>
+        </li>
+        <li>
+          <h2 id="choose">在文件夹选择窗口粘贴以下路径</h2>
+          <div class="field" id="path"><code id="directory">{{directory}}</code><button id="copy-path">复制路径</button></div>
+          <p id="tip">扩展已随本机服务安装，无需另行解压。已有旧版时，点扩展卡片上的「重新加载」。</p>
+        </li>
+      </ol>
+    </section>
+    <section id="success" hidden>
+      <img src="/setup/mark.webp" width="88" height="88" alt="">
+      <div><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd></div>
+      <h2>打开一个网页，试试拖动下载</h2>
+      <p>已打开的网页先刷新一次。点扩展图标或按快捷键，<br>把「视频」「音频」「图片」拖到想保存的内容上。</p>
+      <a class="primary" href="https://kkchara.github.io/uni-dl/#demo">去官网练习 →</a>
+    </section>
+    <footer><span id="helper">已经加载了扩展？请检查站点访问权限，再重新检测。</span><button id="retry">重新检测</button></footer>
+  </main>
+</body>
+</html>

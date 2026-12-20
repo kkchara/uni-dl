@@ -396,6 +396,37 @@ function onBrowserStart() {
   clearStalePopup();
   return runUpdateCheck().then(renderUpdateBadge).catch(() => {});
 }
+// Loading an unpacked extension does not inject content scripts into existing
+// tabs. Also check the guide that was open before installation in this profile.
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.tabs.query({ url: ["http://127.0.0.1/setup/*", "http://localhost/setup/*"] })
+    .then(tabs => Promise.all(tabs.map(reportSetup))).catch(() => {});
+});
+async function reportSetup(tab) {
+  if (!tab?.id || !/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/setup\/?$/.test(tab.url)) return;
+  const settings = await getSettings();
+  let status = "endpoint";
+  const target = new URL(tab.url);
+  if (settings.modePref === "standalone") status = "standalone";
+  else if (endpointPolicy(settings.endpoint, settings.token).loopback &&
+           new URL(settings.endpoint).port === target.port) {
+    try {
+      const response = await fetchDaemon(settings, "/api/setup-check", {
+        method: "POST", signal: AbortSignal.timeout(3000)
+      });
+      const data = await response.json();
+      status = response.ok && data.ok && data.app === "uni-dl" ? "connected" : "auth";
+    } catch { status = "offline"; }
+  }
+  await chrome.scripting.executeScript({
+    target: { tabId: tab.id }, args: [tab.url, status, EXT_VERSION],
+    func: (expected, state, version) => {
+      if (location.href !== expected || !document.querySelector("#unidl-setup")) return;
+      document.documentElement.dataset.extension = version;
+      document.documentElement.dataset.connection = state;
+    }
+  });
+}
 chrome.runtime.onInstalled.addListener(onBrowserStart);
 chrome.runtime.onStartup.addListener(onBrowserStart);
 chrome.action.onClicked.addListener((tab) => {
@@ -1004,6 +1035,7 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status === "complete" && tab?.url?.includes("/setup")) reportSetup(tab).catch(() => {});
   if (changeInfo.url || changeInfo.status === "loading") {
     clearTabStreams(tabId);
     runtimeReady.then(() => galleries.endSelections(tabId));

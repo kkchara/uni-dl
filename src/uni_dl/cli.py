@@ -48,6 +48,7 @@ def _make_download_parser(prog: str = "udl") -> argparse.ArgumentParser:
             "  udl serve                                                 前台启动本地服务（加 --bg 无窗口后台常驻）\n"
             "  udl autostart enable / disable / status                   配置开机静默自启动并查看服务内存占用\n"
             "  udl ext --open                                            定位并打开配套 Chrome/Edge 插件目录\n"
+            "  udl ext --guide                                           打开本机安装指引，检查扩展连接\n"
             "  udl doctor                                                检查依赖与环境健康度\n"
             "  udl update [--check|--deps|--self|--system]               一键检查或升级 uni-dl 与依赖开源引擎\n"
             "  udl token                                                 查看插件连接所需的 API 地址与 Token\n"
@@ -313,30 +314,30 @@ def _cmd_probe(argv: list[str]) -> int:
 
 
 def _extension_dir_hint(cfg: Config | None = None) -> Path:
-    if cfg is not None and cfg.extension_dir.strip():
-        custom = Path(cfg.extension_dir).expanduser()
-        if (custom / "manifest.json").is_file():
-            return custom
-    here = Path(__file__).resolve()
-    # 1. Editable repo checkout (<repo>/src/uni_dl -> <repo>/extension)
-    if len(here.parents) >= 3:
-        repo_ext = here.parents[2] / "extension"
-        if (repo_ext / "manifest.json").is_file():
-            return repo_ext
-    # 2. Bundled inside wheel (uni_dl/_extension)
-    bundled = here.parent / "_extension"
-    if (bundled / "manifest.json").is_file():
-        return bundled
-    return Path.cwd() / "extension"
+    return updater.extension_dir_hint(cfg.extension_dir if cfg else "")
 
 
 def _cmd_ext(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="udl ext", description="查看或打开配套 Chrome/Edge 浏览器插件目录")
     p.add_argument("--open", action="store_true", help="在文件管理器中直接打开扩展目录")
     p.add_argument("--path", action="store_true", help="仅输出扩展目录路径")
+    p.add_argument("--guide", action="store_true", help="在浏览器中打开本机安装指引")
+    p.add_argument("--guide-url", action="store_true", help="仅输出本机安装指引网址")
     args = p.parse_args(argv)
 
-    ext_dir = _extension_dir_hint(load_config())
+    cfg = load_config()
+    if args.guide or args.guide_url:
+        if cfg.host not in {"127.0.0.1", "localhost"} or not autostart.daemon_status(cfg)["running"]:
+            console.print("[red]请先用 udl serve --bg 在本机回环地址启动服务。[/red]")
+            return 1
+        url = f"http://127.0.0.1:{cfg.port}/setup/"
+        print(url)
+        if args.guide:
+            import webbrowser
+
+            webbrowser.open(url)
+        return 0
+    ext_dir = _extension_dir_hint(cfg)
     if args.path:
         print(ext_dir)
         return 0

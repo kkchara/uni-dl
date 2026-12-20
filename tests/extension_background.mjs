@@ -45,7 +45,8 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
     runtime: {
       getManifest: () => ({ version: "0.5.1", ...browser.manifest }),
       getURL: (path) => "chrome-extension://mock/" + path.replace(/^\//, ""),
-      onInstalled: ignored, onStartup: { addListener(fn) { startup = fn; } },
+      onInstalled: { addListener(fn) { (browser.installed ||= []).push(fn); } },
+      onStartup: { addListener(fn) { startup = fn; } },
       onMessage: { addListener(fn) { receive = fn; } },
       sendMessage: async (msg) => {
         messages.push(msg);
@@ -113,6 +114,42 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
   return { state, api, messages, downloads, requests, rules, send, drop, sniff, changed, browsers,
     alarms, badges, opened, onAlarm, startup, clickAction };
 }
+
+test("an existing local guide needs successful extension authentication in the same profile", async t => {
+  const tab = { id: 47, url: "http://127.0.0.1:17890/setup/" };
+  let authorized = false;
+  const browser = { local: path => Response.json({ ok: authorized, app: "uni-dl" }, {
+    status: authorized ? 200 : 401
+  }) };
+  const { api, requests, state } = await setup(t, { modePref:"auto", token:"private-setup-token" }, [], browser);
+  const signals = [];
+  api.scripting = { executeScript: async ({target, args}) => {
+    assert.equal(target.tabId, 47);
+    signals.push(args);
+  }};
+  api.tabs.query = async () => [tab, { id:48, url:"https://example.org/setup/" }];
+  await Promise.all(browser.installed.map(fn => fn()));
+  await flush();
+  assert.deepEqual(signals, [[tab.url, "auth", "0.5.1"]]);
+  const request = requests.find(r => r.url.endsWith("/api/setup-check"));
+  assert.equal(request.method, "POST");
+  assert.equal(request.headers.Authorization, "Bearer private-setup-token");
+  authorized = true;
+  const ready = async () => { browser.updated(tab.id, {status:"complete"}, tab); await flush(); };
+  await ready();
+  assert.deepEqual(signals.at(-1), [tab.url, "connected", "0.5.1"]);
+  state.modePref = "standalone";
+  await ready();
+  assert.equal(signals.at(-1)[1], "standalone");
+  state.modePref = "auto";
+  state.endpoint = "https://example.org:17890";
+  await ready();
+  assert.equal(signals.at(-1)[1], "endpoint");
+  tab.url = "http://localhost.attacker.test:17890/setup/";
+  await ready();
+  assert.equal(signals.length, 4);
+  assert.equal(requests.filter(r => r.url.endsWith("/api/setup-check")).length, 2);
+});
 
 test("a large standalone gallery keeps four transfers active, isolates errors and retries only its failed positions", async t => {
   const { api, browsers, changed, downloads, drop, send, state } = await setup(t);

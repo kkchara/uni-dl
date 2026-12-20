@@ -130,7 +130,8 @@ def test_only_stable_new_releases_trigger_install(service, monkeypatch):
         assert not service.updating
 
 
-def test_uv_upgrade_takes_the_checked_release_and_uses_the_target_environment(service, monkeypatch, tmp_path):
+@pytest.mark.parametrize("git", [True, False])
+def test_uv_upgrade_takes_the_checked_release_and_uses_the_target_environment(service, monkeypatch, tmp_path, git):
     python = str(tmp_path / "Scripts" / "python.exe")
     (tmp_path / "uv-receipt.toml").touch()
     commands = []
@@ -142,11 +143,13 @@ def test_uv_upgrade_takes_the_checked_release_and_uses_the_target_environment(se
     monkeypatch.setattr(updater, "_run_capture", run)
     monkeypatch.setattr(updater, "find_editable_repo_root", lambda: None)
     monkeypatch.setattr(updater, "_find_uv", lambda: "uv")
+    monkeypatch.setattr(updater.shutil, "which", lambda tool: "git" if git and tool == "git" else None)
     monkeypatch.setattr(updater, "_read_version_via_subprocess", lambda exe, name: "1.1.0" if exe == python else "")
     plan = updater.check_startup_updates(include_deps=False)
     result = updater.apply_checked_update(plan, "", python_exe=python)
     assert result["restart_needed"]
-    assert commands == [["uv", "tool", "install", "--force", "--upgrade", updater.REPO_GIT_URL + "@v1.1.0"]]
+    source = updater.REPO_GIT_URL + "@v1.1.0" if git else "https://github.com/kkchara/uni-dl/archive/refs/tags/v1.1.0.zip"
+    assert commands == [["uv", "tool", "install", "--force", "--upgrade", source]]
 
 
 def test_disable_while_waiting_cancels_install(service, monkeypatch):

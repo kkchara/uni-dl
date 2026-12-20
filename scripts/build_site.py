@@ -13,6 +13,9 @@ def build(out: Path) -> None:
     if any(out.iterdir()):
         raise ValueError("Choose an empty output directory")
     shutil.copytree(ROOT / "site", out, dirs_exist_ok=True)
+    shared = ROOT / "src/uni_dl/setup"
+    shutil.copyfile(shared / "install.js", out / "install.js")
+    shutil.copyfile(shared / "mark.webp", out / "assets/mark.webp")
     # Scope the shim to the demo. Do not install it on the window or change the
     # extension's real Shadow DOM. Only the sample page can style this open copy.
     dock = (EXT / "dock.js").read_text(encoding="utf8")

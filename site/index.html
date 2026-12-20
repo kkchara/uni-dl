@@ -8,6 +8,7 @@
   <title>uni-dl · 想存什么，就拖什么</title>
   <link rel="icon" href="assets/mark.webp">
   <link rel="stylesheet" href="site.css">
+  <script defer src="install.js"></script>
   <script defer src="site.js"></script>
 </head>
 <body>
@@ -23,7 +24,7 @@
     <nav aria-label="导航"><a href="#demo">在线体验</a><a href="#install">安装指南</a><a href="#faq">常见问题</a></nav>
     <div class="actions">
       <a class="github" href="https://github.com/kkchara/uni-dl" target="_blank" rel="noopener"><svg><use href="#git"/></svg>GitHub<svg class="arrow"><use href="#up-right"/></svg></a>
-      <a class="primary" href="#install"><svg><use href="#down"/></svg>安装扩展</a>
+      <a class="primary" href="#install"><svg><use href="#down"/></svg>安装 uni-dl</a>
     </div>
   </header>
   <main>
@@ -49,23 +50,49 @@
       </div>
     </section>
     <section id="install" class="section">
-      <div class="heading"><span>安装指南</span><h2>带到你常用的网站</h2><p>装好扩展，点击工具栏图标或按 <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd> 唤出三个按钮。</p></div>
+      <div class="heading"><span>安装指南</span><h2>带到你常用的网站</h2>
+        <p id="install-hint">按 <kbd id="alt">Alt</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd> 呼出工具条，选一种方式开始。</p>
+      </div>
       <div class="guide">
-        <div class="guide-copy">
+        <article class="guide-copy">
+          <h3>轻量版 <small>仅浏览器扩展</small></h3>
+          <p>保存视频、提取原声、框选图片，打开浏览器就能用。</p>
           <div class="tabs" aria-label="浏览器">
             <button aria-pressed="true" data-browser="chrome">Chrome</button>
             <button aria-pressed="false" data-browser="edge">Edge</button>
             <button aria-pressed="false" data-browser="firefox">Firefox</button>
           </div>
-          <ol id="steps">
-            <li>下载并解压扩展包。</li>
-            <li>在地址栏打开 <code id="manager">chrome://extensions</code><button id="copy" aria-label="复制管理页地址" title="复制地址"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M4 15V5a2 2 0 0 1 2-2h10"/></svg></button></li>
+          <ol>
+            <li id="unzip">下载并解压扩展包。</li>
+            <li>地址栏打开 <code id="manager">chrome://extensions</code> <button id="copy">复制地址</button></li>
             <li id="method">开启「开发者模式」，点击「加载已解压的扩展程序」，选择解压后的文件夹。</li>
           </ol>
-          <a class="primary" id="download" data-version="{{version}}" href="https://github.com/kkchara/uni-dl/releases/latest"><svg><use href="#down"/></svg><span>下载 Chrome 扩展</span></a>
-          <a class="version" href="https://github.com/kkchara/uni-dl/releases">全部版本 <svg class="arrow"><use href="#up-right"/></svg></a>
-        </div>
-        <div class="shortcut"><div class="orbits"></div><img src="assets/mark.webp" alt="" width="94" height="94"><div><kbd id="alt">Alt</kbd><kbd>Shift</kbd><kbd>D</kbd></div></div>
+          <a class="primary" id="download" data-version="{{version}}" href="https://github.com/kkchara/uni-dl/releases/latest"><svg><use href="#down"/></svg><span>下载扩展 · v{{version}}</span></a>
+        </article>
+        <article class="guide-copy boost">
+          <img src="assets/mark.webp" alt="" width="75" height="75">
+          <h3>完整版 <small>扩展 + 本机加速</small></h3>
+          <p>支持更多站点、高清音画合并和大文件断点续传。</p>
+          <div class="tabs" aria-label="操作系统">
+            <button data-os="windows" aria-pressed="true">Windows</button>
+            <button data-os="mac" aria-pressed="false">macOS</button>
+            <button data-os="linux" aria-pressed="false">Linux</button>
+          </div>
+          <ol>
+            <li id="start">双击安装器，按提示安装本机服务和依赖。</li>
+            <li id="add">跟随本机向导，手动加载随附的浏览器扩展。</li>
+            <li>看到「扩展已连接」即可开始，默认登录时自动启动。</li>
+          </ol>
+          <a class="primary" id="setup" href="https://github.com/kkchara/uni-dl/releases/latest/download/uni-dl-Setup.exe"><svg><use href="#down"/></svg>下载 Windows 安装器</a>
+          <button class="primary" id="shell-copy" hidden>复制安装命令</button>
+        </article>
+      </div>
+      <div class="install-links">
+        <details id="commands"><summary>使用脚本安装</summary>
+          <div><code id="command">irm https://raw.githubusercontent.com/kkchara/uni-dl/main/install.ps1 | iex</code><button id="other-copy">复制命令</button></div>
+          <p>安装完成后运行 <code>udl ext --guide</code>，在浏览器里继续。旧的手动安装方式仍然可用。</p>
+        </details>
+        <a class="version" href="https://github.com/kkchara/uni-dl/releases">全部版本 <svg class="arrow"><use href="#up-right"/></svg></a>
       </div>
     </section>
     <section id="faq" class="section answers">

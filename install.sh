@@ -130,6 +130,9 @@ else
 fi
 
 # 4. Install / upgrade uni-dl
+if [[ "$REPO_URL" == "git+https://github.com/kkchara/uni-dl.git" ]] && ! has_cmd git; then
+  REPO_URL="https://github.com/kkchara/uni-dl/archive/refs/heads/main.zip"
+fi
 step "4/5 安装 / 升级 uni-dl (udl 与后台守护进程 udl-daemon)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 if has_cmd udl; then
@@ -167,6 +170,7 @@ echo "  1. 打开 chrome://extensions 或 edge://extensions"
 echo "  2. 开启「开发者模式」 -> 「加载已解压的扩展程序」 -> 选择上方目录"
 echo "  3. 在任意网页点击 uni-dl 图标或按 Alt+Shift+D (Mac: Option+Shift+D) 呼出拖放条"
 echo "常用命令: udl doctor | udl serve --status | udl autostart disable"
+echo "在浏览器中继续安装并检查连接: udl ext --guide"
 
 if [[ "$OPEN_EXT" -eq 1 && -n "$EXT_DIR" && -d "$EXT_DIR" ]]; then
   if [[ "$(uname -s)" == "Darwin" ]]; then

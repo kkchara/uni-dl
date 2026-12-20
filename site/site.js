@@ -16,35 +16,46 @@ byId("show").onclick = () => {
   lab.contentWindow.postMessage("gesture", location.origin);
 };
 
-const browsers = {
-  chrome: ["Chrome", "chrome://extensions", "开启「开发者模式」，点击「加载已解压的扩展程序」，选择解压后的文件夹。"],
-  edge: ["Edge", "edge://extensions", "开启「开发人员模式」，点击「加载解压缩的扩展」，选择解压后的文件夹。"],
-  firefox: ["Firefox", "about:debugging#/runtime/this-firefox", "在 Firefox 128 或更高版本中，点击「临时载入附加组件」，选择解压后的 manifest.json。重启浏览器后需重新载入。"]
-};
-const tabs = document.querySelectorAll("[data-browser]");
 const download = byId("download");
 const manager = byId("manager");
-function selectBrowser(key) {
-  const [name, url, method] = browsers[key];
-  for (const tab of tabs) tab.setAttribute("aria-pressed", tab.dataset.browser === key);
-  manager.textContent = url;
-  byId("method").textContent = method;
-  const version = "v" + download.dataset.version;
-  const suffix = key === "firefox" ? "-firefox" : "";
-  download.href = "https://github.com/kkchara/uni-dl/releases/download/" + version + "/uni-dl-extension" + suffix + "-" + version + ".zip";
-  download.querySelector("span").textContent = "下载 " + name + " 扩展 · " + version;
+const platforms = document.querySelectorAll("[data-os]");
+const command = byId("command");
+const windowsCommand = command.textContent;
+let browser;
+let platform = uniInstall.os;
+
+function selectSystem(key) {
+  platform = key;
+  const windows = key === "windows";
+  for (const button of platforms) button.setAttribute("aria-pressed", button.dataset.os === key);
+  const alt = byId("alt");
+  if (alt) alt.textContent = key === "mac" ? "Option" : "Alt";
+  byId("start").textContent = windows ? "双击安装器，按提示安装本机服务和依赖。" :
+    "复制下方命令，在" + (key === "mac" ? " macOS " : " Linux ") + "终端中运行。";
+  byId("add").textContent = (windows ? "跟随本机向导，" : "运行 udl ext --guide，") +
+    (browser === "firefox" ? "按指引下载并临时载入 Firefox 专用包。" : "手动加载随附的浏览器扩展。");
+  byId("setup").hidden = !windows;
+  byId("shell-copy").hidden = windows;
+  byId("commands").open = !windows;
+  byId("commands").querySelector("summary").textContent = windows ? "使用 PowerShell 安装" : "终端安装命令";
+  command.textContent = windows ? windowsCommand : "curl -LsSf https://raw.githubusercontent.com/kkchara/uni-dl/main/install.sh | bash";
 }
-for (const tab of tabs) tab.onclick = () => selectBrowser(tab.dataset.browser);
-selectBrowser(/Firefox\//.test(navigator.userAgent) ? "firefox" : /Edg\//.test(navigator.userAgent) ? "edge" : "chrome");
-byId("copy").onclick = async () => {
-  const value = manager.textContent;
-  if (value === "已复制 ✓") return;
-  try {
-    await navigator.clipboard.writeText(value);
-    if (manager.textContent !== value) return;
-    manager.textContent = "已复制 ✓";
-    setTimeout(() => { if (manager.textContent === "已复制 ✓") manager.textContent = value; }, 1100);
-  } catch {
-    window.getSelection().selectAllChildren(manager);
-  }
-};
+for (const button of platforms) button.onclick = () => selectSystem(button.dataset.os);
+uniInstall.tabs((key, name, address, toggle, load) => {
+  browser = key;
+  manager.textContent = address;
+  const firefox = key === "firefox";
+  byId("unzip").textContent = firefox ? "下载 Firefox 专用 ZIP，无需解压。" : "下载并解压扩展包。";
+  byId("method").textContent = firefox ?
+    "点击「临时载入附加组件」选择 ZIP，授予站点权限。Firefox 128+ 重启后需重新载入。" :
+    "开启「" + toggle + "」，点击「" + load + "」，选择解压后的文件夹。";
+  download.href = uniInstall.extension(key, download.dataset.version);
+  download.querySelector("span").textContent = "下载 " + name + " 扩展 · v" + download.dataset.version;
+  selectSystem(platform === "mac" || platform === "linux" ? platform : "windows");
+});
+if (uniInstall.os === "mobile") {
+  byId("install-hint").textContent = "手机上可以直接体验。安装扩展和本机服务，请在电脑上打开此页。";
+}
+uniInstall.copy(byId("copy"), manager);
+uniInstall.copy(byId("other-copy"), command);
+uniInstall.copy(byId("shell-copy"), command);

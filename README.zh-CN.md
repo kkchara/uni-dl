@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://kkchara.github.io/uni-dl/"><strong>在线体验 · 免安装</strong></a>　·
+  <a href="https://github.com/kkchara/uni-dl/releases/latest/download/uni-dl-Setup.exe"><strong>Windows 安装器</strong></a>　·
   <a href="https://github.com/kkchara/uni-dl/releases/latest"><strong>下载浏览器扩展</strong></a>　·
   <a href="#快速上手">安装指南</a>　·
   <a href="#命令行用法">命令行用法</a>　·
@@ -86,6 +87,21 @@
 
 ## 快速上手
 
+**Windows 完整版**　[下载 uni-dl-Setup.exe](https://github.com/kkchara/uni-dl/releases/latest/download/uni-dl-Setup.exe)，双击后选择安装选项。安装器联网补齐依赖，启动本机服务，自动打开引导页。Chrome / Edge 的扩展文件已随附，按引导复制目录并在开发者模式加载一次即可。Firefox 请按指引使用专用 ZIP。看到「扩展已连接」就可以关闭安装器了。
+
+### 如何让你的 Agent 安装
+
+复制这段话给你的 Agent
+
+```text
+请帮我安装 uni-dl 完整版，官方仓库是 https://github.com/kkchara/uni-dl 。
+先检查我的系统、浏览器和已有安装，保留现有配置，别打断下载或暂停的任务。
+按仓库中文 README 的方式 B 检查并运行对应的官方安装脚本，安装本机服务、FFmpeg 和浏览器扩展，开启当前用户登录自启动。
+运行 udl doctor 和 udl serve --status 核实结果，再用 udl ext --guide 打开本机安装指引。
+需要我在浏览器确认时，告诉我该点哪里、选择哪个目录或 ZIP。不要修改浏览器策略，不要输出 Token 或 Cookie。
+最后分别报告本机服务和浏览器扩展的连接状态，未确认的步骤请标明。
+```
+
 ### 方式 A：只安装浏览器插件（推荐，零依赖开箱即用，支持 Chrome / Edge / Firefox）
 1. **Chrome / Edge**：前往 [Releases](https://github.com/kkchara/uni-dl/releases) 下载最新 `uni-dl-extension-v*.zip` 并解压（或直接克隆本仓库使用 `extension/` 目录），打开 `chrome://extensions`（或 `edge://extensions`）→ 开启右上角**开发者模式** → **加载已解压的扩展程序** → 选择该目录。
 2. **Firefox (128+)**：前往 [Releases](https://github.com/kkchara/uni-dl/releases) 下载最新 `uni-dl-extension-firefox-v*.zip`（或运行 `python scripts/build_extensions.py` 本地打包），打开 `about:debugging#/runtime/this-firefox` → **临时载入附加组件** → 选择 zip 包或解压后的 `manifest.json`（Firefox 需在扩展管理中授予站点权限以支持全站嗅探）。
@@ -107,6 +123,8 @@ curl -LsSf https://raw.githubusercontent.com/kkchara/uni-dl/main/install.sh | ba
 
 > 本地源码安装可分别运行 `.\install.ps1 -Local -OpenExt` 或 `./install.sh --local --open-ext`；无需自动安装 Node.js 可加 `-SkipNode` / `--skip-node`。  
 > 启动后**无需复制粘贴 Token**，浏览器插件会自动切换为绿色 **「本地加速」** 状态（macOS 呼出快捷键：`Option + Shift + D`）。
+
+脚本安装后运行 `udl ext --guide` 打开同一引导页。也可用 `udl ext --open` 直接打开扩展目录，或用 `udl ext --path` 输出路径。
 
 ---
 

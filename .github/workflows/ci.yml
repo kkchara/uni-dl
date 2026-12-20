@@ -78,5 +78,19 @@ jobs:
           }
           Write-Host "install.ps1 syntax OK"
 
+      - name: Compile the lightweight installer and load its window without installing
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          python -m pip wheel --no-deps . --wheel-dir dist
+          if ($LASTEXITCODE) { throw 'Wheel build failed' }
+          $wheel = Get-ChildItem -Path dist -Filter '*.whl'
+          python scripts/build_windows.py --wheel $wheel.FullName
+          if ($LASTEXITCODE) { throw 'Setup build failed' }
+          Add-Type -AssemblyName PresentationFramework
+          $app = [Reflection.Assembly]::LoadFile((Resolve-Path dist/uni-dl-Setup.exe).Path)
+          $flags = [Reflection.BindingFlags]'Static,NonPublic'
+          $app.GetType('Setup').GetMethod('CreateWindow', $flags).Invoke($null, $null)
+
       - name: Run pytest (Python + Extension JS + FFmpeg)
         run: pytest -v

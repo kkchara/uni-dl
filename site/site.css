@@ -60,24 +60,35 @@ iframe{display:block;width:100%;height:460px;border:0;background:#fff}
 .heading span{color:var(--blue);font-size:14px;font-weight:700}
 h2{font-size:clamp(32px,4vw,48px);margin:9px 0 15px}
 kbd{font:600 14px/1.6 "Segoe UI",Arial,sans-serif;border:1px solid #d8e1ef;border-bottom-width:3px;background:#fff;color:#27324b;border-radius:6px;padding:2px 6px}
-.guide{display:grid;grid-template-columns:1.25fr 1fr;border-radius:26px;background:white;border:1px solid var(--stroke);overflow:hidden}
-.guide-copy{padding:42px;line-height:1.75}
+[hidden]{display:none!important}
+.guide{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+.guide-copy{position:relative;display:flex;flex-direction:column;padding:36px;border-radius:24px;background:white;border:1px solid var(--stroke);box-shadow:0 14px 35px -18px #304e9022}
+.guide-copy h3{font-size:27px;letter-spacing:-.04em;margin:0}
+.guide-copy small{vertical-align:4px;font-size:13px;letter-spacing:0;color:#35528b;background:#edf3ff;padding:5px 10px;margin-left:5px;border-radius:20px}
+.guide-copy p{margin:8px 0 24px;color:var(--muted);font-size:15px}
+.boost{background:radial-gradient(ellipse at 96% 0%,#d1dfff,transparent 55%),linear-gradient(135deg,#f2f8ff,#edf0ff);border-color:#cfddfc}
+.boost img{position:absolute;right:24px;top:18px;transform:rotate(12deg);filter:drop-shadow(4px 10px 12px #2352e449)}
+.boost small{background:#fff;color:#1542bc}
 .tabs{display:flex;gap:4px;background:#eff3fa;width:fit-content;padding:4px;border-radius:11px;max-width:100%}
+.boost .tabs{background:#dde6fe}
 .tabs button{font-weight:600;font-size:15px;border-radius:8px;flex:1;padding:6px 17px}
 .tabs button[aria-pressed=true]{background:white;color:var(--blue);box-shadow:0 1px 5px #11225517}
-ol{font-size:15px;color:#37425c;padding-left:22px;margin:24px 0}
+ol{font-size:15px;color:#37425c;padding-left:22px;margin:14px 0 24px;flex:1}
 li{margin:9px 0;padding-left:5px}
 li::marker{color:var(--blue);font-weight:750}
-code{color:#204cda;background:#f2f5ff;font-size:14px;overflow-wrap:anywhere}
-#copy{vertical-align:middle;margin-left:5px;color:var(--blue)}
-#copy svg{width:16px}
-#download,.version{display:inline-flex;font-size:15px}
-.version{gap:4px;margin:15px;color:var(--muted)}
-.shortcut{display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative;overflow:hidden;background:linear-gradient(125deg,#c7dbff,#e3ebff 45%,#d1caff);gap:26px}
-.shortcut img{transform:rotate(-12deg);filter:drop-shadow(6px 12px 11px #243bbd55)}
-.orbits{position:absolute;width:150%;aspect-ratio:1;border-radius:50%;border:1.5px solid #fff9;box-shadow:0 0 0 54px #fff2,0 0 0 56px #fff7,0 0 0 130px #fff2,0 0 0 132px #fff6;transform:rotate(-35deg) scaleY(.3)}
-.shortcut div:last-child{display:flex;gap:14px;transform:rotate(-7deg)}
-.shortcut kbd{border-radius:14px;border-width:2px 3px 9px 2px;padding:15px 22px;font-size:20px;border-color:#afbdff;color:#214fef;box-shadow:0 10px 17px #1736b22c}
+code{color:#204cda;background:#eef3ff;font-size:14px;overflow-wrap:anywhere}
+#copy,#other-copy{font-weight:600;color:var(--blue);font-size:13px;white-space:nowrap}
+.guide .primary{min-height:48px;width:100%;font-size:15px}
+#download{background:white;border:1px solid #bfcefe;color:#204cda;box-shadow:none}
+#download:hover{background:#f4f7ff}
+.install-links{display:flex;justify-content:space-between;gap:16px;align-items:start;margin-top:18px;color:var(--muted)}
+.install-links details{flex:1;min-width:0;border:0}
+.install-links summary,.version{font-size:14px;font-weight:600;padding:8px 0;width:fit-content}
+.install-links summary{padding-right:26px}
+.install-links summary:after{top:4px;right:0;font-size:20px}
+.install-links details div{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.install-links details p{font-size:13px;padding:10px 0}
+.version{gap:4px;white-space:nowrap}
 .answers{max-width:814px;margin:auto}
 details{border-bottom:1px solid #d8e1ef}
 summary{list-style:none;cursor:pointer;padding:23px 35px 23px 0;font-size:18px;font-weight:700;position:relative}
@@ -96,7 +107,7 @@ footer{gap:22px;padding:26px 0 44px;border-top:1px solid var(--stroke);font-size
 footer .brand{font-size:21px}
 footer span{margin-right:auto}
 @media(max-width:850px){
-  nav,.shortcut{display:none}
+  nav{display:none}
   .guide{grid-template-columns:1fr}
   header{height:74px;gap:12px}
   .hero{padding:33px 0}
@@ -123,8 +134,9 @@ footer span{margin-right:auto}
   .section{padding-top:72px}
   .guide-copy{padding:24px 19px}
   .tabs button{padding:5px 10px;font-size:14px}
-  #download{display:flex}
-  .version{margin:12px 0 0}
+  .boost img{width:44px;height:44px;right:14px;top:22px}
+  .guide-copy h3{font-size:23px}
+  .guide-copy small{font-size:12px;vertical-align:2px}
   summary{font-size:16px}
   .star{padding:25px;margin:65px 0 40px}
   .star h2{font-size:26px}

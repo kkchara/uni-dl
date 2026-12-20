@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://kkchara.github.io/uni-dl/"><strong>Live Interactive Demo</strong></a> ·
+  <a href="https://github.com/kkchara/uni-dl/releases/latest/download/uni-dl-Setup.exe"><strong>Windows Installer</strong></a> ·
   <a href="https://github.com/kkchara/uni-dl/releases/latest"><strong>Download Extension</strong></a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#cli-usage">CLI Usage</a> ·
@@ -76,6 +77,21 @@ Drag **Image** onto an individual image to save only that original image. Drag i
 
 ## Quick Start
 
+**Full setup on Windows** — [Download uni-dl-Setup.exe](https://github.com/kkchara/uni-dl/releases/latest/download/uni-dl-Setup.exe). Run it, choose your options and follow the local guide that opens in your browser. The installer downloads missing dependencies and includes the Chrome / Edge extension folder. Enable Developer mode and load the folder once. For Firefox, use the dedicated ZIP in the guide. Close the installer when the guide confirms the connection.
+
+### Have your agent install uni-dl
+
+Copy this prompt to your agent. [中文版提示词](README.zh-CN.md#如何让你的-agent-安装)
+
+```text
+Install the full version of uni-dl from https://github.com/kkchara/uni-dl on this computer.
+Check the OS, browser and existing installation first. Preserve my settings and any running or paused downloads.
+Review and run the appropriate official script from Quick Start, Option B. Set up the local service, FFmpeg, login autostart and browser extension.
+Run udl doctor and udl serve --status, then open the local guide with udl ext --guide.
+If a browser step needs my confirmation, give me the exact action and folder or ZIP. Keep browser policies unchanged and do not print tokens or cookies.
+Report the service and browser connection separately, including anything you could not verify.
+```
+
 ### Option A: Browser Extension Only (Zero Dependencies — Chrome / Edge / Firefox)
 1. **Chrome / Edge**:
    - Download the latest `uni-dl-extension-v*.zip` from [GitHub Releases](https://github.com/kkchara/uni-dl/releases/latest) and extract it (or clone this repo and use `extension/`).
@@ -101,6 +117,8 @@ curl -LsSf https://raw.githubusercontent.com/kkchara/uni-dl/main/install.sh | ba
 
 > Local source install: `.\install.ps1 -Local -OpenExt` (Windows) or `./install.sh --local --open-ext` (macOS/Linux).  
 > Once running, the extension automatically switches to **Local Boost** mode — no manual token copy-paste required.
+
+After script installation, run `udl ext --guide` to open the same local guide. Use `udl ext --open` to open the folder directly or `udl ext --path` to print its location.
 
 ---
 
