@@ -303,6 +303,11 @@ def upgrade_self(*, release_tag: str = "", python_exe: str = "") -> tuple[Update
         except Exception as exc:
             return UpdateStepResult("uni-dl", False, before=before, message=f"读取正式版本失败：{exc}"), False, ""
     repo_root = find_editable_repo_root()
+    if sys.platform == "win32" and repo_root is None and (Path(python_exe).parent.parent / "uv-receipt.toml").is_file():
+        # Defence in depth. No legacy entry point may run uv tool install
+        # against a Windows tool that could still own its Python redirector.
+        return UpdateStepResult("uni-dl", False, before=before, reason="external_update_required",
+                                message="Windows uv 工具必须通过独立更新程序升级"), False, ""
     if repo_root is not None:
         if not shutil.which("git"):
             return UpdateStepResult(name="uni-dl", ok=False, before=before, message="未检测到 git，无法拉取更新"), False, ""

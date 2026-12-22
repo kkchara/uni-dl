@@ -637,11 +637,15 @@ def _cmd_token(argv: list[str]) -> int:
 
 
 def _cmd_update(argv: list[str]) -> int:
+    import json
+    from . import win_update
+
     p = argparse.ArgumentParser(
         prog="udl update",
         description="一键检查并更新 uni-dl、浏览器插件以及依赖的上游开源引擎（yt-dlp / gallery-dl / curl-cffi / rich）",
     )
     p.add_argument("--check", action="store_true", help="仅检查是否有新版本，不执行安装")
+    p.add_argument("--status", action="store_true", help="查看 Windows 独立更新程序的最近一次结果")
     p.add_argument("--deps", action="store_true", help="仅升级依赖开源引擎（yt-dlp / gallery-dl / curl-cffi / rich）")
     p.add_argument("--self", dest="only_self", action="store_true", help="仅更新 uni-dl 本体（含同步浏览器插件）")
     p.add_argument("--ext", action="store_true", help="仅更新浏览器插件文件")
@@ -650,6 +654,16 @@ def _cmd_update(argv: list[str]) -> int:
     p.add_argument("--system", action="store_true", help="同时升级系统工具（FFmpeg / Node.js / Deno）")
     p.add_argument("--no-restart", action="store_true", help="更新后不自动重启正在运行的后台守护进程")
     args = p.parse_args(argv)
+
+    if args.status:
+        path = win_update.status_file()
+        if not path.is_file():
+            console.print("暂无独立更新记录")
+            return 0
+        record = json.loads(path.read_text(encoding="utf-8"))
+        label = {"preparing": "准备中", "switching": "切换中", "success": "完成", "failed": "失败"}[record["state"]]
+        console.print(f'{label} · {record["before"]} → {record["version"]}  {record["detail"]}', markup=False)
+        return int(record["state"] == "failed")
 
     cfg = load_config()
     if args.ext_dir.strip():
@@ -691,6 +705,35 @@ def _cmd_update(argv: list[str]) -> int:
             live.get("updating") or live.get("active_tasks") or live.get("pending_tasks")):
         console.print("[yellow]还有运行中或暂停的任务，或服务正在更新。已保留当前版本。[/yellow]")
         return 1
+    if win_update.managed() and (do_self or do_deps):
+        try:
+            tag = ""
+            if do_self:
+                latest = updater.fetch_latest_github_release_info()
+                if updater.is_newer_version(__version__, latest["version"]):
+                    tag = latest["tag"]
+            if tag or do_deps:
+                if args.system:
+                    for step in updater.upgrade_system_tools():
+                        console.print(step.message, markup=False)
+                        if not step.ok:
+                            return 1
+                console.print("正在独立目录预装并检查更新…")
+                pending = win_update.request(
+                    cfg, tag=tag, service=live["pid"] if was_running else 0,
+                    no_restart=args.no_restart, browser=args.browser,
+                )
+                if pending:
+                    console.print("预检已通过。退出后将自动切换并验证，可用 udl update --status 查看结果。")
+                else:
+                    console.print("程序和依赖已是最新，未重装。")
+                return 0
+            console.print("程序已是最新，未重装。")
+            do_self = False  # Only synchronize the bound extension below.
+        except Exception as exc:
+            console.print(f"更新未执行，已保留原安装。{exc}", markup=False)
+            return 1
+
     all_results: list[updater.UpdateStepResult] = []
     ext_updated = False
     ext_dir = cfg.extension_dir

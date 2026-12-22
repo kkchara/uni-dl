@@ -213,7 +213,8 @@ def test_animation_after_large_profile_is_not_flattened(tmp_path):
     assert not (tmp_path / "animation.jpg").exists()
 
 
-def test_manual_upgrade_uses_checked_wheel_and_preserves_rollback(tmp_path, monkeypatch):
+def test_posix_manual_upgrade_uses_checked_wheel_and_preserves_rollback(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater.sys, "platform", "linux")
     calls = []
     python = str(tmp_path / "Scripts" / "python.exe")
     (tmp_path / "uv-receipt.toml").touch()

@@ -33,6 +33,12 @@ jobs:
             $tag = "v" + (Get-Content extension/manifest.json -Raw | ConvertFrom-Json).version
           }
           python scripts/build_release.py --tag $tag
+      - name: Exercise isolated Windows uv upgrades, lock contention and rollback
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $wheel = (Get-ChildItem dist/release -Filter '*.whl').FullName
+          python scripts/test_windows_upgrade.py --wheel $wheel
       - uses: actions/upload-artifact@v4
         with:
           name: uni-dl

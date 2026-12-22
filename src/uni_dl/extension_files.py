@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__, releases
@@ -77,13 +78,17 @@ def _managed_files(dest: Path) -> dict[Path, str]:
     return files
 
 
-def sync_extension_files(src_dir: Path, dest_dir: Path, *, rollback: bool = False) -> int:
+def sync_extension_files(
+    src_dir: Path, dest_dir: Path, *, rollback: bool = False, validate: Callable[[], None] | None = None,
+) -> int:
     """Safely mirror validated uni-dl extension files from src_dir to dest_dir."""
     src = src_dir.expanduser().resolve()
     dest = dest_dir.expanduser().resolve()
     if not is_unidl_extension_dir(src):
         raise ValueError(f"源目录不是有效的 uni-dl 扩展目录：{src}")
     if src == dest:
+        if validate:
+            validate()
         return 0
     if dest.exists() and not _is_dir_effectively_empty(dest) and not is_unidl_extension_dir(dest):
         raise ValueError(f"目标目录已存在且不是 uni-dl 扩展目录，为避免误覆盖已中止：{dest}")
@@ -152,7 +157,11 @@ def sync_extension_files(src_dir: Path, dest_dir: Path, *, rollback: bool = Fals
                     target.parent.mkdir(parents=True, exist_ok=True)
                     (staged / rel).replace(target)
                 applied.append(rel)
-        except OSError:
+            # The service must accept the new extension before discarding the
+            # original files. A failed health check rolls back the same set.
+            if validate:
+                validate()
+        except BaseException:
             for rel in reversed(applied):
                 if (backup / rel).exists():
                     (backup / rel).replace(dest / rel)

@@ -227,6 +227,24 @@ def _check_and_apply(
         if stop.is_set() or not latest_cfg.auto_update_on_start or latest_cfg.extension_dir != cfg.extension_dir:
             srv.update_status = status
             return False
+        from . import win_update
+        if win_update.managed() and (plan["self_outdated"] or plan["deps_outdated"]):
+            try:
+                pending = win_update.request(
+                    srv.config, tag=plan["release_tag"] if plan["self_outdated"] else "",
+                    automatic=True, service=os.getpid(), args=restart.get("args", []), status=status,
+                )
+            except Exception as exc:
+                _log(f"Update preflight failed: {exc}")
+                srv.update_status = {**status, "error": "upgrade_failed"}
+                return False
+            if not pending:
+                srv.update_status = status
+                return False
+            _log("Automatic update staged. External updater owns the restart.")
+            restart["action"] = "helper"
+            srv.shutdown()
+            return True
         defer = sys.platform == "win32" and updater.find_editable_repo_root() is None
         result = updater.apply_checked_update(plan, cfg.extension_dir, defer_self_upgrade=defer)
         _log(f"Automatic update: {result['summary']}")

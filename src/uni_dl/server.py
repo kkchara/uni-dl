@@ -62,9 +62,18 @@ class UniDLHTTPServer(ThreadingHTTPServer):
         # A submission must be either fully accepted or clearly rejected before restart.
         self.update_lock = threading.Lock()
         self.updating = False
+        self.install_guard = os.environ.pop("UNIDL_INSTALL_GUARD", "")
         self.update_status: dict[str, Any] = {}
         self.started_at = time.time()
         super().__init__(server_address, UniDLRequestHandler)
+
+    @property
+    def admission_closed(self) -> bool:
+        # New services can answer health probes before the external worker
+        # commits the installation. Do not accept a job during that window.
+        if self.install_guard and not Path(self.install_guard).exists():
+            self.install_guard = ""
+        return self.updating or bool(self.install_guard)
 
     @property
     def extension_auto_auth(self) -> bool:
@@ -195,7 +204,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                     "extension_auto_auth": self._extension_auto_auth(),
                     "auto_update_on_start": bool(self.server.config.auto_update_on_start),
                     "update_status": self.server.update_status,
-                    "updating": self.server.updating,
+                    "updating": self.server.admission_closed,
                     "pid": os.getpid(),
                     "uptime_sec": round(max(0.0, time.time() - self.server.started_at), 1),
                 },
@@ -350,7 +359,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             if body is None:
                 return
             with self.server.update_lock:
-                if self.server.updating:
+                if self.server.admission_closed:
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE,
                                     {"ok": False, "error": "本机服务正在更新，请稍后重试"})
                     return
@@ -395,6 +404,16 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/shutdown":
+            # A job may have arrived while an upgrade was being prepared.
+            # Reject the handoff or close admission under the same queue lock.
+            if (expected := self.headers.get("X-UniDL-Update-Pid")) is not None:
+                with self.server.update_lock:
+                    queue = self.server.queue_mgr
+                    if (expected != str(os.getpid()) or self.server.updating
+                            or queue.active_count() or queue.has_paused()):
+                        self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "服务已切换或队列未空闲"})
+                        return
+                    self.server.updating = True
             self._send_json(HTTPStatus.OK, {"ok": True, "message": "Shutting down"})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return

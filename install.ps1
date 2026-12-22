@@ -274,7 +274,10 @@ if (Test-Path -LiteralPath "$HOME\.uni-dl\config.json") {
         $restart = $true
     }
 }
-if ($restart -or (-not $Setup -and (Test-Cmd "udl"))) {
+$toolDir = Join-Path ((& uv tool dir | Out-String).Trim()) "uni-dl"
+$existingTool = Test-Path -LiteralPath (Join-Path $toolDir "uv-receipt.toml") -PathType Leaf
+$transaction = $existingTool -and -not $Local -and $Maintenance -ne "Uninstall" -and $sourceSpec.EndsWith(".whl")
+if (-not $transaction -and ($restart -or (-not $Setup -and (Test-Cmd "udl")))) {
     # Stop running daemon cleanly before upgrading binaries on Windows
     & udl serve --stop 2>$null | Out-Null
     if ($restart -and $LASTEXITCODE -ne 0) { throw "本机服务未安全停止" }
@@ -292,8 +295,21 @@ if ($Maintenance -eq "Uninstall") {
     exit 0
 }
 
-if ($Setup) {
-    & uv tool install --force --upgrade --python 3.12 $sourceSpec
+if ($transaction) {
+    # Load the coordinator out of the new installer, never the running tool.
+    # The currently installed CLI may already be missing its Python modules.
+    $bootstrap = if ($Setup) { $wheel[0].FullName } else { $sourceSpec }
+    $external = (& uv python find --system 3.12 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $external) { throw "未找到工具环境外的 Python 3.12" }
+    $entry = 'import sys; sys.path.insert(0, sys.argv[1]); from uni_dl.win_update import setup; sys.exit(setup(*sys.argv[2:]))'
+    $result = & $external -I -B -c $entry $bootstrap $sourceSpec (Get-Command uv).Source $toolDir $Maintenance
+    if ($LASTEXITCODE -ne 0) {
+        if ($result) { Write-Warn ($result | Select-Object -Last 1) }
+        throw "未完成版本切换，请检查更新结果"
+    }
+    Write-Ok ($result | Out-String).Trim()
+} elseif ($Setup) {
+    & uv tool install --upgrade --python 3.12 $sourceSpec
 } elseif ($Local -and (Test-Path (Join-Path $sourceSpec "pyproject.toml"))) {
     & uv tool install --force --editable $sourceSpec
 } else {
@@ -316,7 +332,7 @@ if (-not (Test-Cmd "udl")) {
 }
 Write-Ok ("安装成功: " + (Get-Command udl).Source)
 
-if (-not $Local -and $sourceSpec.EndsWith(".whl")) {
+if (-not $transaction -and -not $Local -and $sourceSpec.EndsWith(".whl")) {
     $sync = @("ext", "--sync", "--wheel", $sourceSpec, "--path")
     if ($Maintenance -eq "Rollback") { $sync += "--rollback" }
     & udl @sync | Out-Null

@@ -131,7 +131,8 @@ def test_only_stable_new_releases_trigger_install(service, monkeypatch):
 
 
 @pytest.mark.parametrize("git", [True, False])
-def test_uv_upgrade_takes_the_checked_release_and_uses_the_target_environment(service, monkeypatch, tmp_path, git):
+def test_posix_uv_upgrade_takes_the_checked_release_and_uses_the_target_environment(service, monkeypatch, tmp_path, git):
+    monkeypatch.setattr(sys, "platform", "linux")
     python = str(tmp_path / "Scripts" / "python.exe")
     (tmp_path / "uv-receipt.toml").touch()
     commands = []

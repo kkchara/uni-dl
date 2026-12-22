@@ -170,6 +170,12 @@ curl -LsSf https://raw.githubusercontent.com/kkchara/uni-dl/main/install.sh | ba
 
 ## 登录自启动与自动更新
 
+**Windows 用户从 0.6.2 或更早版本升级时，请先运行新版 [uni-dl-Setup.exe](https://github.com/kkchara/uni-dl/releases/latest/download/uni-dl-Setup.exe)。** 旧版命令行手动升级时可能占用自己的 Python 解释器，导致环境只删除了一部分。关闭其他正在运行的 udl 命令，等下载完成再安装。已损坏的安装也可以用新版安装器覆盖修复。
+
+从 0.6.3 起，Windows 上由 uv 管理的正式安装采用独立更新程序。手动运行 `udl update` 或后台发现新版时，会先在临时目录预装，再等旧进程退出。文件仍被占用时保留旧版。切换期间原环境和启动器单独保存，新版本通过命令行、扩展与服务检查后才确认安装。安装或启动验证失败时恢复旧版，并尝试重启原本运行的服务。
+
+命令行显示「预检已通过」后会退出以释放文件。稍后运行 `udl update --status` 查看最终结果，也可查看 `%LOCALAPPDATA%\uni-dl\updates\last-update.json`。如有占用提示，先关闭对应进程再试。后台运行期间使用 `--no-restart` 会暂缓需要切换环境的更新。
+
 - 一键安装默认注册**当前用户登录时启动**。已单独安装 CLI 的用户可运行 `udl autostart enable` 注册并立即启动，用 `udl serve --status` 查看自启动、运行版本和最近一次检查。运行 `udl autostart disable` 取消注册。
 - 后台服务使用 `udl-daemon` 或 `udl serve --bg`。启动时检查 GitHub 正式版与下载引擎依赖，此后每 30 分钟仅检查 GitHub。新版会等队列空闲且没有暂停任务时安装，服务更新成功后静默重启，网络失败在后续轮询重试。仅扩展变化时不重启服务。前台 `udl serve` 只检查与提示。
 - `udl config set auto_update_on_start false` 关闭本机自动检查和安装，改用 `true` 恢复，下一轮检查时生效。源码模式仅在干净的 main 或 master 分支尝试快进到发布标签，避免覆盖开发中的修改。未提交、分支不符或无法快进时请先自行处理源码。
@@ -181,7 +187,7 @@ Windows 可以直接发 `uni-dl-Setup.exe`。首次安装需要联网。默认�
 
 再次打开安装器可以检查正式版、重新安装缓存的当前版本、回退到上一份有校验记录的安装包，或卸载本机服务。回退同时恢复默认扩展并暂停自动更新，之后可用 `udl config set auto_update_on_start true` 重新开启。配置、历史和下载文件保留，浏览器里的扩展需要自行重新加载或移除。缓存不可用时，直接使用对应版本的安装器。
 
-发布使用 GitHub Releases。Windows 上在仓库根目录运行 `python scripts/build_release.py --tag v0.6.2` 可在 `dist/release` 生成配套的安装器、wheel、两种扩展 ZIP 和 `checksums.sha256`。标签需要与源码中的版本一致。手动运行 Release 工作流可下载构建产物，推送版本标签会生成待审核草稿。uni-dl 本体不发布到 PyPI，上游依赖仍可从 Python 包源安装。
+发布使用 GitHub Releases。Windows 上在仓库根目录运行 `python scripts/build_release.py --tag v0.6.3` 可在 `dist/release` 生成配套的安装器、wheel、两种扩展 ZIP 和 `checksums.sha256`。标签需要与源码中的版本一致。手动运行 Release 工作流可下载构建产物，推送版本标签会生成待审核草稿。uni-dl 本体不发布到 PyPI，上游依赖仍可从 Python 包源安装。
 
 ## 命令行用法
 
@@ -207,6 +213,7 @@ udl serve --bg | --status | --stop
 udl doctor
 udl update              # 一键同步 uni-dl 本体 + 浏览器插件 + yt-dlp/gallery-dl/curl-cffi/rich（自动重启守护进程）
 udl update --check      # 检查 GitHub 正式版和上游依赖版本
+udl update --status     # 查看 Windows 独立更新程序的最终结果
 udl update --deps       # 仅快速升级依赖开源引擎（推荐 YouTube/X 解析失效时执行）
 udl update --self       # 仅更新 uni-dl 本体（含同步浏览器插件）
 udl update --ext        # 仅更新浏览器插件文件（需在 chrome://extensions 点一次刷新）
