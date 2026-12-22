@@ -125,7 +125,8 @@ def exercise(home, wheel, mode, offline, previous=None):
     if Path(run(python, "-c", "from uni_dl.config import CONFIG_FILE; print(CONFIG_FILE)")) != config:
         raise RuntimeError("profile isolation failed")
     assert run(cli, "--version") == "uni-dl " + before
-    assert Path(run(cli, "ext", "--sync", "--wheel", old, "--path")) == app / "extension"
+    bound = Path(run(cli, "ext", "--sync", "--wheel", old, "--path"))
+    assert bound == app / "extension", (bound, app)
     if mode != "setup":
         (root / "Lib/site-packages/sitecustomize.py").write_text(_FEED, encoding="utf-8")
     (root / "original.txt").write_text("keep", encoding="utf8")
@@ -219,4 +220,4 @@ if __name__ == "__main__":
         raise SystemExit("This integration test requires Windows.")
     with tempfile.TemporaryDirectory(prefix="uni-dl-real-uv-") as tmp:
         for case in args.case or ["manual", "automatic", "locked", "rollback", "automatic-rollback", "setup"]:
-            exercise(Path(tmp) / case, args.wheel.resolve(), case, args.offline, args.previous)
+            exercise(Path(tmp).resolve(strict=True) / case, args.wheel.resolve(), case, args.offline, args.previous)

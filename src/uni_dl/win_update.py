@@ -273,7 +273,9 @@ def worker(plan, job=None):
             _status(plan, "preparing", "正在临时目录验证候选版本")
             try:
                 with tempfile.TemporaryDirectory(prefix="uni-dl-stage-", ignore_cleanup_errors=True) as stage:
-                    detail = _execute(plan, Path(stage), ready)
+                    # Windows TEMP may use a DOS short name such as RUNNER~1.
+                    # Expand our private directory before uv writes its paths.
+                    detail = _execute(plan, Path(stage).resolve(strict=True), ready)
             except Exception as exc:
                 log = status_file().with_name("update-error.log")
                 log.write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")

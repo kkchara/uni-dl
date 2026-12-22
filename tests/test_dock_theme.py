@@ -122,7 +122,9 @@ def test_first_visible_frame_has_requested_theme(tmp_path, hint):
                 [chrome, "--headless", "--dump-dom", f"--user-data-dir={tmp_path / 'profile'}",
                  "--no-first-run", "--disable-extensions", "--disable-background-networking",
                  "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", f"http://127.0.0.1:{server.server_port}/{hint}"],
-                capture_output=True, check=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                # Allow a slow Windows runner to start and close Chrome. The
+                # first-frame assertion and the page's 8s deadline stay unchanged.
+                capture_output=True, check=True, timeout=45, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         finally:
             done.set()
