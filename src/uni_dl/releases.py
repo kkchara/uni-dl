@@ -7,8 +7,10 @@ import json
 import os
 import re
 import shutil
+import ssl
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -18,6 +20,24 @@ from .config import write_json_atomic
 _VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?", re.ASCII)
 _RELEASE = "https://github.com/kkchara/uni-dl/releases/download"
 _checked: dict[str, set[str]] = {}
+
+
+def open_update(request: str | urllib.request.Request, *, timeout: float):
+    """Use system trust first. A Windows issuer lookup can fail for a valid public chain."""
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.URLError as exc:
+        error = exc.reason
+        # Retry only missing issuers. Honour explicitly configured trust stores
+        # and never retry expiry, hostname mismatch or other verification errors.
+        if (sys.platform != "win32" or os.getenv("SSL_CERT_FILE") or os.getenv("SSL_CERT_DIR")
+                or not isinstance(error, ssl.SSLCertVerificationError)
+                or getattr(error, "verify_code", None) not in (2, 20, 21)):
+            raise
+    import certifi
+
+    context = ssl.create_default_context(cafile=certifi.where())
+    return urllib.request.urlopen(request, timeout=timeout, context=context)
 
 
 def app_dir() -> Path:
@@ -47,7 +67,7 @@ def fetch_asset(tag: str, name: str) -> Path:
     if not _VERSION.fullmatch(tag.lstrip("vV")) or not re.fullmatch(r"[\w.-]+\.(whl|zip)", name):
         raise ValueError("Invalid release artifact")
     url = f"{_RELEASE}/{tag}/"
-    with urllib.request.urlopen(url + "checksums.sha256", timeout=20) as response:
+    with open_update(url + "checksums.sha256", timeout=20) as response:
         rows = response.read(16384).decode("ascii").splitlines()
     hashes = [line[:64] for line in rows if re.fullmatch(r"[a-f0-9]{64}  " + re.escape(name), line)]
     if len(hashes) != 1:
@@ -57,7 +77,7 @@ def fetch_asset(tag: str, name: str) -> Path:
     target = root / name
     with tempfile.TemporaryDirectory(dir=root) as temp:
         stage = Path(temp) / name
-        with urllib.request.urlopen(url + name, timeout=60) as response, stage.open("wb") as stream:
+        with open_update(url + name, timeout=60) as response, stage.open("wb") as stream:
             shutil.copyfileobj(response, stream)
         if hashlib.sha256(stage.read_bytes()).hexdigest() != hashes[0]:
             raise ValueError(f"{name} 校验失败")

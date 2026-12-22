@@ -10,7 +10,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from . import __version__
+from . import __version__, releases
 from .versions import is_newer_version
 
 _FILE_INDEX = ".uni-dl-files.json"
@@ -130,11 +130,10 @@ def sync_extension_files(src_dir: Path, dest_dir: Path, *, rollback: bool = Fals
                 (backup / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(target, backup / rel)
         if installed and installed != incoming and not rollback:
-            from .releases import app_dir
-            if dest == (app_dir() / "extension").resolve():
+            if dest == (releases.app_dir() / "extension").resolve():
                 # Back up managed files only. User files and unpacked development
                 # directories never enter the backup.
-                archive = app_dir() / "backup" / "extension.zip"
+                archive = releases.app_dir() / "backup" / "extension.zip"
                 archive.parent.mkdir(parents=True, exist_ok=True)
                 snapshot = Path(temp) / "previous.zip"
                 with zipfile.ZipFile(snapshot, "w", zipfile.ZIP_DEFLATED) as out:
@@ -200,6 +199,6 @@ def download_extension_zip_to_dir(zip_url: str, dest_dir: Path, timeout: float =
     with tempfile.TemporaryDirectory(prefix="unidl-extdl-") as tmp:
         zip_path = Path(tmp) / "uni-dl-extension.zip"
         req = urllib.request.Request(zip_url, headers={"User-Agent": f"uni-dl/{__version__}"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(zip_path, "wb") as fp:
+        with releases.open_update(req, timeout=timeout) as resp, open(zip_path, "wb") as fp:
             shutil.copyfileobj(resp, fp)
         return extract_extension_zip_safely(zip_path, dest_dir)

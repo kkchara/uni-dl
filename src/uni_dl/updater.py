@@ -77,7 +77,7 @@ def fetch_latest_pypi_version(pkg_name: str, timeout: float = 6.0) -> str:
     """Query PyPI JSON API for the latest released version of a package."""
     url = f"https://pypi.org/pypi/{pkg_name}/json"
     req = urllib.request.Request(url, headers={"User-Agent": f"uni-dl/{__version__}"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with releases.open_update(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         return str((data.get("info") or {}).get("version") or "")
 
@@ -91,7 +91,7 @@ def fetch_latest_github_release_info(timeout: float = 6.0) -> dict[str, str]:
             "Accept": "application/vnd.github+json",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with releases.open_update(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         raw_tag = str(data.get("tag_name") or "")
         if data.get("draft") or data.get("prerelease") or not _RELEASE_TAG.fullmatch(raw_tag):

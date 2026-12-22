@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "uni-dl"
-version = "0.6.1"
+version = "0.6.2"
 description = "Drag-to-download browser extension (Chrome/Edge/Firefox) + 5-layer headless CLI media downloader & router (yt-dlp + gallery-dl + FFmpeg)"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -39,6 +39,7 @@ classifiers = [
     "Topic :: Utilities",
 ]
 dependencies = [
+    "certifi>=2024.7.4",
     "yt-dlp[default,curl-cffi]>=2026.1.1",
     "gallery-dl>=1.28.0",
     "rich>=13.9.0",

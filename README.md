@@ -130,7 +130,7 @@ After script installation, run `udl ext --guide` to open the same local guide. U
 - Filter download history by name, path, date, site, media type and status. Cleaning missing records leaves downloaded files untouched. Only the local service generates file previews.
 - Site preferences use exact hostnames. Along with filename and folder templates they cover formats, quality, cookie forwarding, sniffing and file interception. Templates also support `{author}`, `{author_id}`, `{post_id}`, `{upload_date}`, `{resolution}` and `{duration}`. On macOS, use `brew install webp` if FFmpeg lacks the WebP encoder. Missing fields render as `unknown`.
 - Windows Setup uses `%LOCALAPPDATA%\uni-dl\extension` by default. Use `udl ext --path` to check the bound folder. Reopen Setup to check releases, reinstall, roll back to a cached version or uninstall the service. Rollback pauses automatic updates. Reload the unpacked extension in the browser after updates.
-- On Windows, `python scripts/build_release.py --tag v0.6.1` builds matched ZIPs, a wheel, Setup and checksums in `dist/release`. Use the tag matching the project version. The Release workflow creates a GitHub draft on version tags. Python package indexes still supply upstream dependencies.
+- On Windows, `python scripts/build_release.py --tag v0.6.2` builds matched ZIPs, a wheel, Setup and checksums in `dist/release`. Use the tag matching the project version. The Release workflow creates a GitHub draft on version tags. Python package indexes still supply upstream dependencies.
 
 ## CLI Usage
 

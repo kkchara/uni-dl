@@ -5,9 +5,11 @@ import hashlib
 import io
 import json
 import shutil
+import ssl
 import subprocess
 import threading
 import time
+import urllib.error
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,6 +23,37 @@ from uni_dl.engines import base, ytdlp_engine
 from uni_dl.filenames import prepare_template, render_stem
 from uni_dl.queue_mgr import QueueManager
 from uni_dl.server import create_server
+
+
+@pytest.mark.parametrize("code,custom,retry", [(2, False, True), (20, False, True), (21, False, True),
+                                            (10, False, False), (62, False, False), (2, True, False)])
+def test_update_retries_only_missing_issuers_with_verified_trust(monkeypatch, code, custom, retry):
+    calls = []
+    error = ssl.SSLCertVerificationError("certificate verify failed")
+    error.verify_code = code
+
+    def fetch(request, *, timeout, context=None):
+        calls.append((request, timeout, context))
+        if context is None:
+            raise urllib.error.URLError(error)
+        return "response"
+
+    monkeypatch.setattr(releases.sys, "platform", "win32")
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    if custom:
+        monkeypatch.setenv("SSL_CERT_FILE", "custom.pem")
+    monkeypatch.setattr(releases.urllib.request, "urlopen", fetch)
+    if retry:
+        assert releases.open_update(updater.GITHUB_RELEASE_API, timeout=4) == "response"
+        assert len(calls) == 2 and calls[0][:2] == calls[1][:2]
+        context = calls[-1][2]
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+        assert context.cert_store_stats()["x509_ca"] > 0
+    else:
+        with pytest.raises(urllib.error.URLError):
+            releases.open_update(updater.GITHUB_RELEASE_API, timeout=4)
+        assert len(calls) == 1
 
 
 def test_accepted_post_replay_history_and_receipt_survive_restart(tmp_path, monkeypatch):
