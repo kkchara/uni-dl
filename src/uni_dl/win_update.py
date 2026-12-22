@@ -287,6 +287,10 @@ def worker(plan, job=None):
     if job and not handed_off:
         write_json_atomic(job / "reply.json", result)
     if not job:
+        # Setup reads this message through a redirected pipe, which defaults
+        # to the ANSI code page on some Windows installations.
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(result["detail"])
     return 0 if result["state"] == "success" else 1
 

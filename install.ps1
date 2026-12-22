@@ -302,7 +302,9 @@ if ($transaction) {
     $external = (& uv python find --system 3.12 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or -not $external) { throw "未找到工具环境外的 Python 3.12" }
     $entry = 'import sys; sys.path.insert(0, sys.argv[1]); from uni_dl.win_update import setup; sys.exit(setup(*sys.argv[2:]))'
-    $result = & $external -I -B -c $entry $bootstrap $sourceSpec (Get-Command uv).Source $toolDir $Maintenance
+    # -I ignores PYTHONUTF8. Explicitly match the installer's UTF-8 pipe even
+    # when Windows uses a legacy ANSI code page for redirected output.
+    $result = & $external -I -B -X utf8 -c $entry $bootstrap $sourceSpec (Get-Command uv).Source $toolDir $Maintenance
     if ($LASTEXITCODE -ne 0) {
         if ($result) { Write-Warn ($result | Select-Object -Last 1) }
         throw "未完成版本切换，请检查更新结果"

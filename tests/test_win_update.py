@@ -1,8 +1,10 @@
 """Portable checks of admission, rollback and ownership. Real uv runs in the Windows workflow."""
 
+import io
 import json
 import os
 import threading
+from contextlib import nullcontext
 
 import pytest
 
@@ -11,6 +13,18 @@ from uni_dl import extension_files, updater, win_tool, win_update
 from uni_dl.config import Config
 from uni_dl.queue_mgr import QueueManager
 from uni_dl.server import create_server
+
+
+def test_setup_result_on_western_windows_code_page(tmp_path, monkeypatch):
+    raw = io.BytesIO()
+    output = io.TextIOWrapper(raw, encoding="cp1252")
+    monkeypatch.setattr(win_update.sys, "stdout", output)
+    monkeypatch.setattr(win_update, "_exclusive", nullcontext)
+    monkeypatch.setattr(win_update, "status_file", lambda: tmp_path / "status.json")
+    monkeypatch.setattr(win_update, "_execute", lambda *a: "已验证程序和扩展")
+    assert win_update.worker(dict(before="1.0.0", version="1.0.1", source="setup")) == 0
+    output.flush()
+    assert raw.getvalue().decode("utf-8").strip() == "已验证程序和扩展"
 
 
 def make_tool(tmp_path):
