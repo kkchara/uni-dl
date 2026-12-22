@@ -4,10 +4,10 @@ import json
 import os
 import re
 import subprocess
-from pathlib import Path
 
 import pytest
 
+from dock_scripts import dock_source
 from test_drop_targets import _chromium
 
 
@@ -15,7 +15,7 @@ def test_area_picks_visible_media_and_preserves_drag_semantics(tmp_path):
     chrome = _chromium()
     if not chrome:
         pytest.skip("Chromium not installed")
-    dock = (Path(__file__).parents[1] / "extension/dock.js").read_text(encoding="utf8")
+    dock = dock_source()
     source = r"""
     <!doctype html><meta charset=utf-8>
     <style>
@@ -100,6 +100,19 @@ def test_area_picks_visible_media_and_preserves_drag_semantics(tmp_path):
         point("pointerup",445,177);
         if(layer()||requests.length) throw Error("unexpected capture after "+ev.type);
       }
+      const frame = document.createElement("iframe");
+      Object.defineProperties(frame, {
+        contentDocument: {get() { throw new DOMException("opaque", "SecurityError"); }},
+        src: {value: "https://custom.test/widget"}
+      });
+      frame.style = "position:absolute;top:520px;left:20px;width:120px;height:80px";
+      document.body.append(frame);
+      press("image");
+      point("pointerdown", 10, 511); point("pointerup", 144, 609);
+      if (requests.length || !root.getElementById("toast-sub").textContent.includes("原视频页")) throw Error("frame hint");
+      press("image");
+      point("pointerdown", 10, 422); point("pointerup", 144, 609);
+      if (requests.length !== 1 || !requests.pop().url.endsWith("part.jpg")) throw Error("mixed frame selection");
       press("video");toggle();
       if(document.querySelector("uni-dl-dock")) throw Error("picker not unmounted");
       return {buttons,summaries};

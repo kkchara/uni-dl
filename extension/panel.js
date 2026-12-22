@@ -3,7 +3,7 @@ const $ = (id) => document.getElementById(id);
 let batchMode = "video";
 let pollTimer = null;
 let dirsInitializedFor = "";
-let latestTasks = [];
+let latestTasks = [], localReady = false;
 let latestSniffTabId = 0;
 let latestSniffTabUrl = "";
 let latestSniffTabTitle = "";
@@ -104,6 +104,35 @@ function shortHost(url) {
   }
 }
 
+async function downloadStream(stream, mode, forceDownload = false) {
+  showFeedback("正在处理 " + shortStreamLabel(stream.url, stream.ext) + "…", "ok");
+  const request = { type: "UNIDL_DOWNLOAD_SNIFFED", stream, mode, forceDownload,
+    tabId: latestSniffTabId, pageUrl: latestSniffTabUrl || stream.referer || "", title: latestSniffTabTitle || "" };
+  const result = await sendMsg(request);
+  if (result.canceled) return showFeedback("已取消任务", "ok");
+  if (!result.ok) return showFeedback(UniDLView.explain(result.error), "err");
+  if (result.duplicate === "saved") {
+    const task = result.existing;
+    const dialog = $("saved-file");
+    dialog.querySelector("p").textContent = task.files[0];
+    dialog.returnValue = "";
+    dialog.onclose = async () => {
+      if (dialog.returnValue === "again") return downloadStream(stream, mode, true);
+      if (dialog.returnValue !== "show") return showFeedback("已保留原文件", "ok");
+      const r = await sendMsg({ type: "UNIDL_REVEAL_TASK", id: task.id, source: task.source, downloadId: task.downloadId });
+      showFeedback(r.ok ? "已定位文件" : r.error, r.ok ? "ok" : "err");
+    };
+    dialog.showModal();
+    return;
+  }
+  showFeedback(result.detail || result.label || "已加入下载队列", "ok");
+  await refresh();
+  if (result.duplicate) {
+    const row = [...$("task-list").children].find(n => n.dataset.rowId === result.existing?.id);
+    row?.scrollIntoView({ block: "nearest" });
+  }
+}
+
 function renderSniffedStreams(state) {
   const card = $("sniff-card");
   const list = $("sniff-list");
@@ -112,6 +141,9 @@ function renderSniffedStreams(state) {
   latestSniffTabId = state.sniffedTabId || 0;
   latestSniffTabUrl = state.sniffedTabUrl || "";
   latestSniffTabTitle = state.sniffedTabTitle || "";
+  const key = JSON.stringify([streams, latestSniffTabId, latestSniffTabUrl, latestSniffTabTitle]);
+  if (list._streams === key) return;
+  list._streams = key;
 
   if (!streams.length) {
     card.classList.add("hidden");
@@ -154,25 +186,7 @@ function renderSniffedStreams(state) {
     dlBtn.type = "button";
     dlBtn.className = "btn primary sm";
     dlBtn.textContent = "下载";
-    dlBtn.onclick = async () => {
-      const mode = s.kind === "audio" ? "audio" : s.kind === "gif" ? "image" : "video";
-      showFeedback(`正在下载嗅探流：${shortStreamLabel(s.url, s.ext)}...`, "ok");
-      const res = await sendMsg({
-        type: "UNIDL_DOWNLOAD_SNIFFED",
-        tabId: latestSniffTabId,
-        stream: s,
-        mode,
-        pageUrl: latestSniffTabUrl || s.referer || "",
-        title: latestSniffTabTitle || ""
-      });
-      if (res?.canceled) return showFeedback("已取消任务", "ok");
-      if (res?.ok) {
-        showFeedback(res.detail || "已加入下载队列", "ok");
-        refresh(false);
-      } else {
-        showFeedback(res?.error || "嗅探流下载失败", "err");
-      }
-    };
+    dlBtn.onclick = () => downloadStream(s, s.kind === "audio" ? "audio" : s.kind === "gif" ? "image" : "video");
     acts.appendChild(dlBtn);
 
     if (s.kind === "video" || s.kind === "hls") {
@@ -180,24 +194,7 @@ function renderSniffedStreams(state) {
       audBtn.type = "button";
       audBtn.className = "btn secondary sm";
       audBtn.textContent = "音频";
-      audBtn.onclick = async () => {
-        showFeedback(`正在提取音频：${shortStreamLabel(s.url, s.ext)}...`, "ok");
-        const res = await sendMsg({
-          type: "UNIDL_DOWNLOAD_SNIFFED",
-          tabId: latestSniffTabId,
-          stream: s,
-          mode: "audio",
-          pageUrl: latestSniffTabUrl || s.referer || "",
-          title: latestSniffTabTitle || ""
-        });
-        if (res?.canceled) return showFeedback("已取消任务", "ok");
-        if (res?.ok) {
-          showFeedback(res.detail || "已开始提取音频", "ok");
-          refresh(false);
-        } else {
-          showFeedback(res?.error || "提取音频失败", "err");
-        }
-      };
+      audBtn.onclick = () => downloadStream(s, "audio");
       acts.appendChild(audBtn);
     }
 
@@ -304,6 +301,7 @@ function renderState(state) {
   }
 
   renderSniffedStreams(state);
+  localReady = state.engineMode === "boost";
   latestTasks = state.tasks || [];
   renderTasks(latestTasks);
 }
@@ -319,6 +317,7 @@ function taskAction(action, label, task = {}) {
     if (task.id) cancelArmUntil.delete(task.id);
     else cancelArmUntil.clear();
     const res = await sendMsg({ type: "UNIDL_TASK_ACTION", id: task.id, source: task.source, action });
+    await UniDLView.copyLinks(res);
     const notice = $("task-feedback");
     notice.textContent = res.ok ? res.detail || "" : res.error || "操作失败";
     notice.className = "feedback " + (!notice.textContent ? "hidden" : res.ok ? "ok" : "err");
@@ -346,13 +345,14 @@ function renderTasks(tasks) {
     if (exp <= now) cancelArmUntil.delete(k);
   }
   const statusMap = { queued: "排队中", running: "下载中", pausing: "暂停中", paused: "已暂停", done: "已完成", failed: "失败", canceled: "已取消" };
-  box.innerHTML = "";
+  const rows = UniDLView.reconcile(box);
   for (const t of tasks.flatMap(t => t.children && expandedGallery === t.id ? [t, ...t.children] : [t])) {
     const group = t.source === "gallery";
     const isActive = !group && ["queued", "running", "pausing", "paused"].includes(t.status);
     const isDone = !group && t.status === "done";
     const isArmed = isActive && (cancelArmUntil.get(t.id) || 0) > Date.now();
 
+    if (rows.reuse(t, isArmed, expandedGallery === t.id, localReady)) continue;
     const card = document.createElement("div");
     card.className = `task-card${isDone || isActive ? " clickable" : ""}${isDone ? " done" : ""}${isArmed ? " armed" : ""}`;
     if (group && t.children?.length) {
@@ -389,6 +389,10 @@ function renderTasks(tasks) {
     if (t.can_pause) top.append(taskAction("pause", "暂停", t));
     if (t.can_resume) top.append(taskAction("resume", "继续", t));
     if (t.can_retry && !t.refresh_pending) top.append(taskAction("retry", group ? "重试失败项" : "重试", t));
+    if (group && t.failedLinks) {
+      top.append(taskAction("links", "复制失败链接", t));
+      if (localReady && t.batch && t.can_retry) top.append(taskAction("retry-local", "用本机重试", t));
+    }
     if (t.can_refresh || t.refresh_pending) top.append(taskAction("refresh", t.refresh_pending ? "取消换链" : "换链接", t));
 
     const handleTwoClickCancel = async () => {
@@ -446,7 +450,7 @@ function renderTasks(tasks) {
     } else if (t.refresh_pending) {
       msg.textContent = file ? "请在 30 秒内再次点击同一文件的链接" : "请在 30 秒内回到原页面，重新拖到同一媒体";
     } else if (t.status === "failed") {
-      msg.textContent = t.error || "下载失败";
+      msg.textContent = UniDLView.explain(t.error);
     } else if (isDone) {
       msg.textContent = t.message ? `${t.message} · 点击查看文件` : "点击打开文件管理器查看";
     } else if (isActive) {
@@ -471,14 +475,16 @@ function renderTasks(tasks) {
       card.appendChild(track);
     }
 
-    box.appendChild(card);
+    rows.add(card, t);
   }
+  rows.done();
 }
 
-async function refresh(force = false) {
-  const state = await sendMsg({ type: "UNIDL_GET_STATE", force });
+async function refresh(force = false, passive = false, detect = false) {
+  const state = await sendMsg({ type: "UNIDL_GET_STATE", force, passive, detect });
   if (state?.ok) {
     renderState(state);
+    pollTimer?.schedule();
     return state;
   }
   return null;
@@ -492,7 +498,7 @@ function initFilenameEditor(template) {
   const input = $("input-filename-template");
   const save = $("btn-save-template");
   const notice = $("filename-feedback");
-  const sample = { title: "潮汐", site: "example.com", index: 1, timestamp: naming.timestamp() };
+  const sample = { metadata: {author:"小林", author_id:"lin", post_id:"801", upload_date:"20260103", resolution:"1920x1080", duration:"96"}, title: "潮汐", site: "example.com", index: 1, timestamp: naming.timestamp() };
   let saved = template || naming.DEFAULT_TEMPLATE;
   let saving = false;
 
@@ -690,8 +696,10 @@ async function init() {
       showFeedback("请先粘贴至少一条链接或分享文案", "err");
       return;
     }
+    $("btn-submit-batch").disabled = true;
     showFeedback("正在解析并提交下载...", "ok");
     const res = await sendMsg({ type: "UNIDL_BATCH", payload: { text, mode: batchMode } });
+    $("btn-submit-batch").disabled = false;
     if (res.canceled) return showFeedback("已取消任务", "ok");
     if (res.ok) {
       $("batch-input").value = "";
@@ -699,6 +707,7 @@ async function init() {
       refresh(false);
     } else {
       showFeedback(res.error || "提交失败", "err");
+      refresh(false);
     }
   };
 
@@ -714,14 +723,16 @@ async function init() {
     });
     if (!res.ok) return showFeedback(res.error || "保存设置失败", "err");
     showFeedback("配置已保存，已重新检测本机服务", "ok");
-    refresh(true);
+    refresh(true, false, true);
   };
 
-  pollTimer = setInterval(() => refresh(false), 1800);
+  UniDLManager.init(state, sendMsg, refresh);
+  pollTimer = UniDLView.poll(() => refresh(false, true), () =>
+    latestTasks.some(t => ["running", "queued", "pausing"].includes(t.status)) ? 1100 : 6500);
 }
 
 window.addEventListener("unload", () => {
-  if (pollTimer) clearInterval(pollTimer);
+  pollTimer?.stop();
 });
 
 // Runs in <head>. Apply the opener's preference before CSS is painted, then

@@ -370,6 +370,14 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
         assert st == 200
         assert got["image_dir"] == str(idir)
 
+        opened = []
+        monkeypatch.setattr("uni_dl.desktop.open_directory", opened.append)
+        monkeypatch.setattr("uni_dl.desktop.pick_directory", lambda initial, title: initial)
+        st, _, picked = _req(f"{base}/api/pick-dir", method="POST", headers=hdrs, body={"category": "audio"})
+        assert st == 200 and picked == {"ok": True, "path": str(adir), "canceled": False}
+        st, _, _ = _req(f"{base}/api/open-dir", method="POST", headers=hdrs, body={"category": "image"})
+        assert st == 200 and opened == [str(idir)]
+
         # Submit one download per category and confirm each routes to its custom folder
         _req(f"{base}/api/download", method="POST", headers=hdrs, body={"url": "https://ex.test/v.mp4", "category": "video"})
         _req(f"{base}/api/download", method="POST", headers=hdrs, body={"url": "https://ex.test/a.mp3", "category": "audio", "audio_only": True})
@@ -409,7 +417,7 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
         # Verify /api/reveal-file accepts file inside allowed dir (by path and by recorded task_id) and rejects outside path
         revealed: list[tuple[str, str]] = []
         monkeypatch.setattr(
-            "uni_dl.server._reveal_in_file_manager",
+            "uni_dl.desktop.reveal_in_file_manager",
             lambda path, fb="": revealed.append((path, fb)) or path,
         )
         st, _, rev = _req(f"{base}/api/reveal-file", method="POST", headers=hdrs, body={"path": str(saved_path)})
@@ -440,7 +448,7 @@ def test_server_category_dirs_config_and_save_data(tmp_path: Path, monkeypatch):
 
 def test_reveal_in_file_manager_quotes_windows_select_path(tmp_path: Path, monkeypatch):
     import sys
-    from uni_dl.server import _reveal_in_file_manager
+    from uni_dl.desktop import reveal_in_file_manager
 
     target_dir = tmp_path / "测试 文件夹"
     target_dir.mkdir(parents=True)
@@ -448,10 +456,10 @@ def test_reveal_in_file_manager_quotes_windows_select_path(tmp_path: Path, monke
     target_file.write_bytes(b"mp4")
 
     calls = []
-    monkeypatch.setattr("uni_dl.server.subprocess.Popen", lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr("uni_dl.desktop.subprocess.Popen", lambda cmd, **kw: calls.append(cmd))
     monkeypatch.setattr(sys, "platform", "win32")
 
-    out = _reveal_in_file_manager(str(target_file))
+    out = reveal_in_file_manager(str(target_file))
     resolved = target_file.resolve()
     assert out == str(resolved)
     assert calls == [f'explorer.exe /select,"{resolved}"']
@@ -462,9 +470,9 @@ def test_gallery_watches_older_result_beyond_task_window(tmp_path: Path, monkeyp
         return DownloadResult(ok=not req.url.endswith("/0.jpg"), url=req.url, engine="direct")
 
     monkeypatch.setattr("uni_dl.router.execute", execute)
-    qm = QueueManager(max_workers=2)
+    qm = QueueManager(max_workers=2, history_path=tmp_path / "history.json")
     cfg = Config(download_dir=str(tmp_path), host="127.0.0.1", port=0, token="test-gallery")
-    server = create_server(cfg, qm)
+    server = create_server(cfg, qm, config_path=tmp_path / "config.json")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}/api"
     auth = {"Authorization": "Bearer test-gallery"}

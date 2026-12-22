@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata
 import json
 import os
@@ -10,20 +9,26 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import urllib.request
-import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, releases
 from .engines.base import NO_WINDOW_FLAGS, console_python_executable
+from .extension_files import (
+    download_extension_zip_to_dir,
+    extract_extension_zip_safely as extract_extension_zip_safely,
+    is_firefox_extension_dir,
+    is_unidl_extension_dir as is_unidl_extension_dir,
+    read_extension_version,
+    sync_extension_files,
+)
+from .versions import is_newer_version
 
 REPO_SLUG = "kkchara/uni-dl"
 REPO_GIT_URL = f"git+https://github.com/{REPO_SLUG}.git"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
-_FILE_INDEX = ".uni-dl-files.json"
 _RELEASE_TAG = re.compile(r"[vV]?\d+\.\d+\.\d+(?:\.\d+)?", re.ASCII)
 
 # Packages upgraded when running `udl update` / `udl update --deps`
@@ -91,6 +96,7 @@ def fetch_latest_github_release_info(timeout: float = 6.0) -> dict[str, str]:
         raw_tag = str(data.get("tag_name") or "")
         if data.get("draft") or data.get("prerelease") or not _RELEASE_TAG.fullmatch(raw_tag):
             raise ValueError("Not a stable release")
+        releases.register(raw_tag, data.get("assets") or [])
         tag = raw_tag.lstrip("vV")
         url = str(data.get("html_url") or f"https://github.com/{REPO_SLUG}/releases/tag/{raw_tag}")
         ext_zip_url = ""
@@ -108,6 +114,7 @@ def fetch_latest_github_release_info(timeout: float = 6.0) -> dict[str, str]:
                 ext_zip_url = dl_url
         return {
             "version": tag,
+            "tag": raw_tag,
             "url": url,
             "extension_zip_url": ext_zip_url,
             "firefox_extension_zip_url": firefox_zip_url,
@@ -137,201 +144,6 @@ def extension_dir_hint(custom: str = "") -> Path:
     if custom.strip() and (Path(custom).expanduser() / "manifest.json").is_file():
         return Path(custom).expanduser().resolve()
     return find_bundled_extension_dir() or Path.cwd() / "extension"
-
-
-def read_extension_version(ext_dir: Path | str | None) -> str:
-    if not ext_dir:
-        return ""
-    manifest = Path(ext_dir) / "manifest.json"
-    if not manifest.is_file():
-        return ""
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-        return str(data.get("version") or "").strip() if isinstance(data, dict) else ""
-    except (OSError, ValueError, TypeError):
-        return ""
-
-
-def is_unidl_extension_dir(path: Path) -> bool:
-    manifest = path / "manifest.json"
-    if not manifest.is_file():
-        return False
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return False
-    return isinstance(data, dict) and "uni-dl" in str(data.get("name") or "").lower()
-
-
-def _is_dir_effectively_empty(path: Path) -> bool:
-    return not path.exists() or not any(path.iterdir())
-
-
-def _should_skip_ext_rel(rel: Path) -> bool:
-    skip_parts = {".git", "__pycache__"}
-    if any(p in skip_parts for p in rel.parts):
-        return True
-    name = rel.name
-    return name in {".DS_Store", "Thumbs.db", _FILE_INDEX} or name.endswith(".tmp")
-
-
-def _file_digest(path: Path) -> str:
-    with path.open("rb") as fp:
-        return hashlib.file_digest(fp, "sha256").hexdigest()
-
-
-def _managed_files(dest: Path) -> dict[Path, str]:
-    """Only a prior successful sync can establish ownership. Legacy files are left alone."""
-    try:
-        index = json.loads((dest / _FILE_INDEX).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(index, dict):
-        return {}
-    files = {}
-    for key, digest in index.items():
-        rel = Path(key)
-        if rel.anchor or not rel.parts or ".." in rel.parts or _should_skip_ext_rel(rel):
-            continue
-        if isinstance(digest, str) and len(digest) == 64:
-            files[rel] = digest
-    return files
-
-
-def sync_extension_files(src_dir: Path, dest_dir: Path) -> int:
-    """Safely mirror validated uni-dl extension files from src_dir to dest_dir."""
-    src = src_dir.expanduser().resolve()
-    dest = dest_dir.expanduser().resolve()
-    if not is_unidl_extension_dir(src):
-        raise ValueError(f"源目录不是有效的 uni-dl 扩展目录：{src}")
-    if src == dest:
-        return 0
-    if dest.exists() and not _is_dir_effectively_empty(dest) and not is_unidl_extension_dir(dest):
-        raise ValueError(f"目标目录已存在且不是 uni-dl 扩展目录，为避免误覆盖已中止：{dest}")
-
-    if src in dest.parents or dest in src.parents:
-        raise ValueError("扩展源目录和目标目录不能相互包含")
-    incoming, installed = read_extension_version(src), read_extension_version(dest)
-    if not incoming or is_newer_version(incoming, installed):
-        raise ValueError(f"拒绝将扩展从 {installed} 降级至 {incoming or '未知版本'}")
-
-    dest.mkdir(parents=True, exist_ok=True)
-    previous = _managed_files(dest)
-    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".uni-dl-sync-") as temp:
-        staged, backup = Path(temp) / "new", Path(temp) / "previous"
-        files = {}
-        for item in sorted(src.rglob("*")):
-            rel = item.relative_to(src)
-            if _should_skip_ext_rel(rel) or not item.is_file():
-                continue
-            if item.resolve() != item:
-                raise ValueError(f"扩展源文件不能是链接：{rel}")
-            target = staged / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target)
-            files[rel] = _file_digest(target)
-        (staged / _FILE_INDEX).write_text(
-            json.dumps({p.as_posix(): h for p, h in files.items()}, indent=2), encoding="utf-8"
-        )
-
-        # Keep unknown files and user-modified obsolete files, even on first upgrade.
-        stale = []
-        for rel in previous.keys() - files.keys():
-            target = dest / rel
-            if target.resolve() == target and target.is_file() and _file_digest(target) == previous[rel]:
-                stale.append(rel)
-        # Prepare every backup before publishing anything. Switch manifest last.
-        manifest = Path("manifest.json")
-        changes = [rel for rel in files if rel != manifest] + stale + [Path(_FILE_INDEX), manifest]
-        for rel in changes:
-            target = dest / rel
-            if target.resolve() != target or (target.exists() and not target.is_file()):
-                raise ValueError(f"扩展目标路径无效：{rel}")
-            if target.is_file():
-                (backup / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup / rel)
-        applied = []
-        try:
-            for rel in changes:
-                target = dest / rel
-                if rel in stale:
-                    target.unlink()
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    (staged / rel).replace(target)
-                applied.append(rel)
-        except OSError:
-            for rel in reversed(applied):
-                if (backup / rel).exists():
-                    (backup / rel).replace(dest / rel)
-                else:
-                    (dest / rel).unlink(missing_ok=True)
-            raise
-        return len(files)
-
-
-def extract_extension_zip_safely(zip_path: Path, dest_dir: Path) -> tuple[str, int]:
-    """Extract a uni-dl extension zip safely (blocking Zip Slip) and sync into dest_dir."""
-    with tempfile.TemporaryDirectory(prefix="unidl-ext-") as tmp:
-        stage = Path(tmp).resolve()
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            for member in zf.infolist():
-                if member.is_dir():
-                    continue
-                rel = Path(member.filename.replace("\\", "/"))
-                if rel.is_absolute() or ".." in rel.parts:
-                    raise ValueError(f"压缩包包含不安全路径，已中止解压：{member.filename}")
-                out_path = (stage / rel).resolve()
-                try:
-                    out_path.relative_to(stage)
-                except ValueError as exc:
-                    raise ValueError(f"压缩包路径越界，已中止解压：{member.filename}") from exc
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(member, "r") as src_fp, open(out_path, "wb") as dst_fp:
-                    shutil.copyfileobj(src_fp, dst_fp)
-
-        ext_root: Path | None = stage if is_unidl_extension_dir(stage) else None
-        if ext_root is None:
-            for child in sorted(stage.iterdir()):
-                if child.is_dir() and is_unidl_extension_dir(child):
-                    ext_root = child
-                    break
-        if ext_root is None:
-            raise ValueError("压缩包内未找到有效的 uni-dl 扩展 manifest.json")
-        copied = sync_extension_files(ext_root, dest_dir)
-        return read_extension_version(dest_dir), copied
-
-
-def download_extension_zip_to_dir(zip_url: str, dest_dir: Path, timeout: float = 30.0) -> tuple[str, int]:
-    """Download the latest release extension zip and safely sync into dest_dir."""
-    with tempfile.TemporaryDirectory(prefix="unidl-extdl-") as tmp:
-        zip_path = Path(tmp) / "uni-dl-extension.zip"
-        req = urllib.request.Request(zip_url, headers={"User-Agent": f"uni-dl/{__version__}"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(zip_path, "wb") as fp:
-            shutil.copyfileobj(resp, fp)
-        return extract_extension_zip_safely(zip_path, dest_dir)
-
-
-def _version_tuple(ver: str) -> tuple[int, ...]:
-    parts: list[int] = []
-    for token in ver.strip().lstrip("vV").replace("-", ".").split("."):
-        digits = "".join(ch for ch in token if ch.isdigit())
-        if not digits:
-            break
-        parts.append(int(digits))
-    return tuple(parts)
-
-
-def is_newer_version(current: str, latest: str) -> bool:
-    if not latest:
-        return False
-    if not current:
-        return True
-    cur_t = _version_tuple(current)
-    lat_t = _version_tuple(latest)
-    if cur_t and lat_t:
-        return lat_t > cur_t
-    return latest.strip() != current.strip()
 
 
 def find_editable_repo_root() -> Path | None:
@@ -482,6 +294,14 @@ def upgrade_self(*, release_tag: str = "", python_exe: str = "") -> tuple[Update
     python_exe = python_exe or console_python_executable()
     if release_tag and not _RELEASE_TAG.fullmatch(release_tag):
         raise ValueError("Invalid release tag")
+    if not release_tag:
+        try:
+            info = fetch_latest_github_release_info()
+            release_tag = info["tag"]
+            if not is_newer_version(before, info["version"]):
+                return UpdateStepResult("uni-dl", True, before, before, "无需更新，已保留当前版本"), False, ""
+        except Exception as exc:
+            return UpdateStepResult("uni-dl", False, before=before, message=f"读取正式版本失败：{exc}"), False, ""
     repo_root = find_editable_repo_root()
     if repo_root is not None:
         if not shutil.which("git"):
@@ -500,18 +320,15 @@ def upgrade_self(*, release_tag: str = "", python_exe: str = "") -> tuple[Update
                 False,
                 str(repo_root / "extension"),
             )
-        if release_tag:
-            # A scheduled update must not advance a feature branch or pull unreleased commits.
-            branch = _run_capture(["git", "branch", "--show-current"], cwd=repo_root, timeout=15)
-            if branch.returncode or branch.stdout.strip() not in ("main", "master"):
-                return UpdateStepResult("uni-dl", False, before=before, message="非主分支，已跳过自动更新",
-                                        reason="dirty_checkout"), False, ""
-            pull = _run_capture(
-                ["git", "pull", "--ff-only", "--no-rebase", "origin", f"refs/tags/{release_tag}"],
-                cwd=repo_root, timeout=120,
-            )
-        else:
-            pull = _run_capture(["git", "pull", "--ff-only"], cwd=repo_root, timeout=120)
+        # A scheduled update must not advance a feature branch or pull unreleased commits.
+        branch = _run_capture(["git", "branch", "--show-current"], cwd=repo_root, timeout=15)
+        if branch.returncode or branch.stdout.strip() not in ("main", "master"):
+            return UpdateStepResult("uni-dl", False, before=before, message="非主分支，已跳过自动更新",
+                                    reason="dirty_checkout"), False, ""
+        pull = _run_capture(
+            ["git", "pull", "--ff-only", "--no-rebase", "origin", f"refs/tags/{release_tag}"],
+            cwd=repo_root, timeout=120,
+        )
         if pull.returncode != 0:
             err = (pull.stderr or pull.stdout or "").strip().splitlines()
             return (
@@ -536,17 +353,24 @@ def upgrade_self(*, release_tag: str = "", python_exe: str = "") -> tuple[Update
             str(repo_root / "extension"),
         )
 
-    # Apply the exact release observed by the poller. Preserve the manual update command.
-    source = REPO_GIT_URL + (f"@{release_tag}" if release_tag else "")
-    # The Windows installer bundles a wheel. Its users may never install Git.
-    if not shutil.which("git"):
-        ref = f"tags/{release_tag}" if release_tag else "heads/main"
-        source = f"https://github.com/{REPO_SLUG}/archive/refs/{ref}.zip"
+    # Older releases did not publish a wheel. Pin those to the exact tag.
+    version = release_tag.lstrip("vV")
+    wheel = None
+    if releases.has_wheel(release_tag):
+        try:
+            wheel = releases.fetch_asset(release_tag, releases.wheel_name(version))
+        except Exception as exc:
+            return UpdateStepResult("uni-dl", False, before=before, message=f"安装包校验失败：{exc}"), False, ""
+        source = str(wheel)
+    elif shutil.which("git"):
+        source = REPO_GIT_URL + "@" + release_tag
+    else:
+        source = f"https://github.com/{REPO_SLUG}/archive/refs/tags/{release_tag}.zip"
     uv = _find_uv()
     uv_tool = (Path(python_exe).parent.parent / "uv-receipt.toml").is_file()
     if uv_tool and not uv:
         return UpdateStepResult("uni-dl", False, before=before, message="未检测到 uv"), False, ""
-    if uv and (uv_tool or not release_tag):
+    if uv and uv_tool:
         proc = _run_capture([uv, "tool", "install", "--force", "--upgrade", source], timeout=300)
         fallback_cmd = f"uv tool install --force --upgrade {source}"
     else:
@@ -568,6 +392,10 @@ def upgrade_self(*, release_tag: str = "", python_exe: str = "") -> tuple[Update
         )
 
     after = _read_version_via_subprocess(python_exe, "uni-dl") or before
+    if after != version:
+        return UpdateStepResult("uni-dl", False, before, after, "安装后版本与目标不一致"), False, ""
+    if wheel:
+        releases.record_install(wheel, after)
     bundled_ext = find_bundled_extension_dir()
     return (
         UpdateStepResult(
@@ -580,17 +408,6 @@ def upgrade_self(*, release_tag: str = "", python_exe: str = "") -> tuple[Update
         bool(bundled_ext),
         str(bundled_ext) if bundled_ext else "",
     )
-
-
-def is_firefox_extension_dir(path: Path) -> bool:
-    manifest = path / "manifest.json"
-    if not manifest.is_file():
-        return False
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return False
-    return isinstance(data, dict) and isinstance((data.get("browser_specific_settings") or {}).get("gecko"), dict)
 
 
 def upgrade_extension(
@@ -681,7 +498,13 @@ def upgrade_extension(
                     str(dest),
                 )
             if zip_url:
-                after, count = download_extension_zip_to_dir(zip_url, dest)
+                tag = info.get("tag", "v" + latest)
+                if releases.has_wheel(tag):
+                    name = "uni-dl-extension-" + ("firefox-" if target_browser == "firefox" else "") + "v" + latest + ".zip"
+                    artifact = releases.fetch_asset(tag, name)
+                    after, count = extract_extension_zip_safely(artifact, dest)
+                else:
+                    after, count = download_extension_zip_to_dir(zip_url, dest)
                 return (
                     UpdateStepResult(
                         name=f"浏览器插件 ({target_browser})",

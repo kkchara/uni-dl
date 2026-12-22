@@ -62,10 +62,16 @@ class TaskRecord:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     filename_template: str = ""
+    request_id: str = ""
+    media_key: str = ""
+    source_page: str = ""
+    output_format: str = ""
+    folder_template: str = ""
+    metadata: dict[str, str] = field(default_factory=dict)
 
     @property
     def direct(self) -> bool:
-        return self.engine_plan == ["direct"] and not self.audio_only and not self.as_gif
+        return self.engine_plan == ["direct"] and not self.audio_only and not self.as_gif and not self.output_format
 
     @property
     def can_pause(self) -> bool:
@@ -74,11 +80,13 @@ class TaskRecord:
     def direct_request(self) -> DownloadRequest:
         return DownloadRequest(self.url, self.output_dir, engine="direct", quality=self.quality,
                                media_hint=self.media_hint, title_hint=self.title, transfer_id=self.id,
-                               filename_template=self.filename_template)
+                               filename_template=self.filename_template, folder_template=self.folder_template,
+                               metadata=self.metadata, source_page=self.source_page, media_key=self.media_key)
 
     def to_dict(self) -> dict[str, Any]:
         public = asdict(self)
-        public.pop("filename_template")
+        for key in ("filename_template", "metadata", "folder_template"):
+            public.pop(key)
         return dict(public, can_pause=self.can_pause, can_resume=self.status == "paused",
                     can_promote=self.status == "queued",
                     can_refresh=self.direct and self.status == "failed" and bool(_resource(self.url)))
@@ -162,6 +170,9 @@ class QueueManager:
         row = asdict(rec)
         if not rec.direct or not rec.filename_template or rec.status in ("done", "canceled"):
             row.pop("filename_template")
+        if not rec.direct or rec.status in ("done", "canceled"):
+            row.pop("folder_template")
+            row.pop("metadata")
         req = self._requests.get(rec.id)
         if rec.id in self._interrupted:
             row["status"] = "running"
@@ -238,13 +249,15 @@ class QueueManager:
             as_gif=req.as_gif,
             quality=req.quality,
             media_hint=req.media_hint,
-            filename_template=req.filename_template,
+            filename_template=req.filename_template, request_id=req.request_id, media_key=req.media_key,
+            source_page=req.source_page, output_format=req.output_format,
+            folder_template=req.folder_template, metadata=req.metadata.copy(),
         )
         with self._lock:
             self._enqueue(rec, replace(req, transfer_id=tid if rec.direct else ""))
             self._tasks[tid] = rec
             self._order.append(tid)
-        if rec.direct:
+        if rec.direct or rec.request_id:
             self._save_history()
         return rec
 
@@ -257,13 +270,17 @@ class QueueManager:
         url: str = "",
         engine: str = "dom-capture",
         message: str = "Saved",
+        request_id: str = "",
+        media_key: str = "",
+        source_page: str = "",
     ) -> TaskRecord:
         """Record an already-written file (e.g. Canvas PNG / inline SVG) in queue history."""
         tid = secrets.token_hex(6)
         now = time.time()
         rec = TaskRecord(
             id=tid,
-            url=url or file_path,
+            url=url or file_path, request_id=request_id, media_key=media_key,
+            source_page=source_page, media_hint="image",
             output_dir=output_dir,
             engine_plan=[engine],
             engine_used=engine,
@@ -361,6 +378,14 @@ class QueueManager:
                 ids.extend(tid for tid in recent[end:] if tid in watch)
             return [self._tasks[tid].to_dict() for tid in ids]
 
+    def match_media(self, key: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._tasks[i].to_dict() for i in reversed(self._order) if self._tasks[i].media_key == key]
+
+    def receipt(self, request_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [t.to_dict() for t in self._tasks.values() if request_id and t.request_id == request_id]
+
     def active_count(self) -> int:
         with self._lock:
             return len(self._cancels)
@@ -450,13 +475,14 @@ class QueueManager:
         self._save_history()
         return True
 
-    def clear_finished(self) -> int:
+    def clear_finished(self, ids: set[str] | None = None, *, completed_only: bool = False) -> int:
         removed = 0
         with self._lock:
             keep_ids = []
             for tid in self._order:
                 t = self._tasks.get(tid)
-                if t and t.status in _ACTIVE:
+                if t and (t.status in _ACTIVE or (ids is not None and tid not in ids)
+                          or (completed_only and t.status != "done")):
                     keep_ids.append(tid)
                 else:
                     self._forget(tid)

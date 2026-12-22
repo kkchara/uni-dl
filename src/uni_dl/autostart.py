@@ -384,6 +384,7 @@ def daemon_status(cfg: Config) -> dict[str, Any]:
                 if hd.get("ok") and hd.get("app") == "uni-dl":
                     info["running"] = True
                     info["version"] = hd.get("version", "")
+                    info["updating"] = bool(hd.get("updating"))
                     if "update_status" in hd:
                         info["update_status"] = hd["update_status"]
                         info["auto_update_on_start"] = bool(hd.get("auto_update_on_start"))
@@ -403,15 +404,17 @@ def daemon_status(cfg: Config) -> dict[str, Any]:
     if info["running"] and info["pid"]:
         info["memory"] = query_process_memory_mb(info["pid"])
 
-    if info["running"] and cfg.token:
+    if info["running"]:
         try:
             req = urllib.request.Request(
                 f"http://{cfg.host}:{cfg.port}/api/tasks",
-                headers={"Authorization": f"Bearer {cfg.token}"},
+                headers={"Authorization": f"Bearer {cfg.token}"} if cfg.token else {},
             )
             with urllib.request.urlopen(req, timeout=0.8) as resp:
                 td = json.loads(resp.read().decode("utf-8"))
                 info["active_tasks"] = int(td.get("active_count") or 0)
+                info["pending_tasks"] = any(t.get("status") in ("paused", "pausing", "queued", "running")
+                                            for t in td.get("tasks", []))
         except Exception:
             pass
 

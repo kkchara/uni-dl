@@ -6,7 +6,7 @@ import re
 from datetime import datetime
 from urllib.parse import unquote, urlsplit
 
-_TOKEN = re.compile(r"\{(?:title|timestamp|date|time|site|index)\}")
+_TOKEN = re.compile(r"\{(?:title|timestamp|date|time|site|index|author|author_id|post_id|upload_date|resolution|duration)\}")
 _UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]+')
 _DEVICE = re.compile(r"^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)", re.I)
 _MAX_BYTES = 200  # Leave room for a counter and the real extension.
@@ -79,13 +79,22 @@ def bind_template(template: str, referer: str, url: str, index: int = 0, gallery
     return template.replace("{site}", "media")
 
 
-def render_stem(template: str, title: str, index: int = 0) -> str:
+def bind_metadata(template: str, metadata: dict) -> str:
+    for key in ("author", "author_id", "post_id", "upload_date", "resolution", "duration"):
+        value = str(metadata.get(key) or "")[:256]
+        value = _UNSAFE.sub("_", clean_title(value)).translate(str.maketrans("{}", "__"))
+        template = _insert(template, "{" + key + "}", value or "unknown")
+    return template
+
+
+def render_stem(template: str, title: str, index: int = 0, metadata: dict | None = None) -> str:
     """Apply to the stem only, after media conversion and extension detection."""
     if not template:
         return title
     if index and "{index}" not in template:
         template += "_{index}"
     template = template.replace("{index}", f"{index or 1:02d}")
+    template = bind_metadata(template, metadata or {})
     stem = _insert(template, "{title}", _UNSAFE.sub("_", clean_title(title)) or "media")
     stem = re.sub(r"\s+", " ", _UNSAFE.sub("_", stem)).strip(" .") or "media"
     if _DEVICE.match(stem):

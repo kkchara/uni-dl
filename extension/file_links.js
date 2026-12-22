@@ -32,17 +32,20 @@
     fallback.click();
   }
 
+  let overrides = {};
   function apply() {
-    if (enabled && mode !== "standalone") window.addEventListener("click", onClick);
+    if ((overrides[globalThis.location?.hostname]?.captureFiles ?? enabled) && mode !== "standalone") window.addEventListener("click", onClick);
     else window.removeEventListener("click", onClick);
   }
-  chrome.storage.local.get({ captureFiles: false, modePref: "auto" }).then(settings => {
+  chrome.storage.local.get({ siteRules: {}, captureFiles: false, modePref: "auto" }).then(settings => {
+    overrides = settings.siteRules || {};
     enabled = settings.captureFiles === true;
     mode = settings.modePref;
     apply();
   });
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local" || (!changes.captureFiles && !changes.modePref)) return;
+    if (area !== "local" || (!changes.captureFiles && !changes.modePref && !changes.siteRules)) return;
+    if (changes.siteRules) overrides = changes.siteRules.newValue || {};
     if (changes.captureFiles) enabled = changes.captureFiles.newValue === true;
     if (changes.modePref) mode = changes.modePref.newValue;
     apply();

@@ -5,6 +5,8 @@
   <meta name="color-scheme" content="light dark" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>uni-dl 拖放下载器</title>
+  <script src="view.js"></script>
+  <script src="manager.js" defer></script>
   <script src="panel.js"></script>
   <script src="filename.js" defer></script>
   <link rel="stylesheet" href="panel.css" />
@@ -54,7 +56,7 @@
           <span class="pill-chip video">视频</span>
           <span class="pill-chip audio">音频</span>
           <span class="pill-chip image">图片</span>
-          中的任意按钮即可框选批量下载，按 <kbd>Esc</kbd> 取消。也可以把按钮直接拖到媒体或帖子上。拖「图片」到普通视频可保存当前帧，拖到动图则保存完整动图。
+          中的任意按钮即可框选批量下载，按 <kbd>Esc</kbd> 取消。拖到媒体上松手即下载，按住 <kbd>Shift</kbd> 选格式，按住 <kbd>Ctrl</kbd> 选保存位置。拖「图片」到普通视频可保存当前帧，拖到动图则保存完整动图。
         </p>
       </div>
       <div class="pref-rows">
@@ -160,13 +162,38 @@
             <button type="button" class="ghost-btn" data-part="timestamp">时间戳</button>
             <button type="button" class="ghost-btn" data-part="date">日期</button>
             <button type="button" class="ghost-btn" data-part="time">时间</button>
+            <button type="button" class="ghost-btn" data-part="author">作者</button>
+            <button type="button" class="ghost-btn" data-part="author_id">作者ID</button>
+            <button type="button" class="ghost-btn" data-part="post_id">作品ID</button>
+            <button type="button" class="ghost-btn" data-part="upload_date">发布日期</button>
+            <button type="button" class="ghost-btn" data-part="resolution">分辨率</button>
+            <button type="button" class="ghost-btn" data-part="duration">时长</button>
             <button id="btn-reset-template" type="button" class="ghost-btn">恢复默认</button>
           </div>
-          <div id="filename-hint" class="hint-text">两种下载模式共用，自动添加扩展名。默认时间戳精确到毫秒。</div>
+          <div id="filename-hint" class="hint-text">两种下载模式共用，自动添加扩展名。时间戳精确到毫秒，缺失的作品信息显示为 unknown。</div>
           <div id="filename-feedback" role="status" class="feedback hidden"></div>
         </form>
       </details>
     </section>
+
+    <details class="surface adv-card" id="rules">
+      <summary class="adv-summary">站点偏好</summary>
+      <div class="adv-body">
+        <div class="manager-bar">
+          <input type="text" id="rule-host" list="known-sites" placeholder="域名，例如 www.bilibili.com" aria-label="站点域名">
+          <datalist id="known-sites"></datalist>
+          <button class="ghost-btn" id="new-site">新增站点</button>
+        </div>
+        <div id="rule-choices" class="manager-bar"></div>
+        <div id="rule-fields" class="rule-grid"></div>
+        <div class="hint-text">只对完整域名生效，留空沿用默认值。本机格式需要 FFmpeg。全局关闭 Cookie 透传后，站点也无法开启。</div>
+        <div class="manager-bar">
+          <span id="rule-feedback" role="status" class="hint-text"></span>
+          <button class="ghost-btn" id="delete-rule">移除偏好</button>
+          <button class="btn secondary sm" id="save-rule">保存站点偏好</button>
+        </div>
+      </div>
+    </details>
 
     <section class="surface batch-card">
       <div class="card-head">
@@ -204,8 +231,33 @@
           <span id="active-badge" class="count-pill hidden">0</span>
           <span id="task-bulk"></span>
         </div>
-        <button id="btn-clear-done" class="ghost-btn" type="button">清空已完成</button>
+        <div class="manager-bar">
+          <button id="btn-clear-done" class="ghost-btn" type="button">清空已完成</button>
+          <button id="toggle-history" class="btn secondary sm" type="button" aria-expanded="false" aria-controls="library">下载记录</button>
+        </div>
       </div>
+      <section class="surface hidden" id="library" aria-label="下载记录">
+        <div class="manager-bar">
+          <input type="search" id="history-search" placeholder="搜索标题、文件名或路径" aria-label="搜索记录">
+          <select id="history-days" aria-label="下载时间"><option value="">全部时间</option><option value="1">今天</option><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
+          <select id="history-host" aria-label="来源站点"><option value="">全部站点</option></select>
+          <select id="history-kind" aria-label="文件类型"><option value="">全部类型</option><option>视频</option><option>音频</option><option>图片</option><option>文件</option></select>
+          <select id="history-state" aria-label="任务状态"><option value="">全部状态</option><option>已完成</option><option>进行中</option><option>失败</option><option>已取消</option><option>文件缺失</option></select>
+        </div>
+        <div class="manager-bar">
+          <span class="hint-text" id="history-note" role="status"></span>
+          <button class="ghost-btn" id="retry-history">重试失败项</button>
+          <button class="ghost-btn" id="clear-missing">清理缺失记录</button>
+          <button class="ghost-btn" id="reload-history">刷新</button>
+        </div>
+        <div id="history-list"></div>
+        <div class="manager-bar">
+          <label class="hint-text">每个引擎保留
+            <select id="history-limit"><option>30</option><option>100</option><option>200</option></select> 条历史
+          </label>
+          <span class="hint-text">仅清理记录，保留磁盘文件</span>
+        </div>
+      </section>
       <div id="task-feedback" role="status" class="feedback hidden"></div>
       <div id="task-list" class="task-list">
         <div class="empty-state">暂无下载任务</div>
@@ -246,12 +298,21 @@
           </span>
         </label>
         <div class="adv-footer">
-          <span class="hint-text">安装可选本机加速：<code>uv tool install git+https://github.com/kkchara/uni-dl.git</code> → <code>udl autostart enable</code></span>
+          <span class="hint-text">从 <a href="https://github.com/kkchara/uni-dl/releases/latest" target="_blank" rel="noreferrer">GitHub Release</a> 安装与扩展配套的本机加速</span>
           <button id="btn-save-settings" class="btn secondary sm" type="button">保存并重测</button>
         </div>
       </div>
     </details>
   </main>
 
+  <dialog id="saved-file" class="surface" aria-label="文件已保存">
+    <strong>文件已保存</strong>
+    <p class="hint-text"></p>
+    <form method="dialog" class="manager-bar">
+      <button class="ghost-btn" value="cancel">取消</button>
+      <button class="btn secondary sm" value="again">重新下载</button>
+      <button autofocus class="btn primary sm" value="show">查看文件</button>
+    </form>
+  </dialog>
 </body>
 </html>

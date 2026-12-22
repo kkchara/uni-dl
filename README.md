@@ -45,6 +45,7 @@ Drag **Image** onto an individual image to save only that original image. Drag i
 ### 1. Drag-to-Element & Marquee Batch Downloading
 - **Three intent-driven buttons (`Video` / `Audio` / `Image`)** in an isolated Shadow-DOM dock (zero page footprint and zero polling when closed).
 - **Pre-drop target confirmation**: corners highlight the exact matched target with live metadata (image resolution, video dimensions/duration, gallery count, or Ugoira frame count) before release. Action controls (like, reply, share, navigation) and blank margins are ignored so accidental drops never trigger downloads.
+- **Embedded players** support direct targeting through nested same-origin frames. For cross-origin frames, Video and Audio can use recognized embed URLs. If the dock cannot identify the player, open the original page or choose a stream in the drawer. To capture a frame, drag Image onto the playing video on the original page.
 - **Marquee multi-select**: click any button to dim the page and drag a selection rectangle across multiple media elements; intersecting items highlight and number cleanly, deduplicated per selection (`Esc` or right-click to cancel).
 - **Grouped batch progress & one-click retry**: galleries and marquee selections group under one expandable progress row; if individual items fail, click **Retry Failed** without re-downloading completed items.
 - **Drag-to-cancel & fading trails**: dragging turns the dock and open drawer into a translucent cancel zone (drop back or press `Esc` to cancel); trail colors match the active button and respect `prefers-reduced-motion`.
@@ -122,6 +123,15 @@ After script installation, run `udl ext --guide` to open the same local guide. U
 
 ---
 
+## Download controls and local distribution
+
+- Drop as usual for immediate downloads. Hold **Shift** on release to choose format, quality and destination. Hold **Ctrl** or **⌘** to choose a folder once or use the browser's Save As dialog. Custom conversions and available quality estimates depend on the matching local service and the source.
+- Repeated drops locate active jobs or offer to reveal or download an existing file again. Expand a batch to retry failed items or copy their links. Pasted links do not automatically forward browser cookies. Retry links expire with the browser session.
+- Filter download history by name, path, date, site, media type and status. Cleaning missing records leaves downloaded files untouched. Only the local service generates file previews.
+- Site preferences use exact hostnames. Along with filename and folder templates they cover formats, quality, cookie forwarding, sniffing and file interception. Templates also support `{author}`, `{author_id}`, `{post_id}`, `{upload_date}`, `{resolution}` and `{duration}`. Missing fields render as `unknown`.
+- Windows Setup uses `%LOCALAPPDATA%\uni-dl\extension` by default. Use `udl ext --path` to check the bound folder. Reopen Setup to check releases, reinstall, roll back to a cached version or uninstall the service. Rollback pauses automatic updates. Reload the unpacked extension in the browser after updates.
+- On Windows, `python scripts/build_release.py --tag v0.6.0` builds matched ZIPs, a wheel, Setup and checksums in `dist/release`. Use the tag matching the project version. The Release workflow creates a GitHub draft on version tags. Python package indexes still supply upstream dependencies.
+
 ## CLI Usage
 
 ```bash
@@ -145,7 +155,7 @@ udl probe "https://x.com/user/status/123" "https://v.douyin.com/abc/"
 udl serve --bg | --status | --stop
 udl doctor
 udl update              # Update uni-dl, synced extension folder, yt-dlp, gallery-dl, curl-cffi, rich
-udl update --check      # Check current vs. latest GitHub / PyPI versions
+udl update --check      # Check GitHub releases and upstream dependency versions
 udl update --deps       # Quickly upgrade yt-dlp / gallery-dl when site extractors change
 udl update --ext-dir <path> # Bind an unpacked extension directory for automatic syncing
 udl config show

@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from dock_scripts import dock_source
+
 
 def _chromium():
     # Ubuntu runners also expose a Chromium snap launcher which can abort
@@ -31,7 +33,7 @@ def test_dock_hit_testing(tmp_path):
         pytest.skip("Chromium not installed")
     # Hit testing, Shadow DOM, PNG encoding and pointer handlers all run in the
     # browser. Extension messages and the decoded video source are simulated.
-    dock = (Path(__file__).parents[1] / "extension/dock.js").read_text(encoding="utf-8")
+    dock = dock_source()
     page = r"""
     <!doctype html><meta charset="utf-8">
     <style>
@@ -228,13 +230,33 @@ def test_dock_hit_testing(tmp_path):
       '<video id="film" title="关注我的评论" data-src="film.mp4"></video>' +
       '<nav><a href="/about"><svg id="menu" width="24" height="24"></svg></a></nav></div>');
     check("art", "image"); check("film", "audio"); check("menu", "image");
-    fixture('<iframe id="frame"></iframe>');
+    // A nested, same-origin frame must use the innermost media, including both borders.
+    fixture('<iframe id="outer" style="border:12px solid;width:300px;height:180px"></iframe>');
+    const outer = document.getElementById("outer");
+    outer.contentDocument.body.style.margin = "0";
+    outer.contentDocument.body.innerHTML = '<iframe style="border:8px solid;width:284px;height:164px"></iframe>';
+    const inner = outer.contentDocument.querySelector("iframe").contentDocument;
+    inner.body.innerHTML = '<video style="width:28px;height:28px;position:absolute;left:128px;top:68px"></video>';
+    Object.defineProperty(inner.querySelector("video"), "currentSrc", {value:"https://cdn.test/nested.mp4"});
+    check("outer", "video");
+
+    // Neither blocked case may fall through to the surrounding X post.
+    useSite("https://x.com/home");
+    fixture('<article><a href="/user/status/123">Post</a><video data-src="wrong.mp4"></video>' +
+      '<iframe id="frame" style="background-image:url(https://cdn.test/wrong.jpg)"></iframe></article>');
     const frame = document.getElementById("frame");
     let source = "https://www.youtube.com/embed/clip-id";
     Object.defineProperties(frame, {contentDocument: {value: null}, src: {get: () => source}});
     check("frame", "video");
+    const frameHint = mode => {
+      check("frame", mode);
+      return [panel.getElementById("ghost").textContent.includes("松手下载"),
+        panel.getElementById("toast-title").textContent, panel.getElementById("toast-sub").textContent];
+    };
+    seen.frameCapture = frameHint("image");
     source = "https://accounts.test/signup";
-    check("frame", "audio");
+    seen.unrecognized = frameHint("audio");
+    useSite("https://media.test/");
     fixture('<video data-src="another.mp4"></video><div class="player" data-video-id="clip-124">' +
       '<video data-src="blob:https://media.test/live"></video><div id="blobCover" class="cover"></div></div>');
     const blob = drop("blobCover", "audio");
@@ -335,6 +357,19 @@ def test_dock_hit_testing(tmp_path):
     function trackCapture(canvas) {
       const original = canvas.toDataURL.bind(canvas);
       canvas.toDataURL = (...args) => { pixiv.captures++; return original(...args); };
+    }
+    for (const [host, tag, path] of [
+      ["www.youtube.com", "ytd-video-renderer", "/watch?v=demo"],
+      ["www.bilibili.com", "section.bili-video-card", "/video/BV1abcdef123"],
+      ["www.xiaohongshu.com", "section.note-item", "/explore/0123456789abcdef01234567"],
+      ["www.kuaishou.com", "section.photo-card", "/short-video/abcd"],
+      ["www.youtube.com.example.org", "ytd-video-renderer", "/watch?v=unrelated"]
+    ]) {
+      useSite("https://" + host + "/");
+      const [element, cls] = tag.split(".");
+      fixture('<' + element + ' class="' + (cls || "") + '"><a href="' + path + '">Link</a>' +
+        '<p id="' + host + '">Card title</p></' + element + '>');
+      check(host, "image");
     }
     useSite("https://www.pixiv.net/artworks/111111111");
     fixture('<main><figure><canvas id="artwork" width="480" height="320"></canvas></figure></main>' +
@@ -485,7 +520,11 @@ def test_dock_hit_testing(tmp_path):
     assert hits["first-image"] == ["direct-image", "https://media.test/one.jpg"]
     assert hits["art-image"] == ["direct-image", "https://media.test/art.png"]
     assert hits["film-audio"] == ["media-url", "https://media.test/film.mp4"]
+    assert hits["outer-video"] == ["media-url", "https://cdn.test/nested.mp4"]
     assert hits["frame-video"] == ["permalink", "https://www.youtube.com/embed/clip-id"]
+    assert hits["frame-image"] is None
+    assert hits["frameCapture"] == [False, "无法读取嵌入画面", "请打开原视频页，播放后再截帧"]
+    assert hits["unrecognized"] == [False, "未识别嵌入媒体", "请打开原播放页，或展开工具条手动选择媒体流"]
     assert hits["shield-image"] == ["direct-image", "https://media.test/thumbnail.jpg"]
     assert hits["tweet-image"] == hits["tweet-audio"] == ["permalink", "https://x.com/test/status/1234"]
     assert hits["gifText-image"] == ["permalink", "https://x.com/test/status/9876"]
@@ -502,6 +541,15 @@ def test_dock_hit_testing(tmp_path):
     assert hits["indexedGif"] == ["image", "gif-video", 2, "https://x.com/test/status/9878"]
     assert hits["douyin-audio"] == ["permalink", "https://www.douyin.com/video/123456789012345678"]
     assert hits["note-image"] == ["permalink", "https://www.xiaohongshu.com/explore/" + "a" * 24]
+    for host, path in (
+        ("www.youtube.com", "/watch?v=demo"),
+        ("www.bilibili.com", "/video/BV1abcdef123"),
+        ("www.xiaohongshu.com", "/explore/0123456789abcdef01234567"),
+        ("www.kuaishou.com", "/short-video/abcd"),
+    ):
+        assert hits[host + "-image"] == ["permalink", "https://" + host + path]
+    assert hits["www.youtube.com.example.org-image"] is None
+
     pixiv = hits["pixiv"]
     assert pixiv["captures"] == 0
     assert pixiv["artwork"] == pixiv["shielded"] == {

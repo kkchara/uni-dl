@@ -44,7 +44,7 @@ def _format_selector(req: DownloadRequest) -> str:
         h = int(q)
     else:
         return "bv*+ba/b"
-    return f"bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+    return f"bv*[height<={h}]+ba/b[height<={h}]"
 
 
 def build_command(req: DownloadRequest, out_dir: Path) -> list[str]:
@@ -76,9 +76,9 @@ def build_command(req: DownloadRequest, out_dir: Path) -> list[str]:
         rt_name, rt_path = js_rt
         cmd.extend(["--js-runtimes", f"{rt_name}:{rt_path}"])
 
-    if req.audio_only:
+    if req.audio_only and not req.output_format:
         cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "0"])
-    elif req.prefer_mp4:
+    elif req.prefer_mp4 and not req.audio_only:
         cmd.extend(["--merge-output-format", "mp4"])
 
     if req.embed_metadata:
@@ -99,6 +99,9 @@ def build_command(req: DownloadRequest, out_dir: Path) -> list[str]:
     if req.user_agent:
         cmd.extend(["--user-agent", req.user_agent])
 
+    if any("{" + key + "}" in req.filename_template + req.folder_template
+           for key in ("author", "author_id", "post_id", "duration", "resolution", "upload_date")):
+        cmd.extend(["--print", "before_dl:udl_meta:%(.{uploader,uploader_id,channel,id,upload_date,resolution,duration})j"])
     if req.extra_ytdlp_args:
         cmd.extend(req.extra_ytdlp_args)
 
@@ -166,6 +169,16 @@ def _download(
             if not line:
                 continue
             last_line = line
+            if line.startswith("udl_meta:"):
+                info = json.loads(line[9:])
+                for key, value in {
+                    "author": info.get("uploader") or info.get("channel"), "author_id": info.get("uploader_id"),
+                    "post_id": info.get("id"), "upload_date": info.get("upload_date"),
+                    "resolution": info.get("resolution"), "duration": info.get("duration"),
+                }.items():
+                    if value:
+                        req.metadata[key] = str(value)
+                continue
             if line.startswith(_FILE_MARKER):
                 metadata, _, fpath = line[len(_FILE_MARKER):].rpartition("\t")
                 if fpath and Path(fpath).is_file():

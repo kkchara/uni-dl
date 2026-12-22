@@ -321,11 +321,40 @@ def _cmd_ext(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="udl ext", description="查看或打开配套 Chrome/Edge 浏览器插件目录")
     p.add_argument("--open", action="store_true", help="在文件管理器中直接打开扩展目录")
     p.add_argument("--path", action="store_true", help="仅输出扩展目录路径")
+    p.add_argument("--sync", action="store_true", help="同步到固定扩展目录，保留已绑定的自定义目录")
+    p.add_argument("--wheel", default="", help=argparse.SUPPRESS)
+    p.add_argument("--rollback", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--saved-wheel", choices=("current", "previous"), help=argparse.SUPPRESS)
     p.add_argument("--guide", action="store_true", help="在浏览器中打开本机安装指引")
     p.add_argument("--guide-url", action="store_true", help="仅输出本机安装指引网址")
     args = p.parse_args(argv)
 
     cfg = load_config()
+    if args.saved_wheel or args.sync:
+        from . import __version__, releases
+        try:
+            if args.saved_wheel:
+                print(releases.saved_wheel(args.saved_wheel))
+                return 0
+            source = updater.find_bundled_extension_dir()
+            if not source:
+                raise ValueError("未找到随附的浏览器扩展")
+            if source.name == "_extension" and updater.find_editable_repo_root() is None:
+                stable = releases.app_dir() / "extension"
+                target = Path(cfg.extension_dir).expanduser().resolve() if cfg.extension_dir else stable
+                if target == source:
+                    target = stable
+                if not (target / ".git").exists() and not (target.parent / ".git").exists():
+                    if not updater.is_firefox_extension_dir(target) and (not args.rollback or target == stable):
+                        updater.sync_extension_files(source, target, rollback=args.rollback)
+                    cfg = update_config({"extension_dir": str(target)})
+                if args.wheel:
+                    releases.record_install(Path(args.wheel), __version__)
+                if args.rollback:
+                    cfg = update_config({"auto_update_on_start": False})
+        except (ValueError, OSError) as exc:
+            console.print(f"[red]{exc}[/red]")
+            return 1
     if args.guide or args.guide_url:
         if cfg.host not in {"127.0.0.1", "localhost"} or not autostart.daemon_status(cfg)["running"]:
             console.print("[red]请先用 udl serve --bg 在本机回环地址启动服务。[/red]")
@@ -656,7 +685,12 @@ def _cmd_update(argv: list[str]) -> int:
     do_self = (not explicit_subset) or args.only_self
     do_ext = (not explicit_subset) or args.ext or args.only_self
 
-    was_running = autostart.daemon_status(cfg)["running"]
+    live = autostart.daemon_status(cfg)
+    was_running = live["running"]
+    if was_running and (do_self or do_deps or args.system) and (
+            live.get("updating") or live.get("active_tasks") or live.get("pending_tasks")):
+        console.print("[yellow]还有运行中或暂停的任务，或服务正在更新。已保留当前版本。[/yellow]")
+        return 1
     all_results: list[updater.UpdateStepResult] = []
     ext_updated = False
     ext_dir = cfg.extension_dir

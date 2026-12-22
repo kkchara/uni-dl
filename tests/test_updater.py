@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from uni_dl import updater
+from uni_dl import extension_files, updater
 
 
 def test_is_newer_version_numeric_and_date_style():
@@ -83,6 +83,13 @@ def test_sync_extension_files_cleans_stale_and_protects_unrelated_dir(tmp_path: 
     assert (other / "notes.txt").is_file()
 
 
+def test_extension_manifest_with_invalid_browser_settings(tmp_path):
+    (tmp_path / "manifest.json").write_text('{"browser_specific_settings":"invalid"}', encoding="utf8")
+    assert not updater.is_firefox_extension_dir(tmp_path)
+    assert not updater.is_unidl_extension_dir(tmp_path)
+    assert updater.read_extension_version(tmp_path) == ""
+
+
 def test_extract_extension_zip_blocks_zip_slip_and_syncs_valid_zip(tmp_path: Path):
     bad_zip = tmp_path / "bad.zip"
     with zipfile.ZipFile(bad_zip, "w") as zf:
@@ -94,11 +101,15 @@ def test_extract_extension_zip_blocks_zip_slip_and_syncs_valid_zip(tmp_path: Pat
     with zipfile.ZipFile(good_zip, "w") as zf:
         zf.writestr("uni-dl-ext/manifest.json", json.dumps({"name": "uni-dl 拖放下载器", "version": "0.6.0"}))
         zf.writestr("uni-dl-ext/dock.js", "console.log('ok');")
+        zf.writestr("uni-dl-ext/dock/cards.js", "// card rules")
+        zf.writestr("uni-dl-ext/sites/generic.js", "// generic parser")
     dest = tmp_path / "out_good"
     ver, count = updater.extract_extension_zip_safely(good_zip, dest)
     assert ver == "0.6.0"
-    assert count == 2
+    assert count == 4
     assert (dest / "dock.js").is_file()
+    assert (dest / "dock/cards.js").read_bytes() == b"// card rules"
+    assert (dest / "sites/generic.js").read_bytes() == b"// generic parser"
 
 
 def test_upgrade_extension_syncs_custom_dir_from_bundled(tmp_path: Path, monkeypatch):
@@ -149,7 +160,7 @@ def test_sync_preserves_legacy_user_files_and_rolls_back_failed_install(tmp_path
             updater.sync_extension_files(src, dest)
     assert (dest / "dock.js").read_text() == "1.0"
     assert updater.read_extension_version(dest) == "1.0"
-    assert not (dest / updater._FILE_INDEX).exists()
+    assert not (dest / extension_files._FILE_INDEX).exists()
     updater.sync_extension_files(src, dest)
     assert (dest / "notes.txt").read_text() == "personal"
     assert (dest / "dock.js").read_text() == "2.0"

@@ -4,7 +4,9 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { setImmediate as flush, setTimeout as wait } from "node:timers/promises";
 import "../extension/filename.js";
+import { detectPlatform, extractStandalone, pageStateReader } from "../extension/standalone.js";
 
+const { content_scripts } = JSON.parse(readFileSync(new URL("../extension/manifest.json", import.meta.url)));
 const pageUrl = "https://page.test/watch";
 const mediaUrl = "https://media.test/clip.mp4";
 const stream = { url: "https://media.test/live", kind: "hls", mime: "application/vnd.apple.mpegurl" };
@@ -43,7 +45,7 @@ async function setup(t, options = {}, existingDownloads = [], browser = {}) {
   t.mock.method(globalThis, "setTimeout", (...args) => timer(...args).unref());
   const api = globalThis.chrome = {
     runtime: {
-      getManifest: () => ({ version: "0.5.1", ...browser.manifest }),
+      getManifest: () => ({ version: "0.5.1", content_scripts, ...browser.manifest }),
       getURL: (path) => "chrome-extension://mock/" + path.replace(/^\//, ""),
       onInstalled: { addListener(fn) { (browser.installed ||= []).push(fn); } },
       onStartup: { addListener(fn) { startup = fn; } },
@@ -475,9 +477,13 @@ test("action supplies the saved theme on first toggle and after reinjection", as
     if (toggles.length === 1) throw new Error("tab needs injection");
     return { ok: true };
   };
-  api.scripting = { executeScript: noop };
+  const injected = [];
+  api.scripting = { executeScript: async options => injected.push(options) };
   clickAction(tab);
   await flush();
+  const files = content_scripts.find(group => group.js.includes("dock.js")).js;
+  assert.deepEqual(injected, [{ target: { tabId: tab.id }, files }]);
+  assert.ok(!files.includes("file_links.js"));
   const expected = { type: "UNIDL_TOGGLE_DOCK", theme: "dark", dockPos };
   assert.deepEqual(toggles, [expected, expected]);
   await send("UNIDL_OPEN_PANEL");
@@ -602,7 +608,7 @@ for (const modePref of ["standalone", "local"]) {
       { targetKind: "page", pageUrl: art, url: art }
     ];
     for (const pick of picks) {
-      const result = await drop({ mode: "image", ...pick });
+      const result = await drop({ mode: "image", forceDownload: true, ...pick });
       assert.equal(result.ok, true, result.error);
     }
     assert.ok(!requests.some(r => r.url.endsWith("/api/save-data")));
@@ -645,7 +651,7 @@ test("auto mode keeps the Ugoira selection if the daemon goes offline before sub
   const { drop, downloads, messages } = await setup(t, { modePref: "auto" }, [], { pixiv });
   const original = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
-    if (url.endsWith("/api/download")) throw new TypeError("offline");
+    if (url.endsWith("/api/health")) throw new TypeError("offline");
     return original(url, init);
   };
   const result = await drop({ mode: "image", targetKind: "canvas", pageUrl: art, pixivId: "12345" });
@@ -879,8 +885,9 @@ test("native pause, speed, bulk controls, clearing history and cancel while paus
   const { drop, send, browsers, changed, downloads } = await setup(t);
   const payload = { mode: "video", targetKind: "media-url", url: mediaUrl };
   await drop(payload);
-  await drop(payload);
-  assert.equal(downloads.length, 2); // no duplicate detection
+  assert.equal((await drop(payload)).duplicate, "active");
+  await drop({ ...payload, forceDownload: true });
+  assert.equal(downloads.length, 2);
   const first = browsers.get(1);
   Object.assign(first, { bytesReceived: 512, totalBytes: 4096 });
   let info = await send("UNIDL_GET_STATE");
@@ -1181,4 +1188,178 @@ test("frame and X player drops cannot widen to other videos", async t => {
     player: "video", topUrl: pageUrl, documentUrl: pageUrl, mediaId: "9950", otherPlayers: true
   } })).ok);
   assert.deepEqual(downloads.map(item => item.url), [url, mediaUrl, protectedClip]);
+});
+
+test("site adapters read only the expected document and retain their standalone routes", async () => {
+  const note = "0123456789abcdef01234567";
+  const cases = [
+    ["bilibili", "https://www.bilibili.com/video/BV1abcdef123", {
+      __INITIAL_STATE__: { bvid: "BV1abcdef123" },
+      __playinfo__: { data: { durl: [{ url: mediaUrl }] } }
+    }],
+    ["kuaishou", "https://www.kuaishou.com/short-video/abcd", {
+      __APOLLO_STATE__: { defaultClient: { "VisionVideoDetailPhoto:abcd": { photoUrl: mediaUrl } } }
+    }],
+    ["xiaohongshu", "https://www.xiaohongshu.com/explore/" + note, {
+      __INITIAL_STATE__: { note: { noteDetailMap: { [note]: { note: {
+        type: "video", video: { media: { stream: { h264: [{ masterUrl: mediaUrl }] } } }
+      } } } } }
+    }]
+  ];
+  for (const [platform, url, window] of cases) {
+    assert.equal(detectPlatform(url), platform);
+    // executeScript serializes the function without the module's lexical scope.
+    const func = pageStateReader(platform);
+    const read = expected => runInNewContext("("+func.toString()+")(expected)", {
+      location: new URL(url), window, expected
+    });
+    assert.equal(read(url + "/another"), null);
+    const result = await extractStandalone(platform, url, "video", { liveState: read(url) });
+    assert.equal(result.platform, platform);
+    assert.equal(result.items[0].url, mediaUrl);
+    if (platform === "bilibili") {
+      window.__INITIAL_STATE__.bvid = "BV1otherpost";
+      assert.equal(read(url), null);
+    }
+  }
+  assert.equal(pageStateReader("youtube"), null);
+});
+
+test("standalone dispatch preserves Douyin fallback, ambiguous players and generic HTML handling", async t => {
+  const url = "https://www.douyin.com/video/123456789012345678";
+  const blocked = async () => { throw new Error("limited"); };
+  const sniffed = [{ kind: "video", url: mediaUrl }];
+  const opts = { fetchTextWithHeaders: blocked, sniffed };
+  const result = await extractStandalone("douyin", url, "audio", opts);
+  assert.equal(result.items[0].url, mediaUrl);
+  assert.equal(result.items[0].extractAudio, true);
+  sniffed.push({ kind: "video", url: "https://cdn.test/other.mp4" });
+  await assert.rejects(extractStandalone("douyin", url, "video", opts), { name: "StreamSelectionError" });
+  const headers = { "Content-Type": "text/html" };
+  t.mock.method(globalThis, "fetch", async () =>
+    new Response('<meta property="og:video" content="' + mediaUrl + '">', { headers }));
+  const generic = await extractStandalone("generic", pageUrl, "video", {});
+  assert.equal(generic.items[0].url, mediaUrl);
+  t.mock.method(globalThis, "fetch", async () => new Response("no media", { headers }));
+  await assert.rejects(extractStandalone("youtube", "https://www.youtube.com/embed/a", "video", {}), /youtube/);
+});
+
+test("independent mode never polls localhost and three panel reads share one authenticated queue fetch", async t => {
+  const { send, requests, state } = await setup(t);
+  await Promise.all([false, true, true].map(force => send("UNIDL_GET_STATE", { force })));
+  assert.equal(requests.filter(r => r.url.includes("/api/health")).length, 0);
+  state.modePref = "auto";
+  await Promise.all([1, 2, 3].map(() => send("UNIDL_GET_STATE", { passive: true })));
+  await send("UNIDL_GET_STATE", { passive: true });
+  assert.equal(requests.filter(r => r.url.endsWith("/api/health")).length, 1);
+  assert.equal(requests.filter(r => r.url.endsWith("/api/tasks")).length, 1);
+});
+
+test("concurrent drops coalesce, saved files prompt, removed files start again, and Ctrl requests saveAs", async t => {
+  const { drop, downloads, changed, browsers } = await setup(t);
+  const image = { mode: "image", targetKind: "direct-image", url: "https://cdn.test/media.jpg" };
+  const both = await Promise.all([drop(image), drop(image)]);
+  assert.ok(both.some(r => r.duplicate === "active"));
+  assert.equal(downloads.length, 1);
+  Object.assign(browsers.get(1), { state: "complete", exists: true, filename: "folder/picture.jpg" });
+  changed({ id: 1, state: { current: "complete" } });
+  await flush();
+  const completed = await drop(image);
+  assert.equal(completed.duplicate, "saved");
+  assert.deepEqual(completed.existing.files, ["folder/picture.jpg"]);
+  browsers.get(1).exists = false;
+  await drop(image);
+  assert.equal(downloads.length, 2);
+  await drop({ ...image, options: { chooseDir: true } });
+  assert.equal(downloads[2].saveAs, true);
+});
+
+test("lost local acknowledgement uses receipt and never launches a second browser task", async t => {
+  let count = 0, receipt;
+  const browser = { health: { download_options: true }, local: (path, init) => {
+    const body = JSON.parse(init.body || "{}");
+    if (path === "history") return Response.json({ ok: true, tasks: [] });
+    if (path === "download") {
+      count++;
+      receipt = body.request_id;
+      throw new TypeError("Failed to fetch");
+    }
+    if (path === "receipt" && receipt && body.request_id === receipt) {
+      return Response.json({ ok:true, tasks: [{id:"112233445566", status:"queued"}] });
+    }
+    throw Error(path);
+  }};
+  const { drop, downloads } = await setup(t, {modePref:"auto"}, [], browser);
+  const result = await drop({ mode:"video", targetKind:"media-url", url:mediaUrl });
+  assert.equal(result.modeUsed, "boost", result.error);
+  assert.equal(count, 1);
+  assert.equal(downloads.length, 0);
+});
+
+test("empty receipt replays the same request id and uncertain legacy delivery stays out of browser", async t => {
+  const ids = [];
+  const browser = { health: { download_options: true }, local: (path, init) => {
+    if (["history","receipt"].includes(path)) return Response.json({ok:true,tasks:[]});
+    if (path === "download") ids.push(JSON.parse(init.body).request_id);
+    if (ids.length === 2) return Response.json({ok:true,count:1});
+    throw new TypeError("offline");
+  }};
+  const { send, drop, downloads } = await setup(t, {modePref:"auto"}, [], browser);
+  const payload = { mode:"video", targetKind:"media-url", url:mediaUrl };
+  assert.equal((await drop(payload)).modeUsed, "boost");
+  assert.ok(ids[0] && ids[0] === ids[1]);
+  browser.health.download_options = false;
+  await send("UNIDL_GET_STATE", {force:true});
+  assert.match((await drop(payload)).error, /回执/);
+  assert.equal(downloads.length,0);
+});
+
+test("per-site format and folder apply to drops and batch parsing never sends cookies", async t => {
+  const jobs = [];
+  const browser = { health:{ download_options:true }, local: (path, init) => {
+    if (path === "history") return Response.json({ok:true, tasks:[]});
+    if (path === "parse") return Response.json({ok:true, urls:["https://a.test/a.mp4","https://b.test/b.mp4"]});
+    if (path === "download") {
+      jobs.push(JSON.parse(init.body));
+      return Response.json({ok:true,tasks:[{id:String(jobs.length),status:"queued"}],count:1});
+    }
+    throw Error(path);
+  }};
+  const { send, drop, api } = await setup(t,{modePref:"auto"},[],browser);
+  let reads = 0;
+  api.cookies.getAll = async () => { reads++; return []; };
+  const prefs = { imageFormat:"webp", cookies:false, folderTemplate:"{author}", filenameTemplate:"{post_id}_{title}" };
+  assert.ok((await send("UNIDL_SITE_RULE",{host:new URL(pageUrl).hostname, rule:prefs})).ok);
+  assert.ok((await drop({mode:"image", targetKind:"direct-image", url:"https://cdn.test/x.png"})).ok);
+  assert.equal(jobs[0].output_format, "webp");
+  assert.equal(jobs[0].as_gif, false);
+  assert.equal(jobs[0].folder_template, "{author}");
+  assert.equal(jobs[0].filename_template, "{post_id}_{title}");
+  assert.ok((await send("UNIDL_BATCH",{payload:{mode:"video",text:"BV1xxx some share text"}})).ok);
+  assert.equal(jobs.length,3);
+  assert.ok(jobs.every(t => t.allow_cookies === false && !t.cookies.length));
+  assert.equal(reads,0);
+});
+
+test("batch preserves the failed URL and retry-local never repeats a successful member", async t => {
+  const failure = "https://page.test/unknown?sig=private";
+  const { send, downloads, state, changed, browsers, requests } = await setup(t);
+  const batch = await send("UNIDL_BATCH", {payload:{mode:"video",text:mediaUrl + "\n" + failure}});
+  assert.ok(batch.ok, batch.error);
+  assert.equal(downloads.length, 1);
+  Object.assign(browsers.get(1), { state:"complete" });
+  changed({id:1,state:{current:"complete"}});
+  await flush();
+  const [group] = (await send("UNIDL_GET_STATE")).tasks;
+  assert.ok(group.batch && group.partial && group.can_retry && group.failedLinks);
+  assert.equal(group.children.length,2);
+  const data = {source:"gallery",id:group.id};
+  assert.deepEqual((await send("UNIDL_TASK_ACTION",{...data,action:"links"})).links,[failure]);
+  assert.ok(!JSON.stringify(state).includes("sig=private"));
+  state.modePref="auto";
+  await send("UNIDL_TASK_ACTION",{...data,action:"retry-local"});
+  const jobs=requests.filter(r=>r.url.endsWith("/api/download")).map(r=>JSON.parse(r.body));
+  assert.deepEqual(jobs.map(j=>j.url),[failure]);
+  assert.equal(jobs[0].allow_cookies,false);
+  assert.equal(downloads.length,1);
 });

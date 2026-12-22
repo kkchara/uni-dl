@@ -8,6 +8,8 @@ on:
       - 'src/uni_dl/setup/install.js'
       - 'src/uni_dl/setup/mark.webp'
       - 'extension/dock.js'
+      - 'extension/dock/**'
+      - 'extension/view.js'
       - 'extension/mp4_audio.js'
       - 'extension/manifest.json'
       - '.github/workflows/pages.yml'

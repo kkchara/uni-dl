@@ -18,6 +18,7 @@ function summary(group) {
     .filter(Boolean).join(" · ");
   return {
     id, title, created_at, status, message, source: "gallery", progress: done * 100 / total, partial: !!(done && failed),
+    batch: !!group.batch, failedLinks: slots.some(s => s.status === "failed" && s.job?.payload?.url),
     unsubmitted, can_retry: !left && slots.some(s => s.status === "failed" && s.job),
     error: failed ? message + " · 请在任务列表查看" : ""
   };
@@ -73,9 +74,10 @@ export class GalleryQueue {
     return group;
   }
 
-  clear(keep = 0) {
+  clear(keep = 0, completedOnly = false) {
     for (const g of [...this.groups.values()].reverse()) {
-      if (!terminal(summary(g).status) || keep-- > 0) continue;
+      const { status } = summary(g);
+      if (!terminal(status) || (completedOnly && status !== "done") || keep-- > 0) continue;
       this.groups.delete(g.id);
       for (const s of g.slots) this.members.delete(s.id);
     }
@@ -153,8 +155,9 @@ export class GalleryQueue {
     }
   }
 
-  async submit(tabId, jobs) {
-    const group = this.create(tabId, "图集", jobs.length);
+  async submit(tabId, jobs, batch = false) {
+    const group = this.create(tabId, batch ? "批量下载" : "图集", jobs.length);
+    group.batch = batch;
     group.slots = jobs.map(job => ({ job, status: "waiting" }));
     await this.pump(group);
     return summary(group);
@@ -184,11 +187,37 @@ export class GalleryQueue {
     }
   }
 
-  async retry(id) {
+  // Replace a multi-file link with its individual transfers in the same
+  // group, so retrying one child never downloads its siblings again.
+  expand({ group, slot }, jobs) {
+    const at = group.slots.indexOf(slot);
+    group.slots.splice(at, 1, ...jobs.map(job => ({ job, status: "waiting" })));
+    group.total += jobs.length - 1;
+    group.title = (group.batch ? "批量下载" : "图集") + " · " + group.total + " 项";
+    this.save();
+  }
+
+  failedLinks(id) {
+    const slots = this.groups.get(id)?.slots || [];
+    return [...new Set(slots.filter(s => s.status === "failed").map(s => s.job?.payload?.url).filter(Boolean))];
+  }
+
+  async retry(id, local) {
     const group = this.groups.get(id);
     if (!group || !summary(group).can_retry) throw new Error("没有可重试的失败项");
     const failed = group.slots.filter(s => s.status === "failed" && s.job);
-    for (const slot of failed) slot.status = "waiting";
+    for (const slot of failed) {
+      if (local && slot.source !== "boost" && slot.job.payload?.url) {
+        this.members.delete(slot.id);
+        delete slot.id;
+        slot.source = "boost";
+        slot.resubmit = true;
+        slot.job.modePref = "local";
+        slot.job.endpoint = local.endpoint;
+        slot.job.useLocal = true;
+      }
+      slot.status = "waiting";
+    }
     group.notified = false;
     await this.pump(group);
     return { ok: true, detail: `已重试 ${failed.length} 个失败项` };
@@ -214,7 +243,7 @@ export class GalleryQueue {
       group.slots.forEach((s, i) => {
         if (terminal(s.status) && !shown.has(s.id)) {
           children.push({
-            title: s.title || `第 ${i + 1} 项`, status: s.status, id: s.id, source: s.source,
+            title: s.title || s.job?.payload?.url?.split(/[?#]/)[0] || `第 ${i + 1} 项`, status: s.status, id: s.id, source: s.source,
             error: s.error, files: s.files, downloadId: s.downloadId
           });
         }

@@ -9,9 +9,7 @@ import ipaddress
 import json
 import os
 import re
-import shutil
-import subprocess
-import sys
+import tempfile
 import threading
 import time
 from dataclasses import replace
@@ -21,9 +19,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from . import APP_NAME, __version__, router
+from . import APP_NAME, __version__, desktop, library, router
 from .config import CONFIG_FILE, Config, update_config
-from .engines.base import NO_WINDOW_FLAGS, DownloadRequest, sanitize_filename, write_unique_bytes
+from .engines.base import DownloadRequest, convert_output, output_format, publish_file, sanitize_filename, write_unique_bytes
 from .engines.direct_engine import FILE_EXTS
 from .filenames import bind_template, clean_title, prepare_template, render_stem
 from .queue_mgr import QueueManager
@@ -43,88 +41,6 @@ def _is_allowed_origin(origin: str) -> bool:
     return _is_extension_origin(origin) or bool(
         re.fullmatch(r"http://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?", origin)
     )
-
-
-def _open_directory(path: str) -> None:
-    p = Path(path).expanduser().resolve()
-    p.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "win32":
-        os.startfile(str(p))  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(p)])
-    elif shutil.which("xdg-open"):
-        subprocess.Popen(["xdg-open", str(p)])
-    else:
-        raise RuntimeError("未找到 xdg-open，请手动打开目录：" + str(p))
-
-
-def _reveal_in_file_manager(target_path: str, fallback_dir: str = "") -> str:
-    """Open the OS file manager and select/highlight the downloaded file when possible."""
-    candidate = Path(target_path).expanduser() if target_path else None
-    if candidate and candidate.is_file():
-        resolved = candidate.resolve()
-        if sys.platform == "win32":
-            # Pass unquoted /select, followed by quoted path so explorer.exe handles spaces/commas reliably.
-            subprocess.Popen(f'explorer.exe /select,"{resolved}"')
-            return str(resolved)
-        if sys.platform == "darwin":
-            subprocess.Popen(["open", "-R", str(resolved)])
-            return str(resolved)
-        if shutil.which("xdg-open"):
-            subprocess.Popen(["xdg-open", str(resolved.parent)])
-            return str(resolved)
-        raise RuntimeError("未找到 xdg-open，请手动查看：" + str(resolved))
-
-    target_dir = Path(fallback_dir).expanduser() if fallback_dir else (candidate.parent if candidate else None)
-    if target_dir and target_dir.exists():
-        resolved_dir = target_dir.resolve()
-        _open_directory(str(resolved_dir))
-        return str(resolved_dir)
-    raise FileNotFoundError("文件或所在目录已不存在（可能已被移动或删除）")
-
-
-def _pick_directory(initial: str = "", title: str = "选择下载目录") -> str:
-    """Open a native OS directory chooser dialog without flashing a console window."""
-    init = str(Path(initial)) if initial and Path(initial).exists() else ""
-    if sys.platform == "win32":
-        ps = (
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
-            f"$f.Description = '{title.replace(chr(39), '')}'; "
-            "$f.UseDescriptionForTitle = $true; "
-            + (f"$f.SelectedPath = '{init.replace(chr(39), chr(39) * 2)}'; " if init else "")
-            + "$owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; "
-            "if ($f.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $f.SelectedPath }"
-        )
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-STA", "-Command", ps],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=NO_WINDOW_FLAGS,
-            timeout=120,
-            check=False,
-        )
-        return (proc.stdout or "").strip()
-    if sys.platform == "darwin":
-        if not shutil.which("osascript"):
-            raise RuntimeError("未找到 osascript，请直接手动输入目录路径")
-        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
-        script = f'POSIX path of (choose folder with prompt "{safe_title}")'
-        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=120, check=False)
-        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
-    if shutil.which("zenity"):
-        cmd = ["zenity", "--file-selection", "--directory", f"--title={title}"]
-        if init:
-            cmd.append(f"--filename={init.rstrip('/')}/")
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
-        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
-    if shutil.which("kdialog"):
-        proc = subprocess.run(["kdialog", "--getexistingdirectory", init or str(Path.home()), "--title", title], capture_output=True, text=True, timeout=120, check=False)
-        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
-    raise RuntimeError("Linux 下未检测到 zenity 或 kdialog，请直接手动输入目录路径")
 
 
 class UniDLHTTPServer(ThreadingHTTPServer):
@@ -259,6 +175,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                     "app": APP_NAME,
                     "version": __version__,
                     "task_controls": True,
+                    "download_options": True,
                     "auth_required": bool(self.server.config.token),
                     "extension_auto_auth": self._extension_auto_auth(),
                     "auto_update_on_start": bool(self.server.config.auto_update_on_start),
@@ -386,6 +303,32 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "app": APP_NAME})
             return
 
+        if path in ("/api/parse", "/api/history", "/api/preview", "/api/receipt", "/api/formats"):
+            body = self._read_json_body()
+            if body is None:
+                return
+            queue = self.server.queue_mgr
+            try:
+                if path == "/api/parse":
+                    result = {"ok": True, "urls": list(dict.fromkeys(extract_urls(str(body.get("text") or ""))))}
+                elif path == "/api/history":
+                    result = library.history(queue, body)
+                elif path == "/api/preview":
+                    result = {"ok": True, "preview": library.preview(queue, str(body.get("task_id")))}
+                elif path == "/api/receipt":
+                    with self.server.update_lock:
+                        result = {"ok": True, "tasks": queue.receipt(str(body.get("request_id") or ""))}
+                else:
+                    req = DownloadRequest(str(body.get("url") or ""), "", referer=str(body.get("referer") or ""),
+                                          user_agent=str(body.get("user_agent") or ""),
+                                          proxy=self.server.config.effective_proxy(""),
+                                          cookies=body.get("cookies") if isinstance(body.get("cookies"), list) else [])
+                    result = {"ok": True, "formats": library.formats(req)}
+                self._send_json(HTTPStatus.OK, result)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+
         control = re.fullmatch(r"/api/tasks/([a-f0-9]{12})/(pause|resume|retry|refresh|promote)", path)
         if path in ("/api/download", "/api/save-data") or control:
             body = self._read_json_body()
@@ -397,13 +340,22 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                                     {"ok": False, "error": "本机服务正在更新，请稍后重试"})
                     return
                 try:
+                    if not control:
+                        for key in ("request_id", "media_key"):
+                            if not re.fullmatch(r"[A-Za-z0-9_-]{0,96}", str(body.get(key) or "")):
+                                raise ValueError("无效的任务标识")
+                        accepted = self.server.queue_mgr.receipt(str(body.get("request_id") or ""))
+                        if accepted:
+                            self._send_json(HTTPStatus.OK, {"ok": True, "tasks": accepted, "count": len(accepted),
+                                                            "task": accepted[0], "duplicate": True})
+                            return
                     if control:
                         self._handle_task_control(*control.groups(), body)
                     elif path == "/api/download":
                         self._handle_download(body)
                     else:
                         self._handle_save_data(body)
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError, RuntimeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
 
@@ -495,7 +447,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             }
             initial = self.server.config.resolve_output_dir(category)
             try:
-                chosen = _pick_directory(initial=initial, title=titles.get(category, "选择默认下载目录"))
+                chosen = desktop.pick_directory(initial=initial, title=titles.get(category, "选择默认下载目录"))
                 self._send_json(HTTPStatus.OK, {"ok": True, "path": chosen, "canceled": not bool(chosen)})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
@@ -508,7 +460,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             category = str(body.get("category") or "").strip().lower()
             target_dir = self.server.config.resolve_output_dir(category)
             try:
-                _open_directory(target_dir)
+                desktop.open_directory(target_dir)
                 self._send_json(HTTPStatus.OK, {"ok": True, "path": target_dir})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
@@ -567,7 +519,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            opened = _reveal_in_file_manager(target_file, fallback_dir)
+            opened = desktop.reveal_in_file_manager(target_file, fallback_dir)
             self._send_json(HTTPStatus.OK, {"ok": True, "path": opened})
         except FileNotFoundError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
@@ -585,7 +537,15 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
         if template:
             title = re.sub(r"\.(?:jpe?g|png|webp|gif|avif|svg|bmp|ico|heic)$", "", clean_title(title), flags=re.I)
         stem = sanitize_filename(title, max_len=64, fallback="capture")
-        stem = render_stem(bind_template(template, "", page, _selection_index(body), gallery=True), stem)
+        meta = library.metadata(body)
+        stem = render_stem(bind_template(template, "", page, _selection_index(body), gallery=True), stem, metadata=meta)
+        folder = prepare_template(body.get("folder_template", ""), body.get("filename_timestamp", ""))
+        if folder:
+            subdir = out_dir / render_stem(bind_template(folder, "", page), stem, metadata=meta)
+            if not subdir.resolve().is_relative_to(out_dir.resolve()):
+                raise ValueError("子目录超出保存范围")
+            out_dir = subdir
+            out_dir.mkdir(parents=True, exist_ok=True)
 
         svg_text = body.get("svg_text")
         data_url = body.get("data_url")
@@ -614,12 +574,19 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing svg_text or data_url"})
             return
 
-        dest = write_unique_bytes(out_dir / f"{stem}.{ext}", raw_bytes)
+        fmt = output_format(str(body.get("output_format") or ""), "image")
+        if fmt and fmt != ext:
+            with tempfile.TemporaryDirectory(dir=out_dir, prefix=".udl-") as tmp:
+                source = write_unique_bytes(Path(tmp) / f"image.{ext}", raw_bytes)
+                dest = publish_file(convert_output(source, fmt), out_dir / f"{stem}.{fmt}")
+        else:
+            dest = write_unique_bytes(out_dir / f"{stem}.{ext}", raw_bytes)
         rec = self.server.queue_mgr.record_instant_file(
             title=dest.name,
             output_dir=str(out_dir),
             file_path=str(dest),
-            url=page,
+            url=page, request_id=str(body.get("request_id") or ""), media_key=str(body.get("media_key") or ""),
+            source_page=library.source_page(page),
             engine="dom-svg" if ext == "svg" else "dom-image",
             message="已保存到图片目录",
         )
@@ -704,6 +671,11 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                 title_hint = clean_title(title_hint)
         selection = _selection_index(body) if len(urls) == 1 else 0
         gallery = isinstance(body.get("urls"), list) or bool(selection)
+        fmt = output_format(str(body.get("output_format") or ""), "audio" if audio_only else category)
+        if fmt and (as_gif or media_hint == "file"):
+            raise ValueError("此媒体不支持转换格式")
+        folder = prepare_template(body.get("folder_template", ""), body.get("filename_timestamp", ""))
+        allow_cookies = body.get("allow_cookies") is not False
         created = []
         for index, u in enumerate(urls, 1):
             req = DownloadRequest(
@@ -719,13 +691,17 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                 gif_fps=cfg.gif_fps,
                 gif_width=cfg.gif_width,
                 proxy=proxy,
-                cookies_file=cfg.cookies_file if not cookies else "",
-                cookies_browser=cfg.cookies_browser if not cookies else "",
-                cookies=cookies,
+                cookies_file=cfg.cookies_file if allow_cookies and not cookies else "",
+                cookies_browser=cfg.cookies_browser if allow_cookies and not cookies else "",
+                cookies=cookies if allow_cookies else [],
                 referer=referer,
                 user_agent=user_agent,
                 title_hint=title_hint if len(urls) == 1 else "",
                 media_hint=media_hint,
+                request_id=str(body.get("request_id") or ""), media_key=str(body.get("media_key") or ""),
+                output_format=fmt, metadata=library.metadata(body),
+                source_page=library.source_page(str(body.get("source_page") or referer or u)),
+                folder_template=bind_template(folder, referer if not body.get("text") else "", u),
                 filename_template=bind_template(template, referer if not body.get("text") else "", u,
                                                 index if len(urls) > 1 else selection, gallery),
                 extra_ytdlp_args=list(cfg.extra_ytdlp_args),

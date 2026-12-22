@@ -84,9 +84,16 @@ class DownloadRequest:
     transfer_id: str = ""  # Queue-owned identifier for a resumable direct download.
     filename_template: str = ""  # Request metadata bound by the extension API.
 
+    output_format: str = ""
+    request_id: str = ""
+    media_key: str = ""
+    source_page: str = ""
+    metadata: dict[str, str] = field(default_factory=dict)
+    folder_template: str = ""
+
     @property
     def needs_workspace(self) -> bool:
-        return self.audio_only or self.as_gif or bool(self.filename_template)
+        return self.audio_only or self.as_gif or bool(self.filename_template or self.output_format or self.folder_template)
 
 
 @dataclass
@@ -206,7 +213,7 @@ def verify_media(path: Path, ext: str, head: bytes | None = None, *, animated: b
     if head.startswith(b"ID3") and ext in ("aac", "flac", "ts"):
         magic = ext
     if (magic, ext) not in {
-        ("mp4", "m4a"), ("mp4", "m4v"), ("webm", "mkv"), ("ogg", "opus"),
+        ("mp4", "m4a"), ("mp4", "m4v"), ("webm", "mkv"), ("webm", "mka"), ("ogg", "opus"),
         ("jpg", "jpeg"),
     }:
         ext = magic or ext
@@ -299,7 +306,7 @@ def _transcode(
     if cancel and cancel.is_set():
         raise InterruptedError("Download cancelled")
     with _reserve_path(source.with_suffix(suffix)) as out:
-        cmd = [ffmpeg, "-nostdin", "-y", "-v", "error", "-xerror", "-i", str(source), *args, str(out)]
+        cmd = [ffmpeg, "-nostdin", "-y", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", str(source), *args, str(out)]
         with media_process(cmd, cancel, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
             _, err = proc.communicate()
         if cancel and cancel.is_set():
@@ -309,6 +316,59 @@ def _transcode(
         if verify_media(out, suffix[1:], animated=suffix == ".gif") != suffix[1:]:
             raise RuntimeError(f"FFmpeg produced the wrong format for {suffix}")
         return out
+
+
+_AUDIO_FORMATS = {
+    "mp3-320": (".mp3", ["-c:a", "libmp3lame", "-b:a", "320k"]),
+    "mp3-192": (".mp3", ["-c:a", "libmp3lame", "-b:a", "192k"]),
+    "m4a": (".m4a", ["-c:a", "aac", "-b:a", "256k"]),
+    "flac": (".flac", ["-c:a", "flac"]),
+    "copy": (".mka", ["-c:a", "copy"]),
+}
+_IMAGE_FORMATS = {"jpg": ["-q:v", "2"], "png": [], "webp": ["-lossless", "1"]}
+
+
+def output_format(value: str, kind: str) -> str:
+    choices = _AUDIO_FORMATS if kind == "audio" else _IMAGE_FORMATS if kind == "image" else {"mp4"}
+    if value and (kind not in ("audio", "image", "video") or value not in choices):
+        raise ValueError("此媒体不支持所选的输出格式")
+    return value
+
+
+def _static_image(source: Path) -> bool:
+    with source.open("rb") as fp:
+        head = fp.read(32)
+        ext = sniff_magic_ext(head)
+        if ext == "webp":
+            # The VP8X animation flag is independent of the position of the ANIM chunk.
+            return head[12:16] != b"VP8X" or (len(head) > 20 and not head[20] & 2)
+        if ext != "png":
+            return ext == "jpg"
+        # APNG must declare acTL before IDAT, possibly after a large colour profile.
+        fp.seek(8)
+        while len(chunk := fp.read(8)) == 8:
+            if chunk[4:] == b"acTL":
+                return False
+            if chunk[4:] == b"IDAT":
+                return True
+            fp.seek(int.from_bytes(chunk[:4], "big") + 4, os.SEEK_CUR)
+    return False
+
+
+def convert_output(source: Path, fmt: str, cancel: threading.Event | None = None) -> Path:
+    ext = source.suffix.lower()
+    if fmt in _AUDIO_FORMATS:
+        if fmt == "copy" and ext in _AUDIO_EXTS:
+            return source
+        suffix, codec = _AUDIO_FORMATS[fmt]
+        return _transcode(source, suffix, ["-map", "0:a:0", *codec], cancel)
+    if "." + fmt == ext:
+        return source
+    if fmt == "mp4":
+        return _transcode(source, ".mp4", ["-map", "0:v:0", "-map", "0:a?", "-c", "copy"], cancel)
+    if not _static_image(source):
+        raise ValueError("仅支持静态 PNG、JPEG、WebP 互转，动图或其他图片请选择原图")
+    return _transcode(source, "." + fmt, ["-frames:v", "1", *_IMAGE_FORMATS[fmt]], cancel)
 
 
 def extract_audio_mp3(video_path: Path, cancel: threading.Event | None = None) -> Path:
@@ -432,7 +492,14 @@ def finish_download(
             ext = verify_media(path, path.suffix[1:].lower(), animated=req.media_hint == "ugoira")
             if path.suffix.lower() != f".{ext}":
                 owned[index] = publish_file(path, path.with_suffix(f".{ext}"))
-    converted = maybe_extract_audio([str(p) for p in owned], req, cancel)
+    if req.output_format:
+        converted = [str(convert_output(p, req.output_format, cancel)) for p in owned
+                     if p.suffix.lower() in (_IMAGE_EXTS if req.output_format in _IMAGE_FORMATS
+                                             else _VIDEO_EXTS | _AUDIO_EXTS)]
+        if not converted:
+            raise ValueError("没有可转换的媒体，请尝试原格式")
+    else:
+        converted = maybe_extract_audio([str(p) for p in owned], req, cancel)
     converted = maybe_convert_videos_to_gif(converted, req, cancel)
     saved = []
     for index, name in enumerate(converted, 1):
@@ -440,8 +507,11 @@ def finish_download(
             raise InterruptedError("Download cancelled")
         source = Path(name)
         target = Path(req.output_dir) / source.relative_to(staging)
+        if req.folder_template:
+            folder = render_stem(req.folder_template, source.stem, metadata=req.metadata)
+            target = root / folder / source.relative_to(staging)
         if req.filename_template:
-            stem = render_stem(req.filename_template, source.stem, index if len(converted) > 1 else 0)
+            stem = render_stem(req.filename_template, source.stem, index if len(converted) > 1 else 0, req.metadata)
             target = target.with_name(stem + source.suffix)
         if not target.parent.resolve().is_relative_to(root):
             raise ValueError("Output directory escapes the configured download folder")

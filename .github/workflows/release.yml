@@ -1,0 +1,56 @@
+name: GitHub Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v6
+      - name: Install test dependencies
+        run: |
+          python -m pip install -e ".[dev]"
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress }
+      - run: python -m pytest -q
+      - run: node tests/extension_background.mjs
+      - name: Validate versions and build artifacts
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_REF_TYPE -ne "tag") {
+            $tag = "v" + (Get-Content extension/manifest.json -Raw | ConvertFrom-Json).version
+          }
+          python scripts/build_release.py --tag $tag
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uni-dl
+          path: dist/release/*
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: uni-dl
+          path: release
+      - name: Make a draft for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes

@@ -22,6 +22,8 @@ param(
     [switch]$NoAutostart,
     [switch]$OpenExt,
     [switch]$Setup,
+    [ValidateSet("Install", "Check", "Repair", "Uninstall", "Rollback")]
+    [string]$Maintenance = "Install",
     [string]$RepoUrl = "git+https://github.com/kkchara/uni-dl.git"
 )
 
@@ -66,6 +68,61 @@ function Install-WithWinget([string]$Id, [string]$DisplayName) {
     return $ok
 }
 
+$appRoot = Join-Path $env:LOCALAPPDATA "uni-dl"
+function Get-UniDlInstalledVersion {
+    if (-not (Test-Cmd "udl")) { return "" }
+    # The launcher can survive an interrupted uv install without site-packages.
+    $ErrorActionPreference = "Continue"
+    $text = (& udl --version 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $text -match '^uni-dl ([0-9.]+)$') { return $Matches[1] }
+    return ""
+}
+
+function Get-UniDlCachedWheel([string]$Slot) {
+    # Repair and rollback must also work when importing uni_dl is impossible.
+    $updates = Join-Path $appRoot "updates"
+    $state = Join-Path $updates "installed.json"
+    if (-not (Test-Path -LiteralPath $state -PathType Leaf)) { return }
+    $item = (Get-Content -LiteralPath $state -Raw -Encoding UTF8 | ConvertFrom-Json).$Slot
+    if (-not $item -or $item.version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { return }
+    $path = Join-Path $updates "uni_dl-$($item.version)-py3-none-any.whl"
+    if ((Test-Path -LiteralPath $path -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $item.sha256) { return $path }
+}
+
+function Get-UniDlRelease {
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/kkchara/uni-dl/releases/latest" -TimeoutSec 20
+    if ($release.draft -or $release.prerelease -or $release.tag_name -notmatch '^v?\d+\.\d+\.\d+(\.\d+)?$') {
+        throw "没有可用的正式版本"
+    }
+    return $release
+}
+function Get-UniDlPackage {
+    $release = Get-UniDlRelease
+    $tag = $release.tag_name
+    $version = $tag.TrimStart("v", "V")
+    $name = "uni_dl-$version-py3-none-any.whl"
+    if ($name -notin $release.assets.name) {
+        return "https://github.com/kkchara/uni-dl/archive/refs/tags/$tag.zip"
+    }
+    $updates = Join-Path $appRoot "updates"
+    New-Item -ItemType Directory -Force -Path $updates | Out-Null
+    $dest = Join-Path $updates $name
+    $temp = "$dest.$PID.part"
+    $base = "https://github.com/kkchara/uni-dl/releases/download/$tag"
+    try {
+        $sums = (Invoke-WebRequest -UseBasicParsing "$base/checksums.sha256" -TimeoutSec 20).Content
+        if ($sums -is [byte[]]) { $sums = [Text.Encoding]::ASCII.GetString($sums) }
+        if ($sums -notmatch ("(?m)^([a-f0-9]{64})  " + [regex]::Escape($name) + "\r?$")) { throw "缺少安装包校验值" }
+        $expected = $Matches[1]
+        Invoke-WebRequest -UseBasicParsing "$base/$name" -TimeoutSec 90 -OutFile $temp
+        if ((Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash -ne $expected) { throw "安装包校验失败" }
+        Move-Item -LiteralPath $temp -Destination $dest -Force
+        return $dest
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+    }
+}
 Write-Host "uni-dl Windows 一键安装程序" -ForegroundColor White
 if ($Setup) {
     $env:PYTHONUTF8 = "1"
@@ -74,9 +131,47 @@ if ($Setup) {
     $wheel = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter "uni_dl*-py3-none-any.whl" -File)
     if ($wheel.Count -ne 1) { throw "安装包不完整，请重新下载。" }
     $RepoUrl = $wheel[0].FullName
+    $logs = Join-Path $appRoot "logs"
+    New-Item -ItemType Directory -Force -Path $logs | Out-Null
+    $logFile = Join-Path $logs "setup.log"
+    Add-Content -LiteralPath $logFile -Encoding UTF8 -Value "$(Get-Date -Format s) $Maintenance $($wheel[0].Name)"
+    if ($Maintenance -eq "Check") {
+        $latest = (Get-UniDlRelease).tag_name
+        $installed = Get-UniDlInstalledVersion
+        $current = if ($installed) { "uni-dl $installed" } else { "未检测到可用安装" }
+        [Console]::WriteLine("UDL_WARN $current · 最新正式版 $latest · 可从 GitHub Releases 下载安装器。")
+        exit 0
+    }
+    if ($Maintenance -eq "Install" -and (Test-Cmd "udl") -and
+            $wheel[0].Name -match '^uni_dl-([0-9.]+)-py3-none-any\.whl$') {
+        $incoming = [version]$Matches[1]
+        $existing = Get-UniDlInstalledVersion
+        if ($existing -and [version]$existing -gt $incoming) {
+            [Console]::WriteLine("UDL_WARN 当前版本较新，已保留。如需恢复上一版，请点「回退版本」。")
+            exit 1
+        }
+    }
+    if ($Maintenance -ne "Install") {
+        if (-not (Test-Cmd "uv")) { throw "未检测到 uv" }
+        $uvBin = (& uv tool dir --bin | Out-String).Trim()
+        if ((Test-Cmd "udl") -and (Get-Command udl).Source -ne (Join-Path $uvBin "udl.exe")) {
+            throw "请使用 uv 管理的 uni-dl"
+        }
+        if ($Maintenance -in @("Repair","Rollback")) {
+            $slot = if ($Maintenance -eq "Rollback") { "previous" } else { "current" }
+            $saved = Get-UniDlCachedWheel $slot
+            if ($saved) {
+                $RepoUrl = $saved
+            } else {
+                [Console]::WriteLine("UDL_WARN 暂无对应的缓存版本，当前安装已保留。可用同版本安装器重新安装。")
+                exit 1
+            }
+        }
+    }
 }
 
 # 1. Ensure uv
+if ($Maintenance -eq "Install") {
 Write-Step "1/5 检查 uv (Python 工具管理器)"
 Refresh-SessionPath
 if (Test-Cmd "uv") {
@@ -123,12 +218,11 @@ if (Test-Cmd "deno") {
     }
 }
 
+}
 # 4. Install / upgrade uni-dl
 Write-Step "4/5 安装 / 升级 uni-dl (udl 与无窗口守护进程 udl-daemon)"
 $sourceSpec = $RepoUrl
-if ($sourceSpec -eq "git+https://github.com/kkchara/uni-dl.git" -and -not (Test-Cmd "git")) {
-    $sourceSpec = "https://github.com/kkchara/uni-dl/archive/refs/heads/main.zip"
-}
+
 if ($Local) {
     $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
     if (Test-Path (Join-Path $scriptRoot "pyproject.toml")) {
@@ -138,8 +232,30 @@ if ($Local) {
     }
 }
 
+if ($sourceSpec -eq "git+https://github.com/kkchara/uni-dl.git") {
+    $sourceSpec = Get-UniDlPackage
+}
+if ($Setup -and $Maintenance -eq "Install") {
+    # uv records the source in its receipt. Resolve it outside Setup's temporary folder.
+    $updates = Join-Path $appRoot "updates"
+    New-Item -ItemType Directory -Force -Path $updates | Out-Null
+    $cached = Join-Path $updates $wheel[0].Name
+    if ($cached -ne $sourceSpec) {
+        $staged = "$cached.$PID.part"
+        try {
+            Copy-Item -LiteralPath $sourceSpec -Destination $staged
+            if ((Get-FileHash -LiteralPath $staged).Hash -ne (Get-FileHash -LiteralPath $sourceSpec).Hash) {
+                throw "安装包复制失败"
+            }
+            Move-Item -LiteralPath $staged -Destination $cached -Force
+        } finally {
+            if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force }
+        }
+    }
+    $sourceSpec = $cached
+}
 $restart = $false
-if ($Setup -and (Test-Cmd "udl") -and (Test-Path -LiteralPath "$HOME\.uni-dl\config.json")) {
+if (Test-Path -LiteralPath "$HOME\.uni-dl\config.json") {
     $cfg = Get-Content -LiteralPath "$HOME\.uni-dl\config.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($cfg.host -notin @("127.0.0.1", "localhost")) { throw "本机向导仅支持回环地址" }
     $api = "http://127.0.0.1:$([int]$cfg.port)/api"
@@ -161,6 +277,19 @@ if ($Setup -and (Test-Cmd "udl") -and (Test-Path -LiteralPath "$HOME\.uni-dl\con
 if ($restart -or (-not $Setup -and (Test-Cmd "udl"))) {
     # Stop running daemon cleanly before upgrading binaries on Windows
     & udl serve --stop 2>$null | Out-Null
+    if ($restart -and $LASTEXITCODE -ne 0) { throw "本机服务未安全停止" }
+}
+if ($Maintenance -eq "Uninstall") {
+    if (-not $Setup) { throw "请通过安装向导卸载" }
+    $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    $entry = Get-ItemPropertyValue -LiteralPath $run -Name UniDLServer -ErrorAction SilentlyContinue
+    if ($entry -and $entry.Trim('"') -eq (Join-Path $uvBin "udl-daemon.exe")) {
+        Remove-ItemProperty -LiteralPath $run -Name UniDLServer
+    }
+    & uv tool uninstall uni-dl
+    if ($LASTEXITCODE -ne 0) { throw "卸载失败" }
+    Add-Content -LiteralPath $logFile -Encoding UTF8 -Value "$(Get-Date -Format s) uninstalled"
+    exit 0
 }
 
 if ($Setup) {
@@ -187,9 +316,15 @@ if (-not (Test-Cmd "udl")) {
 }
 Write-Ok ("安装成功: " + (Get-Command udl).Source)
 
+if (-not $Local -and $sourceSpec.EndsWith(".whl")) {
+    $sync = @("ext", "--sync", "--wheel", $sourceSpec, "--path")
+    if ($Maintenance -eq "Rollback") { $sync += "--rollback" }
+    & udl @sync | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "扩展同步失败，请检查原扩展目录" }
+}
 # 5. Start background daemon & configure autostart
 Write-Step "5/5 启动后台守护进程并配置开机自启动"
-if ($NoAutostart) {
+if ($NoAutostart -or $Maintenance -in @("Repair", "Rollback")) {
     & udl serve --bg
 } else {
     & udl autostart enable
@@ -205,6 +340,7 @@ if ($Setup) {
     }
     $guide = (& udl ext --guide-url | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { throw "无法连接安装向导" }
+    Add-Content -LiteralPath $logFile -Encoding UTF8 -Value "$(Get-Date -Format s) ready $extDir"
     [Console]::WriteLine("UDL_DIR " + $extDir)
     [Console]::WriteLine("UDL_URL " + $guide)
 }

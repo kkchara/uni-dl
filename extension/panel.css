@@ -586,3 +586,53 @@ textarea { resize: vertical; min-height: 76px; }
   .filename-parts .hint-text { grid-row: 1 / 3; }
   #btn-reset-template { grid-area: 1 / 5 / 3 / 6; }
 }
+
+/* Secondary controls reuse the panel's theme and spacing. */
+.manager-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.manager-bar:empty { display: none; }
+.manager-bar > .hint-text:first-child { margin-right: auto; }
+.manager-bar > input { flex: 1 1 160px; min-width: 0; }
+.manager-bar a, .error-details a, .adv-footer a { color: var(--accent); text-decoration: none; }
+.manager-bar a:hover, .error-details a:hover { text-decoration: underline; }
+.manager-bar button:disabled { opacity: .45; cursor: default; }
+.manager-bar select, .rule-grid select, #history-search {
+  background: var(--surface-subtle); color: var(--ink); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 7px 8px; font: inherit; font-size: 12px; min-width: 0;
+}
+.manager-bar select { max-width: 150px; }
+.manager-bar :focus-visible, .rule-grid :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.rule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
+.rule-grid label { display: grid; gap: 5px; color: var(--ink-secondary); font-size: 12px; }
+.rule-grid select, .rule-grid input { width: 100%; }
+#library:not(.hidden) { display: grid; gap: 10px; }
+#history-list { max-height: 405px; overflow-y: auto; overscroll-behavior: contain; }
+.record { display: flex; gap: 12px; align-items: center; border-top: 1px solid var(--border); padding: 12px 0; }
+.record-thumb { width: 54px; height: 46px; flex: none; display: grid; place-items: center;
+  font-size: 11px; color: var(--ink-secondary); background: var(--surface-subtle); border-radius: 7px; overflow: hidden; }
+.record-thumb img { width: 54px; height: 46px; object-fit: cover; }
+.record-info { flex: 1; min-width: 0; line-height: 1.6; }
+.record-name, .record-path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.record-name { font-size: 13px; font-weight: 600; }
+.record-path { color: var(--ink-secondary); font-size: 11px; user-select: text; }
+.record-error { color: var(--err); font-size: 12px; overflow-wrap: anywhere; }
+.error-details { color: var(--ink-secondary); font-size: 12px; overflow-wrap: anywhere; user-select: text; }
+.error-details summary { cursor: pointer; color: var(--accent); }
+@media (max-width: 600px) {
+  .rule-grid { grid-template-columns: minmax(0, 1fr); }
+  .record { flex-wrap: wrap; }
+  .record .manager-bar { width: 100%; padding-left: 60px; }
+  .task-top, .queue-head { flex-wrap: wrap; }
+}
+
+#rules .seg-group { align-self: flex-start; }
+.rule-grid label[hidden] { display: none; }
+#rule-choices .ghost-btn { color: var(--accent); background: var(--accent-soft); border-radius: 12px; }
+#rule-choices .ghost-btn:hover { text-decoration: underline; }
+.task-top { flex-wrap: wrap; }
+
+#saved-file { width: min(360px, 90vw); color: var(--ink); padding: 20px; }
+#saved-file::backdrop { background: rgb(9 16 26 / .29); }
+#saved-file p { overflow-wrap: anywhere; user-select: text; }
+#saved-file form { justify-content: flex-end; margin-top: 16px; }
+
+.rule-grid .manager-bar > input { width: auto; flex: 1 1 0; }

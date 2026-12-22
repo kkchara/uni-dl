@@ -130,8 +130,25 @@ else
 fi
 
 # 4. Install / upgrade uni-dl
-if [[ "$REPO_URL" == "git+https://github.com/kkchara/uni-dl.git" ]] && ! has_cmd git; then
-  REPO_URL="https://github.com/kkchara/uni-dl/archive/refs/heads/main.zip"
+if [[ "$LOCAL_INSTALL" != 1 && "$REPO_URL" == "git+https://github.com/kkchara/uni-dl.git" ]]; then
+  # Resolve a stable release before stopping the running service.
+  release="$(curl -fsSL https://api.github.com/repos/kkchara/uni-dl/releases/latest)"
+  tag="$(printf '%s' "$release" | sed -nE 's/.*"tag_name" *: *"([^"]+)".*/\1/p' | head -n1)"
+  [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "无法确认正式版本" >&2; exit 1; }
+  name="uni_dl-${tag#v}-py3-none-any.whl"
+  if [[ "$release" == *"$name"* ]]; then
+    work="$(mktemp -d)"
+    trap 'rm -f "$work/$name" "$work/checksums.sha256"; rmdir "$work"' EXIT
+    base="https://github.com/kkchara/uni-dl/releases/download/$tag"
+    curl -fsSL "$base/$name" -o "$work/$name"
+    curl -fsSL "$base/checksums.sha256" -o "$work/checksums.sha256"
+    expected="$(awk -v name="$name" '$2==name {print $1}' "$work/checksums.sha256")"
+    if has_cmd sha256sum; then actual="$(sha256sum "$work/$name")"; else actual="$(shasum -a 256 "$work/$name")"; fi
+    [[ "${actual%% *}" == "$expected" ]] || { echo "下载校验失败" >&2; exit 1; }
+    REPO_URL="$work/$name"
+  else
+    REPO_URL="https://github.com/kkchara/uni-dl/archive/refs/tags/$tag.zip"
+  fi
 fi
 step "4/5 安装 / 升级 uni-dl (udl 与后台守护进程 udl-daemon)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
@@ -154,6 +171,9 @@ if ! has_cmd udl; then
 fi
 ok "安装成功: $(command -v udl)"
 
+if [[ "$LOCAL_INSTALL" != 1 && "$REPO_URL" == *.whl && -f "$REPO_URL" ]]; then
+  udl ext --sync --path --wheel "$REPO_URL" >/dev/null
+fi
 # 5. Start daemon & register login autostart
 step "5/5 启动后台守护进程并配置开机自启动"
 if [[ "$NO_AUTOSTART" -eq 1 ]]; then

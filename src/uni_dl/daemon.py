@@ -154,7 +154,11 @@ def _start_windows_helper(tag: str, overrides: list[str], status: dict) -> None:
         "import sys; sys.path.insert(0, sys.argv.pop(1)); from uni_dl.daemon import main; sys.exit(main())",
         str(Path(__file__).resolve().parents[1]), "--upgrade-and-relaunch", str(os.getpid()), tag, python, *overrides,
     ]
-    _spawn_detached(cmd, _restart_env(status))
+    from . import releases
+    env = _restart_env(status)
+    if releases.has_wheel(tag):
+        env["UNIDL_CHECKED_WHEEL"] = tag
+    _spawn_detached(cmd, env)
 
 
 def _run_upgrade_and_relaunch_helper(old_pid: int, tag: str, python: str, overrides: list[str]) -> int:
@@ -175,6 +179,7 @@ def _run_upgrade_and_relaunch_helper(old_pid: int, tag: str, python: str, overri
         _log(f"Deferred self-upgrade error: {exc}")
     # Keep serving the previous install when the upgrade failed. Skip only the
     # immediate startup check; the next periodic check must still run.
+    os.environ.pop("UNIDL_CHECKED_WHEEL", None)
     _relaunch(python, overrides, status)
     return 0
 

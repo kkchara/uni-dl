@@ -27,6 +27,9 @@ def test_playground_build(tmp_path):
             if not ref.startswith(("https://", "#", "./")):
                 assert (tmp_path / ref).is_file(), ref
     assert not (tmp_path / "background.js").exists()
+    demo = (tmp_path / "dock.js").read_text(encoding="utf8")
+    assert "UniDLDock.createTargets = " in demo and "UniDLDock.styles = " in demo
+    assert "UNIDL_FILE_CLICK" not in demo
     assert (tmp_path / "mp4_audio.js").read_bytes() == (ext / "mp4_audio.js").read_bytes()
     assert 'mode: "closed"' in (ext / "dock.js").read_text(encoding="utf8")
     assert 'newHost.attachShadow({ mode: "open" })' in (tmp_path / "dock.js").read_text(encoding="utf8")

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from dock_scripts import DOCK_TAGS
 from test_drop_targets import _chromium
 
 
@@ -47,8 +48,7 @@ def test_task_controls_in_panel_and_dock(tmp_path):
       }
     };
     </script>"""
-    check = r"""
-    <script src="dock.js"></script>
+    check = DOCK_TAGS + r"""
     <script>
     window.addEventListener("load", async () => {
       const verify = (ok, detail) => { if (!ok) throw Error(detail); };

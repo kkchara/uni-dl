@@ -86,6 +86,12 @@
       <TextBlock Name="Notice" Margin="0,15,0,19" Foreground="#62708B" FontSize="13" TextWrapping="Wrap" LineHeight="20"
                  Text="需要联网。将检查并按需安装 uv、Python 和 FFmpeg，部分组件可能需要系统确认。"/>
       <Button Name="Action" IsDefault="True" Content="开始安装   →" Background="#2457F5" Foreground="White" FontSize="16" Height="48"/>
+      <UniformGrid Name="Tools" Rows="1" Margin="0,10,0,0">
+        <Button Name="Check" Content="检查更新" Margin="0,0,4,0"/>
+        <Button Name="Repair" Content="重新安装" Margin="4,0"/>
+        <Button Name="Rollback" Content="回退版本" Margin="4,0"/>
+        <Button Name="Uninstall" Content="卸载服务" Margin="4,0,0,0" Foreground="#A43A40" Background="#FFF1F2"/>
+      </UniformGrid>
       <Button Name="Folder" Content="打开扩展目录" Margin="0,8,0,0" Visibility="Collapsed"/>
     </StackPanel>
   </Border>

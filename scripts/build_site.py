@@ -18,14 +18,16 @@ def build(out: Path) -> None:
     shutil.copyfile(shared / "mark.webp", out / "assets/mark.webp")
     # Scope the shim to the demo. Do not install it on the window or change the
     # extension's real Shadow DOM. Only the sample page can style this open copy.
-    dock = (EXT / "dock.js").read_text(encoding="utf8")
+    manifest = json.loads((EXT / "manifest.json").read_text(encoding="utf8"))
+    scripts = next(entry["js"] for entry in manifest["content_scripts"] if "dock.js" in entry.get("js", []))
+    dock = "\n".join((EXT / path).read_text(encoding="utf8") for path in scripts)
     marker = 'newHost.attachShadow({ mode: "closed" })'
     if dock.count(marker) != 1:
         raise ValueError("Check the demo's dock mount point")
     dock = dock.replace(marker, 'newHost.attachShadow({ mode: "open" })')
     (out / "dock.js").write_text("export function installDock(chrome) {\n" + dock + "\n}\n", encoding="utf8")
     shutil.copyfile(EXT / "mp4_audio.js", out / "mp4_audio.js")
-    version = json.loads((EXT / "manifest.json").read_text(encoding="utf8"))["version"]
+    version = manifest["version"]
     page = out / "index.html"
     page.write_text(page.read_text(encoding="utf8").replace("{{version}}", version), encoding="utf8")
 

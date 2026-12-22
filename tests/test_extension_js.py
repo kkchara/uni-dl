@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from dock_scripts import DOCK_FILES, dock_source
 from uni_dl import __version__
 
 EXT_DIR = Path(__file__).resolve().parent.parent / "extension"
@@ -19,7 +20,12 @@ def test_extension_manifest_and_files():
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert data["manifest_version"] == 3
     assert data["version"] == __version__
-    assert "file_links.js" in data["content_scripts"][0]["js"]
+    groups = data["content_scripts"]
+    assert all(group["all_frames"] is False for group in groups)
+    dock = next(group["js"] for group in groups if "dock.js" in group["js"])
+    assert dock[-1] == "dock.js" and "file_links.js" not in dock
+    assert any("file_links.js" in group["js"] for group in groups)
+    assert all((EXT_DIR / path).is_file() for group in groups for path in group["js"])
     assert "contextMenus" not in data.get("permissions", [])
     assert "downloads" in data["permissions"]
     assert "webRequest" in data["permissions"]
@@ -266,7 +272,7 @@ console.log('GIF89A_OK', bytes.length);
 
 
 def test_dark_mode_and_reveal_fallback_contracts():
-    dock_src = (EXT_DIR / "dock.js").read_text(encoding="utf-8")
+    dock_src = dock_source()
     panel_css = (EXT_DIR / "panel.css").read_text(encoding="utf-8")
     panel_html = (EXT_DIR / "panel.html").read_text(encoding="utf-8")
     panel_js = (EXT_DIR / "panel.js").read_text(encoding="utf-8")
@@ -321,6 +327,15 @@ def test_build_extensions_creates_valid_chrome_and_firefox_packages(tmp_path: Pa
     firefox_zip = built["firefox"]
     assert chrome_zip.is_file()
     assert firefox_zip.is_file()
+
+    shared = set(DOCK_FILES) | {"toolbar.js", "header_rules.js", "standalone.js"}
+    shared.update(path.relative_to(EXT_DIR).as_posix() for path in (EXT_DIR / "sites").glob("*.js"))
+    for package in (chrome_zip, firefox_zip):
+        with zipfile.ZipFile(package) as archive:
+            assert shared <= set(archive.namelist())
+            manifest = json.loads(archive.read("manifest.json"))
+            group = next(g for g in manifest["content_scripts"] if "dock.js" in g["js"])
+            assert group["js"] == DOCK_FILES and group["all_frames"] is False
 
     with zipfile.ZipFile(chrome_zip, "r") as cz:
         cnames = set(cz.namelist())

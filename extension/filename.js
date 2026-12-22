@@ -2,7 +2,7 @@
 // A template describes one stem only. The downloader owns the path and extension.
 (() => {
   const DEFAULT_TEMPLATE = "{title}_{timestamp}";
-  const token = /\{(title|timestamp|date|time|site|index)\}/g;
+  const token = /\{(title|timestamp|date|time|site|index|author|author_id|post_id|upload_date|resolution|duration)\}/g;
   const unsafe = /[<>:"/\\|?*\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]+/gu;
   const encoder = new TextEncoder();
 
@@ -38,7 +38,7 @@
     return result;
   }
 
-  function format(template, { title, timestamp: stamp = timestamp(), site, index = 1, total = 1 }) {
+  function format(template, { title, timestamp: stamp = timestamp(), site, index = 1, total = 1, metadata = {} }) {
     if (validate(template)) template = DEFAULT_TEMPLATE;
     template = template.trim();
     const values = {
@@ -46,9 +46,11 @@
       timestamp: stamp, date: stamp.slice(0, 8), time: stamp.slice(9),
       index: String(index).padStart(2, "0")
     };
+    const extra = ["author", "author_id", "post_id", "upload_date", "resolution", "duration"];
+    for (const key of extra) values[key] = clean(metadata[key]) || "unknown";
     if (total > 1 && !template.includes("{index}")) template += "_{index}";
     const render = () => clean(template.replace(token, (_, key) => values[key]));
-    for (const key of ["title", "site"]) {
+    for (const key of ["title", "site", ...extra]) {
       const excess = encoder.encode(render()).length - 200;
       if (excess <= 0) break;
       const count = template.split("{" + key + "}").length - 1;

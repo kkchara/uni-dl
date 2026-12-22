@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .ytdlp_engine import _format_selector
 from ..cookies import get_with_cookies, load_netscape_cookies
 from .base import (
     DESKTOP_UA,
@@ -186,7 +187,7 @@ def _write_temp_config(req: DownloadRequest, out_dir: Path) -> Path:
             "ytdl": {
                 "enabled": True,
                 "module": "yt_dlp",
-                "format": "bestaudio/best" if req.audio_only else "bv*+ba/b",
+                "format": _format_selector(req),
             },
             "twitter": {
                 "videos": True,

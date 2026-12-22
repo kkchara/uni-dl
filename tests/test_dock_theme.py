@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from dock_scripts import DOCK_TAGS
 from test_drop_targets import _chromium
 
 
@@ -43,9 +44,8 @@ chrome.runtime = {
 </script>
 """
 
-MEASURE = """
+MEASURE = DOCK_TAGS + """
 <img hidden src="/hold">
-<script src="dock.js"></script>
 <script>
 (async () => {
   const results = {};

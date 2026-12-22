@@ -65,6 +65,18 @@ static class Setup
             if (guide != null) Open(guide);
             else Start();
         };
+        Get<Button>("Check").Click += (s, e) => Start("Check");
+        Get<Button>("Repair").Click += (s, e) => Start("Repair");
+        Get<Button>("Rollback").Click += (s, e) => {
+            if (MessageBox.Show(window, "恢复上一版程序和默认扩展，并暂停自动更新？自定义扩展目录将保留。",
+                    "回退版本", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes)
+                Start("Rollback");
+        };
+        Get<Button>("Uninstall").Click += (s, e) => {
+            if (MessageBox.Show(window, "卸载本机服务和命令行工具？下载文件、配置、历史、扩展和共享运行环境都会保留。",
+                    "卸载服务", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes)
+                Start("Uninstall");
+        };
         Get<Button>("Folder").Click += (s, e) => Open(folder);
     }
 
@@ -83,12 +95,15 @@ static class Setup
         Text("Hint", step == 4 ? "正在准备 Python 和下载引擎，首次安装可能需要几分钟。" : "已安装的依赖会直接复用，请留意系统确认窗口。");
     }
 
-    static async void Start()
+    static async void Start(string operation = "Install")
     {
         if (busy) return;
         busy = true;
         var action = Get<Button>("Action");
-        action.Content = "安装中…";
+        bool simple = operation == "Check" || operation == "Uninstall";
+        var tools = Get<System.Windows.Controls.Primitives.UniformGrid>("Tools");
+        tools.Visibility = Visibility.Collapsed;
+        action.Content = simple ? "处理中…" : "安装中…";
         action.IsEnabled = false;
         Get<StackPanel>("Options").Visibility = Visibility.Collapsed;
         Get<StackPanel>("Progress").Visibility = Visibility.Visible;
@@ -101,6 +116,14 @@ static class Setup
         Stage(0);
         string flags = Get<CheckBox>("Node").IsChecked == true ? "" : " -SkipNode";
         if (Get<CheckBox>("Autostart").IsChecked != true) flags += " -NoAutostart";
+        flags += " -Maintenance " + operation;
+        if (simple) {
+            Text("Lead", operation == "Check" ? "正在检查" : "正在卸载");
+            Text("Accent", operation == "Check" ? "正式版本" : "本机服务");
+            Text("Subtitle", "下载文件、历史记录和浏览器扩展均会保留。");
+            Text("Stage", "请稍候…");
+            Text("Hint", "");
+        }
         failure = warning = guide = folder = null;
         bool ok = false;
         try { ok = await Task.Run(() => Install(flags)); }
@@ -110,12 +133,24 @@ static class Setup
         Get<Button>("CloseButton").Content = "×";
         Get<Button>("CloseButton").ToolTip = "关闭";
         window.WindowState = WindowState.Normal;
+        if (simple) {
+            tools.Visibility = Visibility.Visible;
+            Get<StackPanel>("Options").Visibility = Visibility.Visible;
+            Get<StackPanel>("Progress").Visibility = Visibility.Collapsed;
+            Text("Lead", operation == "Check" ? "检查更新" : "卸载服务");
+            Text("Accent", ok ? "已完成" : "未完成");
+            Text("Subtitle", operation == "Check" ? "安装器版本见右上角。" : "浏览器扩展可以继续使用独立模式。");
+            Text("Notice", failure ?? warning ?? (ok ? "已移除登录启动项，保留配置与历史记录。" : "请检查网络连接与现有安装。"));
+            action.Content = "开始安装   →";
+            return;
+        }
         if (!ok || guide == null || folder == null) {
+            tools.Visibility = Visibility.Visible;
             guide = null;
             Text("Lead", "安装");
             Text("Accent", "尚未完成");
             Text("Subtitle", Steps[step] + "时遇到问题。");
-            Text("Notice", failure ?? Fixes[step]);
+            Text("Notice", failure ?? warning ?? Fixes[step]);
             Get<StackPanel>("Options").Visibility = Visibility.Visible;
             Get<StackPanel>("Progress").Visibility = Visibility.Collapsed;
             action.Content = "重新尝试";
@@ -127,6 +162,7 @@ static class Setup
         Text("Stage", "本机服务已启动");
         ((ScaleTransform)Get<Border>("Fill").RenderTransform).ScaleX = 1;
         Text("Hint", "引导页将自动检测当前浏览器的扩展连接。");
+        if (operation == "Rollback") warning = "已暂停自动更新。请在扩展管理页重新加载，若使用自定义目录请核对版本。";
         Text("Notice", warning ?? "已有 uni-dl 扩展？打开浏览器扩展管理页重新加载即可。");
         action.Content = "重新打开安装指引";
         Get<Button>("Folder").Visibility = Visibility.Visible;
