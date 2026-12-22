@@ -41,7 +41,7 @@ def test_area_picks_visible_media_and_preserves_drag_semantics(tmp_path):
       <div style="overflow:hidden"><img style="margin-left:130px" data-src="clipped.jpg"></div>
     </section>
     <script>
-    const requests=[];
+    const requests=[], picks=[];
     const attach=Element.prototype.attachShadow;
     let root,recv;
     Element.prototype.attachShadow=function(opt) { root=attach.call(this,opt); return root };
@@ -54,6 +54,12 @@ def test_area_picks_visible_media_and_preserves_drag_semantics(tmp_path):
       runtime:{
         onMessage:{addListener(fn){recv=fn}},
         sendMessage(m,cb){
+          if (m.type==="UNIDL_OPTIONS" && m.directory)
+            return cb({ok:true,directory:{endpoint:"mock",canBrowse:true,initial:"/photos"}});
+          if (m.type==="UNIDL_PICK_LOCAL_DIR") {
+            picks.push(m.action);
+            return cb(m.action==="start"?{ok:true,id:"test"}:{ok:true,pending:true});
+          }
           if (m.type==="UNIDL_DROP_DOWNLOAD") {
             requests.push(m.payload);
             if (m.payload.url?.endsWith("bg.jpg")) return cb({ok:false,error:"temporary error"});
@@ -113,6 +119,33 @@ def test_area_picks_visible_media_and_preserves_drag_semantics(tmp_path):
       press("image");
       point("pointerdown", 10, 422); point("pointerup", 144, 609);
       if (requests.length !== 1 || !requests.pop().url.endsWith("part.jpg")) throw Error("mixed frame selection");
+      const ctrlDrop=async()=>{
+        const pill=root.querySelector("[data-mode=image]"),r=pill.getBoundingClientRect();
+        point("pointerdown",r.x+12,r.y+8,pill);
+        point("pointermove",50,127);
+        window.dispatchEvent(new PointerEvent("pointerup",{pointerId:1,clientX:50,clientY:127,ctrlKey:true}));
+        await tick();
+        if(requests.length || root.querySelector(".toast.show .busy") || picks.pop()!=="start")
+          throw Error("Ctrl drop submitted before choosing a folder");
+        return root.querySelector("dialog[open]");
+      };
+      (await ctrlDrop()).close();
+      await new Promise(done=>setTimeout(done,450));
+      if(requests.length || picks.pop()!=="cancel") throw Error("Ctrl cancellation");
+      const picker=await ctrlDrop();
+      const confirm=picker.querySelector(".primary");
+      confirm.click();
+      const path=picker.querySelector(".choice-path");
+      if(path.value!=="/photos" || picks.pop()!=="cancel") throw Error("manual path fallback");
+      path.value="relative";
+      confirm.click();
+      if(!picker.open || requests.length) throw Error("accepted relative path");
+      path.value="/my photos";
+      confirm.click();
+      await tick();
+      const saved=requests.pop();
+      if(requests.length || saved?.options?.outputDir!=="/my photos" || saved.options.chooseDir ||
+          saved.options.localEndpoint!=="mock" || !saved.url.endsWith("one.jpg")) throw Error("Ctrl submission");
       press("video");toggle();
       if(document.querySelector("uni-dl-dock")) throw Error("picker not unmounted");
       return {buttons,summaries};

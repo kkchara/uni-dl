@@ -135,7 +135,7 @@ curl -LsSf https://raw.githubusercontent.com/kkchara/uni-dl/main/install.sh | ba
 | --- | --- |
 | 拖动按钮到媒体上松手 | 按默认值下载。重复拖放同一资源时会定位进行中的任务。已保存的文件仍在时，可选「查看文件」或「重新下载」。 |
 | 按住 `Shift` 松手 | 临时选格式、画质上限和保存位置。勾选记住后只影响当前域名。 |
-| 按住 `Ctrl` 或 `⌘` 松手 | 临时选目录，纯浏览器模式使用「另存为」。 |
+| 按住 `Ctrl` 或 `⌘` 松手 | 选择本次保存目录。没看到系统窗口时可以在页面内手动输入路径。确认后任务入队，取消不会下载。纯浏览器模式使用「另存为」。 |
 | 展开「批量下载」 | 查看每项结果、复制失败链接、仅重试失败项。切到自动模式并连接本机后，可以用本机重试。 |
 | 打开面板的「下载记录」 | 按名称、路径、时间、站点、类型或状态筛选，复制路径、定位文件、回到原页，或清理已缺失的记录。 |
 
@@ -187,7 +187,7 @@ Windows 可以直接发 `uni-dl-Setup.exe`。首次安装需要联网。默认�
 
 再次打开安装器可以检查正式版、重新安装缓存的当前版本、回退到上一份有校验记录的安装包，或卸载本机服务。回退同时恢复默认扩展并暂停自动更新，之后可用 `udl config set auto_update_on_start true` 重新开启。配置、历史和下载文件保留，浏览器里的扩展需要自行重新加载或移除。缓存不可用时，直接使用对应版本的安装器。
 
-发布使用 GitHub Releases。Windows 上在仓库根目录运行 `python scripts/build_release.py --tag v0.6.5` 可在 `dist/release` 生成配套的安装器、wheel、两种扩展 ZIP 和 `checksums.sha256`。标签需要与源码中的版本一致。手动运行 Release 工作流可下载构建产物，推送版本标签会生成待审核草稿。uni-dl 本体不发布到 PyPI，上游依赖仍可从 Python 包源安装。
+发布使用 GitHub Releases。Windows 上在仓库根目录运行 `python scripts/build_release.py --tag v0.6.6` 可在 `dist/release` 生成配套的安装器、wheel、两种扩展 ZIP 和 `checksums.sha256`。标签需要与源码中的版本一致。手动运行 Release 工作流可下载构建产物，推送版本标签会生成待审核草稿。uni-dl 本体不发布到 PyPI，上游依赖仍可从 Python 包源安装。
 
 ## 命令行用法
 

@@ -10,6 +10,7 @@ var UniDLView = (() => {
       [/260\s*MB|out of memory|内存|文件过大|too large/i, "浏览器处理空间不足，请改用本机加速"],
       [/多个播放器|多个视频|多个媒体|无法确定.*播放/, "请单独播放目标视频，再从嗅探列表选择对应的流"],
       [/unable to extract|unsupported url|提取失败|未能从目标|解析失败/i, "未能解析媒体，请打开作品详情页重试，或更新本机解析器"],
+      [/目录选择超时/, "目录选择超时，请重新选择或直接输入目录"],
       [/timeout|timed out|超时/i, "连接超时，请检查网络或代理后重试"]
     ]) if (pattern.test(text)) return message;
     return text || "下载失败，请重试";

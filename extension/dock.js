@@ -202,14 +202,16 @@
     });
   }
 
-  function chooseOptions(payload, badge, saved, ctrl = false) {
-    return UniDLDock.choose({ root: shadow.getElementById("root"), el, send: sendMsg, payload, badge, saved, ctrl, bytes: formatBytesShort });
+  function chooseOptions(payload, badge, options = {}) {
+    shadow.getElementById("toast").classList.remove("show");
+    return UniDLDock.choose({ root: shadow.getElementById("root"), el, send: sendMsg, payload, badge,
+      bytes: formatBytesShort, ...options });
   }
 
   async function showExisting(resp, payload, badgeLabel) {
     if (resp.duplicate === "saved") {
       showToast("文件已保存", "", "ok", 1100);
-      const action = await chooseOptions(payload, badgeLabel, resp.existing);
+      const action = await chooseOptions(payload, badgeLabel, { saved: resp.existing });
       if (action === "reveal") return revealTaskInManager(resp.existing);
       if (action === "again" && payload.sniffRequest) return downloadStream(payload.sniffRequest, true);
       if (action === "again") return triggerDownload({ ...payload, forceDownload: true, options: {
@@ -570,9 +572,22 @@
     const submit = async payload => {
       if (!payload || !shadow) return;
       if (shift) {
-        payload.options = await chooseOptions(payload, target.badge, null, ctrl);
+        payload.options = await chooseOptions(payload, target.badge, { ctrl });
         if (!payload.options || !shadow) return;
       } else if (ctrl) payload.options = { chooseDir: true };
+      if (payload.options?.chooseDir) {
+        // Keep captures local to this tab until a destination is confirmed.
+        showToast("正在准备保存位置", target.badge, "busy", 0);
+        const { mode, pageUrl, url } = payload;
+        const info = await sendMsg({ type: "UNIDL_OPTIONS", directory: true, payload: { mode, pageUrl, url } });
+        if (!shadow) return;
+        if (!info.ok) return showToast("无法选择目录", info.error, "err", 4200);
+        if (info.directory) {
+          const outputDir = await chooseOptions(payload, target.badge, { directory: info.directory });
+          if (!outputDir || !shadow) return;
+          Object.assign(payload.options, { chooseDir: false, outputDir, localEndpoint: info.directory.endpoint });
+        }
+      }
       return triggerDownload(payload, target.badge);
     };
     const fail = err => showToast(label + "捕获失败", err.message || String(err), "err", 4200);

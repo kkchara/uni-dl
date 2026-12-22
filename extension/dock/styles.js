@@ -834,8 +834,11 @@ UniDLDock.styles = `
     .choice-field { justify-content: space-between; }
     .choice-check { cursor: pointer; font-size: 12px; overflow-wrap: anywhere; }
     .choice-check input { margin: 0; accent-color: var(--accent-btn); }
-    .choice-field select, .choice-btn { font: inherit; padding: 7px 11px; color: var(--fg);
+    .choice-field select, .choice-btn, .choice-path { font: inherit; padding: 7px 11px; color: var(--fg);
       border-radius: 8px; background: var(--bg-sub); border: 1px solid var(--border); cursor: pointer; }
+    .choice-path { width: 100%; min-width: 0; cursor: text; }
+    .choice-fields:empty { display: none; }
+    .choice-fields:empty + .choice-actions { margin-top: 20px; }
     .choice-field select { width: 73%; }
     .choice-actions { justify-content: flex-end; }
     .choice-btn:hover { background: var(--hover); }

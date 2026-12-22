@@ -58,6 +58,7 @@ class UniDLHTTPServer(ThreadingHTTPServer):
         self.queue_mgr = queue_mgr
         self.config_path = config_path
         self.config_lock = threading.Lock()
+        self.picker = desktop.DirectoryPicker()
         # The monitor takes this lock when it verifies that the queue is idle.
         # A submission must be either fully accepted or clearly rejected before restart.
         self.update_lock = threading.Lock()
@@ -66,6 +67,14 @@ class UniDLHTTPServer(ThreadingHTTPServer):
         self.update_status: dict[str, Any] = {}
         self.started_at = time.time()
         super().__init__(server_address, UniDLRequestHandler)
+
+    def service_actions(self) -> None:
+        super().service_actions()
+        self.picker.close(expired_only=True)
+
+    def server_close(self) -> None:
+        self.picker.close()
+        super().server_close()
 
     @property
     def admission_closed(self) -> bool:
@@ -200,6 +209,7 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
                     "version": __version__,
                     "task_controls": True,
                     "download_options": True,
+                    "directory_picker": True,
                     "auth_required": bool(self.server.config.token),
                     "extension_auto_auth": self._extension_auto_auth(),
                     "auto_update_on_start": bool(self.server.config.auto_update_on_start),
@@ -474,15 +484,27 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             if body is None:
                 return
             category = str(body.get("category") or "").strip().lower()
-            titles = {
-                "video": "选择视频默认下载目录",
-                "audio": "选择音频默认下载目录",
-                "image": "选择图片/动图默认下载目录",
-            }
+            label = {"video": "视频", "audio": "音频", "image": "图片/动图"}.get(category, "")
             initial = self.server.config.resolve_output_dir(category)
+            action = body.get("action", "")
             try:
-                chosen = desktop.pick_directory(initial=initial, title=titles.get(category, "选择默认下载目录"))
+                if action == "start":
+                    initial = str(body.get("initial") or initial)
+                    picker_id = self.server.picker.start(initial, f"选择{label}保存目录")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "id": picker_id, "initial": initial})
+                    return
+                if action in ("poll", "cancel"):
+                    chosen = self.server.picker.poll(str(body.get("id")), cancel=action == "cancel")
+                    if chosen is None:
+                        self._send_json(HTTPStatus.OK, {"ok": True, "pending": True})
+                        return
+                elif action == "":
+                    chosen = desktop.pick_directory(initial=initial, title=f"选择{label}默认下载目录")
+                else:
+                    raise ValueError("不支持的目录选择操作")
                 self._send_json(HTTPStatus.OK, {"ok": True, "path": chosen, "canceled": not bool(chosen)})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
             return

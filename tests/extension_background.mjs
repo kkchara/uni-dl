@@ -1274,6 +1274,36 @@ test("concurrent drops coalesce, saved files prompt, removed files start again, 
   assert.equal(downloads[2].saveAs, true);
 });
 
+test("Ctrl drop resolves the local destination before submission and never redirects a chosen path", async t => {
+  const calls = [];
+  const browser = { health: { download_options: true, directory_picker: true }, local: (path, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ path, body });
+    if (path === "pick-dir") return Response.json({ ok: true, id: "dialog" });
+    if (path === "history") return Response.json({ ok: true, tasks: [] });
+    if (path === "download") return Response.json({ ok: true, count: 1 });
+    throw Error(path);
+  }};
+  const { drop, send, downloads, state } = await setup(t, { modePref: "auto" }, [], browser);
+  const payload = { mode: "image", pageUrl, targetKind: "direct-image", url: "https://cdn.test/image.jpg" };
+  const { directory } = await send("UNIDL_OPTIONS", { payload, directory: true });
+  assert.equal(directory.canBrowse, true);
+  assert.equal(calls.length, 0);
+  const endpoint = directory.endpoint;
+  assert.equal((await send("UNIDL_PICK_LOCAL_DIR", { action: "start", category: "image", endpoint })).id, "dialog");
+  assert.deepEqual(calls, [{ path: "pick-dir", body: { action: "start", category: "image" } }]);
+  const options = { localEndpoint: endpoint, outputDir: "D:\\图片\\本次" };
+  assert.equal((await drop({ ...payload, options })).modeUsed, "boost");
+  assert.equal(calls.filter(c => c.path === "download").length, 1);
+  assert.equal(calls.at(-1).body.output_dir, options.outputDir);
+  assert.equal(state.siteRules, undefined);
+  assert.match((await drop({ ...payload, options: { ...options, outputDir: "relative" } })).error, /绝对路径/);
+  state.modePref = "standalone";
+  assert.equal((await send("UNIDL_OPTIONS", { payload, directory: true })).directory, null);
+  assert.match((await drop({ ...payload, options })).error, /重新选择目录/);
+  assert.equal(downloads.length, 0);
+});
+
 test("lost local acknowledgement uses receipt and never launches a second browser task", async t => {
   let count = 0, receipt;
   const browser = { health: { download_options: true }, local: (path, init) => {

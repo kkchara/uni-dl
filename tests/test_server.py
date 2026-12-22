@@ -1,6 +1,8 @@
 """Tests for local HTTP server auth, CORS, and download queue submission."""
 
 import json
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -133,6 +135,60 @@ def test_server_auth_cors_and_queue(tmp_path: Path, monkeypatch):
         assert status == 200 and one["task"]["id"] == tasks[0]["id"]
         assert all(item["status"] == "done" for item in tasks)
         assert all(item["title"] == "Demo Video" for item in tasks)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        qm.shutdown(wait=False)
+
+
+def test_folder_picker_never_blocks_downloads_or_leaves_an_orphan(tmp_path, monkeypatch):
+    # Use real child processes without touching the user's desktop.
+    children = []
+
+    def spawn(initial, title):
+        assert initial == str(tmp_path) and "图片" in title
+        script = "import time; time.sleep(40)" if len(children) != 1 else "print('/photos')"
+        proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        children.append(proc)
+        return proc
+
+    monkeypatch.setattr("uni_dl.desktop._open_picker", spawn)
+    cfg = Config(download_dir=str(tmp_path), port=0, token="test")
+    qm = QueueManager(history_path=tmp_path / "history.json")
+    srv = create_server(cfg, qm)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}/api/"
+    auth = {"Authorization": "Bearer test"}
+
+    def action(name, key=""):
+        return _req(base + "pick-dir", method="POST", headers=auth,
+                    body={"action": name, "category": "image", "id": key})[2]
+
+    try:
+        assert _req(base + "health")[2]["directory_picker"]
+        assert _req(base + "pick-dir", method="POST", body={"action": "start"})[0] == 401
+        first = action("start")["id"]
+        assert action("poll", first)["pending"]
+        assert not action("cancel", "different")["ok"]
+        assert not action("start")["ok"] and len(children) == 1
+        assert _req(base + "tasks", headers=auth)[2]["tasks"] == []
+        assert action("cancel", first)["canceled"]
+        assert children[0].wait(timeout=3) != 0
+        second = action("start")["id"]
+        assert not action("cancel", first)["ok"]
+        for _ in range(100):
+            result = action("poll", second)
+            if not result.get("pending"):
+                break
+            time.sleep(.02)
+        assert result == {"ok": True, "path": "/photos", "canceled": False}
+        assert not action("poll", second)["ok"]
+        third = action("start")["id"]
+        srv.picker._last_poll -= 30
+        srv.service_actions()
+        assert children[2].wait(timeout=3) != 0 and not action("poll", third)["ok"]
+        assert _req(base + "tasks", headers=auth)[2]["tasks"] == []
     finally:
         srv.shutdown()
         srv.server_close()

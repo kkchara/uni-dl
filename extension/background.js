@@ -958,7 +958,8 @@ async function readDaemonHealth(force, settings) {
       restart_pending: Boolean(update.restart_pending)
     } : null;
     daemonCache = { ...base, online: true, autoAuth, needsToken, version: data.version || "",
-      taskControls: data.task_controls === true, options: data.download_options === true, updateStatus };
+      taskControls: data.task_controls === true, options: data.download_options === true,
+      directoryPicker: data.directory_picker === true, updateStatus };
   } catch {
     const { error } = endpointPolicy(settings.endpoint, settings.token);
     daemonCache = { ...base, online: false, autoAuth: false, needsToken: false, version: "", error };
@@ -1788,6 +1789,15 @@ async function handleDropAction(payload, tabId, settings) {
   }
   const mode = payload.mode || "video"; // video | audio | image
   settings = siteSettings(settings, payload.pageUrl || payload.url, mode, payload.options);
+  // Never silently redirect a one-off local save to the browser's default folder.
+  if (payload.options?.localEndpoint) {
+    if (settings.modePref === "standalone" || settings.endpoint !== payload.options.localEndpoint) {
+      throw new Error("本机设置已改变，请重新选择目录");
+    }
+    settings.outputDir = validateRule({ outputDir: payload.options.outputDir }).outputDir;
+    if (!settings.outputDir) throw new Error("请选择保存目录");
+    settings.modePref = "local";
+  }
   settings.metadata = describeMedia(payload);
   settings.sourcePage = publicPage(payload.targetKind === "permalink" ? payload.url : payload.pageUrl || payload.url);
   const localReady = await canUseLocalBoost(settings, true);
@@ -1797,11 +1807,8 @@ async function handleDropAction(payload, tabId, settings) {
     settings.outputFormat = "";
   }
   if (payload.options?.chooseDir) {
-    if (localReady) {
-      const pick = await localPost(settings, "pick-dir", { category: mode }, 180000);
-      if (!pick.path || pick.canceled) throw new DOMException("已取消", "AbortError");
-      settings.outputDir = pick.path;
-    } else settings.saveAs = true;
+    if (localReady) throw new Error("已切换到本机加速，请重新选择目录");
+    settings.saveAs = true;
   }
   if (payload.options?.remember) {
     const patch = { [mode + "Format"]: settings.outputFormat };
@@ -2213,7 +2220,14 @@ async function extraAction(msg) {
   if (msg.type === "UNIDL_OPTIONS") {
     const p = msg.payload;
     const prefs = siteSettings(settings, p.pageUrl || p.url, p.mode);
-    const local = await canUseLocalBoost(prefs, true) && daemonCache.options;
+    const connected = await canUseLocalBoost(prefs, true);
+    if (msg.directory) {
+      return { ok: true, directory: connected ? {
+        initial: prefs.outputDir || daemonCache[p.mode + "Dir"] || daemonCache.downloadDir || "",
+        endpoint: settings.endpoint, canBrowse: !!daemonCache.directoryPicker
+      } : null };
+    }
+    const local = connected && daemonCache.options;
     if (!msg.probe || !local) return { ok: true, local: !!local, host: prefs.host,
       quality: prefs.quality, format: local ? prefs.outputFormat : "" };
     const url = p.url || p.pageUrl;
@@ -2478,16 +2492,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "UNIDL_PICK_LOCAL_DIR") {
     (async () => {
       const settings = await getSettings();
-      const resp = await fetchDaemon(settings, "/api/pick-dir", {
-        method: "POST",
-        body: JSON.stringify({ category: msg.category || "" })
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.ok) {
-        throw new Error(data.error || `打开目录选择器失败 (HTTP ${resp.status})`);
+      if (msg.action) {
+        if (settings.endpoint !== msg.endpoint) throw new Error("本机服务地址已更改");
+        const { action, id, category, initial } = msg;
+        return localPost(settings, "pick-dir", { action, id, category, initial }, 4500);
       }
-      sendResponse({ ok: true, path: data.path || "", canceled: Boolean(data.canceled) });
-    })().catch((err) => sendResponse({ ok: false, error: err.message }));
+      return localPost(settings, "pick-dir", { category: msg.category || "" }, 125000);
+    })().then(sendResponse, err => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 
