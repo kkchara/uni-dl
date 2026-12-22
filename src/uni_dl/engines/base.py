@@ -300,19 +300,29 @@ def _transcode(
     cancel: threading.Event | None,
 ) -> Path:
     """Write only to a task-owned file. Remove incomplete output on error/cancel."""
+    # Some FFmpeg builds lack libwebp. Prefer the dedicated lossless encoder
+    # when available, retaining the same cancellation and output checks.
+    cwebp = shutil.which("cwebp") if suffix == ".webp" else None
     ffmpeg = find_ffmpeg()
-    if not ffmpeg:
+    if not ffmpeg and not cwebp:
         raise RuntimeError(f"FFmpeg not found in PATH; cannot convert to {suffix}")
     if cancel and cancel.is_set():
         raise InterruptedError("Download cancelled")
     with _reserve_path(source.with_suffix(suffix)) as out:
-        cmd = [ffmpeg, "-nostdin", "-y", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", str(source), *args, str(out)]
+        if cwebp:
+            cmd = [cwebp, "-quiet", "-lossless", str(source), "-o", str(out)]
+        else:
+            cmd = [ffmpeg, "-nostdin", "-y", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
+                   "-i", str(source), *args, str(out)]
         with media_process(cmd, cancel, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
             _, err = proc.communicate()
         if cancel and cancel.is_set():
             raise InterruptedError("Download cancelled")
         if proc.returncode != 0 or not out.is_file() or not out.stat().st_size:
-            raise RuntimeError(f"FFmpeg {suffix} conversion failed: {err.strip() or 'empty output'}")
+            if suffix == ".webp" and not cwebp and "encoder" in err.lower():
+                raise RuntimeError("FFmpeg 缺少 WebP 编码器，请安装 cwebp 或选择原图")
+            tool = "cwebp" if cwebp else "FFmpeg"
+            raise RuntimeError(f"{tool} {suffix} conversion failed: {err.strip() or 'empty output'}")
         if verify_media(out, suffix[1:], animated=suffix == ".gif") != suffix[1:]:
             raise RuntimeError(f"FFmpeg produced the wrong format for {suffix}")
         return out

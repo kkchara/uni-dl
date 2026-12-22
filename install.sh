@@ -111,6 +111,12 @@ else
   fi
 fi
 
+if [[ "$(uname -s)" == Darwin ]] && has_cmd ffmpeg && ! has_cmd cwebp; then
+  if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -E ' (libwebp|webp) ' >/dev/null; then
+    install_pkg webp || warn "如需转换 WebP，请安装 cwebp 或支持 WebP 的 FFmpeg。"
+  fi
+fi
+
 # 3. Optional JS runtime (Node.js / Deno)
 step "3/5 检查 JS 运行时 (Node.js / Deno，用于 YouTube 解析)"
 if has_cmd deno; then

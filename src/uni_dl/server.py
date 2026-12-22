@@ -125,6 +125,21 @@ class UniDLRequestHandler(BaseHTTPRequestHandler):
             if _is_extension_origin(origin) and client == _EXTENSION_CLIENT_HEADER:
                 return True
         self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid or missing token"})
+        # Closing with unread request bytes can reset the connection on Windows
+        # before the caller receives the 401. Never parse an unauthenticated body
+        # or wait for an unbounded upload.
+        if self.command == "POST":
+            self.close_connection = True
+            previous = self.connection.gettimeout()
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if 0 < size <= 65536:
+                    self.connection.settimeout(0.25)
+                    self.rfile.read1(size)
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.connection.settimeout(previous)
         return False
 
     def _extension_auto_auth(self) -> bool:

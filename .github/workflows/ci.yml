@@ -31,9 +31,9 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
-      - name: Install FFmpeg (macOS)
+      - name: Install FFmpeg and the standalone WebP encoder (macOS)
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        run: brew install ffmpeg webp
 
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
